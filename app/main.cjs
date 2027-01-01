@@ -162,11 +162,23 @@ const DESK = {
     if (!it.isFile || !it.present) throw new Error('That file is not on disk any more.');
     // Opening hands the file to whatever app owns its type. That is only done for kinds that cannot run as a program.
     if (!it.openable) throw new Error('This kind of file is not opened from here. Use "Show in folder" and open it yourself.');
-    const trouble = await shell.openPath(it.ref);
+    const trouble = await shell.openPath(sameFile(it));
     if (trouble) throw new Error(trouble);
     return true;
   },
 };
+
+/**
+ * The file an item really leads to, checked again at the moment of use. The office decided what may be done with it
+ * from this exact place; if the name now leads anywhere else (a link swapped in since), it is not touched.
+ * @param {{ file?: string | null }} it
+ */
+function sameFile(it) {
+  let now = '';
+  try { now = it.file ? fs.realpathSync.native(it.file) : ''; } catch { /* gone */ }
+  if (!it.file || now !== it.file) throw new Error('That file has moved or been replaced since it was shown. Use "Show in folder" and look for yourself.');
+  return it.file;
+}
 
 ipcMain.handle('office:desk', (e, action, args) => answer(() => {
   if (!fromOurPage(e)) throw new Error('Not allowed.');
@@ -195,7 +207,7 @@ async function servePage(request) {
     // A picture or clip an employee has shown, by the item's id. Only those two kinds are ever served.
     const it = await ask('itemRef', [url.pathname.slice(1)]).catch(() => null);
     if (!it || !it.media) return gone();
-    return serveMedia(it.ref, request);
+    try { return await serveMedia(sameFile(it), request); } catch { return gone(); }
   }
   return gone();
 }

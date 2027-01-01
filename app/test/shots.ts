@@ -109,6 +109,10 @@ const bin = join(root, 'claude-stand-in');
 writeFileSync(bin, `#!/bin/sh\nexec "${process.execPath}" "${here('../../engine/test/fake-claude.mjs')}" "$@"\n`);
 chmodSync(bin, 0o755);
 const open = (id: string) => `__office.act.openChat(${JSON.stringify(id)}); 0`;
+/** What the buttons of the permission cards say, and whether each can be pressed. */
+const buttons = `[...document.querySelectorAll('.card.ask .btn')].map((b) => b.textContent + (b.disabled ? ' (off)' : ' (on)')).join(', ')`;
+/** Every permission card on the page: whether it is in a tab that is showing, and whether its yes can be pressed. */
+const cards = `[...document.querySelectorAll('.card.ask')].map((c) => (c.offsetParent === null ? 'hidden' : 'shown') + ':' + (c.querySelector('.btn.go').disabled ? 'off' : 'on')).join(' ')`;
 const plan = [
   { size: [1600, 1000], wait: 1500, shot: '01-start' },
   { js: open(writer.id), wait: 1200, shot: '02-chat' },
@@ -119,11 +123,21 @@ const plan = [
   { js: `__office.S.dock.tab = 'preview'; ${open(dev.id)}`, wait: 900 },
   { js: `__office.call('send', ${JSON.stringify(dev.id)}, 'SLOW_STEPS please', []).then(() => 0)`, wait: 2600, shot: '07-live-steps' },
   { wait: 4200 },
-  { js: `__office.call('send', ${JSON.stringify(dev.id)}, 'ASK_SHORT please', []).then(() => 0)`, wait: 1300, shot: '08-permission-just-up' },
-  { js: `[...document.querySelectorAll('.card.ask .btn')].map((b) => b.textContent + (b.disabled ? ' (off)' : ' (on)')).join(', ')`, wait: 1600, shot: '09-permission-ready' },
-  { js: `[...document.querySelectorAll('.card.ask .btn')].map((b) => b.textContent + (b.disabled ? ' (off)' : ' (on)')).join(', ')`, wait: 100 },
+  // A window that is not showing counts as not in front of anyone, and this test window never shows. So for the
+  // permission steps the page is told whether it is showing, which also lets the run hide it on purpose.
+  { js: `window.__hid = false; Object.defineProperty(document, 'hidden', { get: () => window.__hid }); __office.call('send', ${JSON.stringify(dev.id)}, 'ASK_SHORT please', []).then(() => 0)`, wait: 1300, shot: '08-permission-just-up' },
+  { js: buttons, wait: 1600, shot: '09-permission-ready' },
+  { js: buttons, wait: 100 },
+  { js: `window.__hid = true; 0`, wait: 450 },
+  { js: `({ windowHidden: ${cards} })`, wait: 50 },
+  { js: `window.__hid = false; 0`, wait: 2400 },
+  { js: `({ windowBack: ${cards} })`, wait: 50 },
   { js: `__office.openTab('inbox'); 0`, wait: 900, shot: '10-waiting-for-you' },
-  { js: `__office.openTab('chat:' + ${JSON.stringify(dev.id)}); document.querySelector('.card.ask .btn.go')?.click(); 0`, wait: 1800, shot: '11-after-yes' },
+  { js: `({ away: ${cards} })`, wait: 50 },
+  { js: `__office.openTab('chat:' + ${JSON.stringify(dev.id)}); 0`, wait: 350 },
+  { js: `({ justBack: ${cards} })`, wait: 2300 },
+  { js: `({ afterReading: ${cards} })`, wait: 50 },
+  { js: `[...document.querySelectorAll('.card.ask')].find((c) => c.offsetParent !== null)?.querySelector('.btn.go')?.click(); 0`, wait: 1800, shot: '11-after-yes' },
   { js: `__office.openTab('graph'); 0`, wait: 900 },
   { js: `document.querySelectorAll('button.node')[2]?.click(); 0`, wait: 900, shot: '12-graph' },
   { js: `__office.openTab('archive'); 0`, wait: 900, shot: '13-archive' },
@@ -152,6 +166,17 @@ const problems: string[] = [];
 for (const x of out) if (typeof x === 'string' && x.startsWith('ERROR')) problems.push(`a step failed: ${x}`);
 if (!out.includes('Allow once (off), Deny (on)')) problems.push('the yes button was not held back when the request came up');
 if (!out.includes('Allow once (on), Deny (on)')) problems.push('the yes button never became available');
+const fact = (name: string): string => {
+  const hit = out.find((x) => typeof x === 'object' && x !== null && name in x) as Record<string, string> | undefined;
+  return hit ? String(hit[name]) : '(missing)';
+};
+// A yes is on offer only for a request in front of the owner: not in a hidden window, not in a tab that is not
+// showing, and not the moment it comes back into view.
+if (fact('windowHidden') !== 'shown:off') problems.push(`yes stayed on in a hidden window (${fact('windowHidden')})`);
+if (fact('windowBack') !== 'shown:on') problems.push(`yes did not come back once the window showed again (${fact('windowBack')})`);
+if (!fact('away').includes('hidden:off') || fact('away').includes('hidden:on')) problems.push(`yes was on for a card in a tab that was not showing (${fact('away')})`);
+if (!fact('justBack').includes('shown:off') || fact('justBack').includes(':on')) problems.push(`yes was on the moment its card came back into view (${fact('justBack')})`);
+if (!fact('afterReading').includes('shown:on') || fact('afterReading').includes('hidden:on')) problems.push(`yes was not on after the request had been in view (${fact('afterReading')})`);
 const looked = out.find((x): x is { unreadAfterLooking: number } => typeof x === 'object' && x !== null && 'unreadAfterLooking' in x);
 if (looked?.unreadAfterLooking !== 0) problems.push(`an answer stayed unread with its chat open (${JSON.stringify(looked)})`);
 for (const name of plan.map((step) => step.shot).filter(Boolean)) if (!existsSync(join(shots, `${name}.png`))) problems.push(`no picture for ${name}`);

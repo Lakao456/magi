@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -45,6 +45,8 @@ test('the window is shown the company, a chat with its steps, what was shown, an
       out: n === 1 ? [
         { type: 'item', kind: 'image', title: 'Frame 04', path: join(b.folder, 'frame.png') },
         { type: 'item', kind: 'file', title: 'A script', path: join(b.folder, 'run.command') },
+        { type: 'item', kind: 'image', title: 'A still', path: join(b.folder, 'still.png') },
+        { type: 'item', kind: 'file', title: 'Notes', path: join(b.folder, 'notes.txt') },
         { type: 'item', kind: 'snippet', title: 'Shot list', text: '01  4 s  wide' },
         { type: 'item', kind: 'link', title: 'Study', url: 'https://example.com/study' },
         msg('critic', 'note', 'Have a look.'),
@@ -53,6 +55,8 @@ test('the window is shown the company, a chat with its steps, what was shown, an
   });
   writeFileSync(join(b.folder, 'frame.png'), 'not really a picture');
   writeFileSync(join(b.folder, 'run.command'), '#!/bin/sh\n');
+  symlinkSync(join(b.folder, 'run.command'), join(b.folder, 'still.png'));   // named like a picture, leads to a program
+  symlinkSync(join(b.folder, 'frame.png'), join(b.folder, 'notes.txt'));     // leads to a picture
   const lead = b.hire('lead', 'claude', null, { tier: 'manager' });
   const writer = b.hire('writer', 'claude', lead);
   const critic = b.hire('critic', 'codex', lead, { permission: 'read_only' });
@@ -94,6 +98,12 @@ test('the window is shown the company, a chat with its steps, what was shown, an
   assert.deepEqual([byTitle.Study.link, byTitle.Study.isFile], [true, false]);
   assert.equal(byTitle['Shot list'].text, '01  4 s  wide');
   assert.equal((host.call('itemRef', [byTitle['A script'].id]) as { openable: boolean }).openable, false);
+  // A name that is a link is judged by where it leads, and that place is the one handed on.
+  assert.deepEqual([byTitle['A still'].media, byTitle['A still'].openable, byTitle['A still'].present], [null, false, true], 'a link to a program is not a picture');
+  assert.deepEqual([byTitle.Notes.media, byTitle.Notes.openable], ['image', true]);
+  const led = host.call('itemRef', [byTitle.Notes.id]) as { ref: string; file: string };
+  assert.deepEqual([led.ref, led.file], [join(b.folder, 'notes.txt'), realpathSync.native(join(b.folder, 'frame.png'))]);
+  assert.equal((host.call('itemRef', [byTitle['A still'].id]) as { file: string }).file, realpathSync.native(join(b.folder, 'run.command')));
 
   // The critic sees the note in its own chat; reading the writer's chat clears what was unread.
   assert.ok(host.chat(critic.id).entries.some((e) => e.type === 'mail' && e.from === 'writer'));

@@ -344,6 +344,10 @@ test("the office's own program and records are out of every employee's reach, un
   // Nobody works where the program is, or above it, or where the office keeps its records.
   assert.throws(() => b.hire('inside', 'claude', null, { cwd: root }), /holds the office's own program/);
   assert.throws(() => b.hire('inside', 'claude', null, { cwd: join(root, 'engine', 'src') }), /own program/);
+  // The window is part of the program: it shows a request and takes the answer. So are the packages it is built on.
+  for (const part of ['app', join('app', 'renderer'), 'bin', 'node_modules']) {
+    if (existsSync(join(root, part))) assert.throws(() => b.hire('inside', 'claude', null, { cwd: join(root, part) }), /own program/, part);
+  }
   assert.throws(() => b.hire('above', 'claude', null, { cwd: dirname(root) }), /own program/);
   assert.throws(() => b.office.createProject({ name: 'Code', folder: root }), /own program/);
   assert.throws(() => b.office.createProject({ name: 'Home', folder: b.home }), /data folder or a folder above it/);
@@ -358,7 +362,8 @@ test("the office's own program and records are out of every employee's reach, un
   b.office.send(dev.id, 'Go.');
   b.office.send(fixer.id, 'Go.');
   await b.office.idle();
-  for (const rule of [`Edit(/${root}/engine/**)`, `Write(/${root}/engine/**)`, `Write(/${root}/bin/**)`, `Edit(/${root}/package.json)`]) {
+  for (const rule of [`Edit(/${root}/engine/**)`, `Write(/${root}/engine/**)`, `Write(/${root}/bin/**)`, `Edit(/${root}/package.json)`,
+    `Edit(/${root}/app/**)`, `Write(/${root}/app/**)`, `Write(/${root}/node_modules/**)`, `Edit(/${root}/package-lock.json)`, `Edit(/${root}/**)`, `Write(/${root}/**)`]) {
     assert.ok(reqs.dev.protect!.includes(rule), rule);
     assert.ok(!reqs.fixer.protect!.includes(rule), `${rule} is lifted for the one let in`);
   }

@@ -5,7 +5,7 @@
 // The app's main process starts this file with the system's Node and the two talk over the channel they were started
 // with. No port is opened, so nothing else on the machine can reach the office through here. Every call is checked
 // again on this side, and every piece of text that leaves for the screen goes through the same filter the terminal uses.
-import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { extname, isAbsolute, join } from 'node:path';
 import type { StreamEvent } from './adapters/adapter.ts';
 import { ALWAYS_ASK, ClaudeAdapter, TOOL_NAME } from './adapters/claude.ts';
@@ -257,25 +257,36 @@ export class Host {
     };
   }
 
-  private itemView(i: Item) {
+  /**
+   * A shown file, and what may be done with it. A name can be a link to something else (a "picture" that leads to a
+   * program), so the kind is read from the place the name really leads to, never from the name, and that place is the
+   * one handed on to be displayed or opened.
+   */
+  private itemFacts(i: Item) {
     const isFile = isAbsolute(i.ref);
-    const ext = extname(i.ref).toLowerCase();
-    let present = !isFile;
-    if (isFile) { try { present = statSync(i.ref).isFile(); } catch { present = false; } }
-    return {
-      id: i.id, runId: i.runId, kind: i.kind, title: i.title, ref: i.ref, text: i.text, createdAt: i.createdAt, isFile, present,
-      media: isFile && present ? (IMAGE.has(ext) ? 'image' : VIDEO.has(ext) ? 'video' : null) : null,
-      openable: isFile && present && OPENABLE.has(ext),
+    let file: string | null = null;
+    if (isFile) {
+      try { const real = realpathSync.native(i.ref); if (statSync(real).isFile()) file = real; } catch { /* not there */ }
+    }
+    const ext = file ? extname(file).toLowerCase() : '';
+    const view = {
+      id: i.id, runId: i.runId, kind: i.kind, title: i.title, ref: i.ref, text: i.text, createdAt: i.createdAt, isFile,
+      present: isFile ? file !== null : true,
+      media: file ? (IMAGE.has(ext) ? 'image' : VIDEO.has(ext) ? 'video' : null) : null,
+      openable: file !== null && OPENABLE.has(ext),
       link: /^https?:\/\//i.test(i.ref),
     };
+    return { file, view };
   }
 
-  /** For the app's main process: where an item is, and what may be done with it. */
+  private itemView(i: Item) { return this.itemFacts(i).view; }
+
+  /** For the app's main process: where an item really is, and what may be done with it. */
   private itemRef(id: string) {
     const i = this.office.store.row<Item>('SELECT * FROM items WHERE id = ?', id);
     if (!i) throw new Error('No such item.');
-    const v = this.itemView(i);
-    return { ref: i.ref, isFile: v.isFile, present: v.present, media: v.media, openable: v.openable, link: v.link, text: i.text };
+    const { file, view: v } = this.itemFacts(i);
+    return { ref: i.ref, file, isFile: v.isFile, present: v.present, media: v.media, openable: v.openable, link: v.link, text: i.text };
   }
 
   private stats(e: Employee, since: number) {

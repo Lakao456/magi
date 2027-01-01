@@ -206,6 +206,7 @@ th { background: var(--card2); font-weight: 600; }
 .card-text { margin-top: 8px; color: var(--soft); white-space: pre-wrap; overflow-wrap: anywhere; }
 .card-text.clamp { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
 .ask-text { max-height: 320px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ask-end { display: block; height: 1px; }
 .hint { color: var(--amber); font-size: 12px; min-height: 18px; margin-top: 6px; }
 .card .actions { margin-top: 4px; }
 .card.guard .actions, .card.review .actions, .card.error .actions, .page .card .actions { margin-top: 10px; }

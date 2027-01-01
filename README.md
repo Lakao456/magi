@@ -74,7 +74,8 @@ What the window is built not to do:
 - **It changes very little.** From the window you can send, answer, stop, pause, resume, archive, restore, and set an
   employee's model and effort. Permissions, folders and hiring stay in the terminal.
 - **Files are opened by the office, not by the page.** The page names an item by its id, never by a path. Only pictures
-  and clips are displayed; documents of safe kinds can be opened, and anything that could run is only shown in its folder.
+  and clips are displayed; documents of safe kinds can be opened, and anything that could run is only shown in its folder. A file is judged by where its name really leads, so a link
+  named like a picture that points at a program is neither displayed nor opened.
 
 `npm run test:window` builds a made-up office in a temp folder, walks a hidden window through every screen with a
 stand-in for the claude program, checks the rules above that can be checked, and saves a picture of each screen
@@ -164,11 +165,11 @@ you ──► mail ──► guards ──► queue ──► one turn per emplo
 - **Mail is quoted.** Each message body reaches the reader between two marker lines that change every turn. Only the
   office's line above a body says who sent it, so a message cannot pass itself off as you or as the office.
 - **The office's own files are fenced off.** No employee's file tools may change the database, the settings, or another
-  employee's turn folder. The same goes for the office's own program (`engine/`, `bin/`, `package.json`), because
-  whoever can change it can change what "asking you" means. The one way in is yours:
-  `office set <who> --office-code on` lets a single employee work on the program, and `off` takes it back. A project
-  folder, shared folder or working folder that holds the data folder is refused; one that holds the program is refused
-  for everyone but such an employee. Folders are compared as the disk sees them, so a link or another letter case of
+  employee's turn folder. The same goes for the office's own program, its whole folder: the engine, the window, the
+  command and the packages they load. Whoever can change any of it can change what "asking you" means. The one way in
+  is yours: `office set <who> --office-code on` lets a single employee work on the program, and `off` takes it back. A
+  project folder, shared folder or working folder that holds the data folder is refused; one that holds the program,
+  or sits anywhere inside its folder, is refused for everyone but such an employee. Folders are compared as the disk sees them, so a link or another letter case of
   the same folder is still that folder. All of it is checked again before every turn, and a folder that has since
   been swapped for a link to somewhere else is not used: the employee is not started, and you are told.
 - **Read-only means read-only.** Someone with your whole setup and the `read_only` permission gets the three reading

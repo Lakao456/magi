@@ -7,8 +7,15 @@ import { S, act, attempt, call, desk, person, toast } from './state.js';
 /** A yes sooner than this after a request came up was not meant for it. The office checks the same thing. */
 const READ_MS = 2000;
 
-/** Requests already on screen: when each first appeared, and whether its end has been seen. @type {Map<string, { at: number, read: boolean }>} */
+/**
+ * Requests on screen, by request and by the place showing it (a chat, or the "Waiting for you" list): since when it
+ * has been in view there without a break, when it was last seen there, and whether its end has been seen. Kept here
+ * so that redrawing a card does not start its reading time again.
+ * @type {Map<string, { at: number, last: number, read: boolean }>}
+ */
 const seen = new Map();
+/** Out of view for longer than this, and the reading time starts again. */
+const GAP_MS = 700;
 
 const KIND = /** @type {Record<string, string>} */ ({
   instruction: 'instruction', report: 'report', question: 'question', answer: 'answer', note: 'note', review_request: 'review request',
@@ -24,37 +31,72 @@ const base = (/** @type {string} */ p) => p.split('/').filter(Boolean).pop() ?? 
  * @param {any} a @param {{ open?: boolean }} [o]
  */
 export function approvalCard(a, o = {}) {
-  let s = seen.get(a.id);
-  if (!s) { s = { at: Date.now(), read: false }; seen.set(a.id, s); }
+  const place = `${a.id}|${o.open ? 'list' : 'chat'}`;
+  let s = seen.get(place);
+  if (!s) { s = { at: 0, last: 0, read: false }; seen.set(place, s); }
   const mine = s;
   const born = Date.now();
-  const text = h('pre', { class: 'ask-text', tabIndex: 0 }, a.text);
+  // The last thing in the request. It is on screen only when the text has been scrolled to its end.
+  const end = h('span', { class: 'ask-end' });
+  const text = h('pre', { class: 'ask-text', tabIndex: 0 }, a.text, end);
   const hint = h('div', { class: 'hint' });
   const note = h('input', { class: 'field grow', placeholder: 'If no: why not (optional)', maxLength: 400 });
   const go = (/** @type {string} */ action, always = false) => attempt(() => call('decide', a.id, action, { read: mine.read, always, note: note.value.trim() || undefined }));
   const yes = btn('Allow once', () => go('allow'), 'go');
   const always = a.canAlways ? btn(`Always allow ${a.tool}`, () => go('allow', true)) : null;
   const no = btn('Deny', () => go('deny'), 'stop');
+  let timer = 0;
+  // A yes is only on offer for a request that is in front of the owner: the reading time counts while the request is
+  // on screen in this place and starts again if it leaves, and "read to the end" is only ever set by the end being on
+  // screen. A card in a tab that is not showing, scrolled out of sight, or in a hidden window earns nothing.
   const check = () => {
+    clearTimeout(timer);
     if (!text.isConnected) return;
-    if (text.scrollTop + text.clientHeight >= text.scrollHeight - 6) mine.read = true;
-    const left = Math.max(READ_MS - (Date.now() - mine.at), a.waitMs - (Date.now() - born));
-    const ready = left <= 0 && mine.read;
+    const up = onScreen(text);
+    const now = Date.now();
+    if (up) {
+      if (!mine.at || now - mine.last > GAP_MS) mine.at = now;
+      mine.last = now;
+      if (onScreen(end)) mine.read = true;
+    }
+    const left = up ? Math.max(READ_MS - (now - mine.at), a.waitMs - (now - born)) : READ_MS;
+    const ready = up && left <= 0 && mine.read;
     yes.disabled = !ready;
     if (always) always.disabled = !ready;
-    hint.textContent = !mine.read ? 'Scroll to the end of the request before you answer.' : left > 0 ? 'Read it first.' : '';
-    if (left > 0) setTimeout(check, left + 40);
+    hint.textContent = !up ? '' : !mine.read ? 'Scroll to the end of the request before you answer.' : left > 0 ? 'Read it first.' : '';
+    timer = window.setTimeout(check, up && left > 0 ? Math.min(left + 40, 250) : 250);
   };
   yes.disabled = true;
   if (always) always.disabled = true;
   text.addEventListener('scroll', check);
-  setTimeout(check, 60);
+  timer = window.setTimeout(check, 60);
   return h('div', { class: 'card ask', data: { id: a.id } },
     h('div', { class: 'card-top' },
       h('span', { class: 'tag amber' }, 'Permission'), h('strong', null, `${a.employee} asks to use ${a.tool}`),
       h('span', { class: 'when' }, clock(a.createdAt)), o.open && btn('Open chat', () => act.openChat(a.employeeId), 'small')),
     h('div', { class: 'sub' }, 'This is everything it would be given. Nothing runs until you answer.'),
     text, hint, h('div', { class: 'actions' }, yes, always, no, note));
+}
+
+/**
+ * Whether any of an element can be seen right now: drawn, inside the window, and not cut away by a box it scrolls in.
+ * Anything it cannot be sure of counts as not seen.
+ * @param {Element} el
+ */
+function onScreen(el) {
+  if (!el.isConnected || document.hidden) return false;
+  const r = el.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return false;
+  let top = Math.max(r.top, 0), bottom = Math.min(r.bottom, window.innerHeight), left = Math.max(r.left, 0), right = Math.min(r.right, window.innerWidth);
+  for (let p = el.parentElement; p; p = p.parentElement) {
+    const st = getComputedStyle(p);
+    if (st.display === 'none' || st.visibility !== 'visible' || Number(st.opacity) === 0) return false;
+    if (st.overflowX !== 'visible' || st.overflowY !== 'visible') {
+      const c = p.getBoundingClientRect();
+      top = Math.max(top, c.top); bottom = Math.min(bottom, c.bottom); left = Math.max(left, c.left); right = Math.min(right, c.right);
+    }
+  }
+  return bottom - top >= 1 && right - left >= 1;
 }
 
 const GUARD = /** @type {Record<string, [string, string, string]>} */ ({

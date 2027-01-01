@@ -184,15 +184,17 @@ export class Engine extends EventEmitter {
   private get codeRoot() { return dirname(dirname(dirname(this.toolServer))); }
 
   /**
-   * The office's own program: the engine, the tool server that carries permission requests, the command. Whoever could
-   * change these could change what "asking the owner" means, so no employee's file tools may, unless the owner has said
-   * that this one employee works on the office itself.
+   * The office's own program: the engine, the tool server that carries permission requests, the command, the window
+   * that shows a request and takes the owner's answer, and the packages all of these load. Whoever could change any of
+   * them could change what "asking the owner" means, so no employee's file tools may, unless the owner has said that
+   * this one employee works on the office itself. The whole folder is closed, so a part added later is closed too; the
+   * parts that matter most are also named one by one.
    */
   private codeRules(): string[] {
     const rules: string[] = [];
     for (const root of spellings(this.codeRoot)) {
       if (RULE_UNSAFE.test(root)) throw new Error(`The folder this program is in cannot have any of * ? [ ] { } ( ) ! or a backslash in its path: ${root}`);
-      for (const f of ['engine/**', 'bin/**', 'package.json']) rules.push(`Edit(/${root}/${f})`, `Write(/${root}/${f})`);
+      for (const f of ['**', 'engine/**', 'bin/**', 'app/**', 'node_modules/**', 'package.json', 'package-lock.json']) rules.push(`Edit(/${root}/${f})`, `Write(/${root}/${f})`);
     }
     return rules;
   }
@@ -205,8 +207,9 @@ export class Engine extends EventEmitter {
     if (within(this.home, real)) throw new Error(`${what} cannot be the office's data folder or a folder above it: ${real}`);
     if (within(real, join(this.home, 'runs'))) throw new Error(`${what} cannot be inside the office's own records: ${real}`);
     const root = this.codeRoot;
-    if (!mayHoldCode && (within(join(root, 'engine'), real) || within(real, join(root, 'engine')) || within(real, join(root, 'bin')))) {
-      throw new Error(`${what} holds the office's own program (${root}). Only an employee you have allowed to change the office's code may work there.`);
+    // Anywhere in the program's folder, or above it: the engine, the window (app/), the command, the packages they load.
+    if (!mayHoldCode && (within(root, real) || within(real, root))) {
+      throw new Error(`${what} holds the office's own program or is inside it (${root}). Only an employee you have allowed to change the office's code may work there.`);
     }
   }
 
