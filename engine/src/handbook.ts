@@ -75,8 +75,20 @@ export interface WakeUp {
 
 const clock = (t: number) => new Date(t).toTimeString().slice(0, 5);
 
-/** One line, no control characters: for anything that sits outside a body's markers. */
-export const oneLine = (s: string, max = 400) => s.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ').trim().slice(0, max);
+/**
+ * Control codes and invisible characters: the ones that move a terminal's cursor, recolour it, or hide and reorder text.
+ * Line breaks and tabs are not among them.
+ */
+export const UNSEEN = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g;
+
+/** Text as it may go to the owner's screen: those characters taken out, so nothing an employee wrote can redraw what is read. */
+export const screenSafe = (s: string) => s.replace(UNSEEN, '');
+
+/**
+ * One line, no control characters: for anything that sits outside a body's markers.
+ * Also out: the second set of control codes, and the invisible characters that reorder or hide text.
+ */
+export const oneLine = (s: string, max = 400) => s.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]+/g, ' ').trim().slice(0, max);
 
 export function buildWakeUp(w: WakeUp): string {
   const tag = w.tag ?? randomBytes(4).toString('hex');

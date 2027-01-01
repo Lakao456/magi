@@ -61,6 +61,8 @@ export interface Employee {
   archivedAt: number | null;
   /** Tools the owner said it may always use without being asked again (tool names, e.g. an MCP tool). */
   allow: string[];
+  /** The owner has said this employee works on the office's own program and may change its files. Off for everyone else. */
+  officeCode: boolean;
   createdAt: number;
 }
 

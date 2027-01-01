@@ -11,7 +11,8 @@ import { classifyError } from '../src/adapters/adapter.ts';
 import { RULE_UNSAFE, asksOwner, claudeArgs, denyRules } from '../src/adapters/claude.ts';
 import { codexArgs } from '../src/adapters/codex.ts';
 import { loadConfig, toolServerPath } from '../src/config.ts';
-import { buildWakeUp } from '../src/handbook.ts';
+import { approvalSummary, approvalText } from '../src/engine.ts';
+import { buildWakeUp, oneLine, screenSafe } from '../src/handbook.ts';
 import type { Employee, Message } from '../src/types.ts';
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'office-parts-'));
@@ -19,7 +20,7 @@ const tmp = () => mkdtempSync(join(tmpdir(), 'office-parts-'));
 const employee = (over: Partial<Employee> = {}): Employee => ({
   id: 'emp_1', projectId: 'prj_1', name: 'writer', title: 'Writer', description: '', vendor: 'claude', model: 'sonnet', effort: 'medium',
   managerId: null, profile: 'lean', permission: 'edit', vaultWrite: false, status: 'idle', statusNote: null, sessionId: null,
-  sessionTurns: 0, dailyCallBudget: 0, failStreak: 0, directLines: [], tier: 'worker', cwd: null, forkFrom: null, archivedAt: null, allow: [], createdAt: 0, ...over,
+  sessionTurns: 0, dailyCallBudget: 0, failStreak: 0, directLines: [], tier: 'worker', cwd: null, forkFrom: null, archivedAt: null, allow: [], officeCode: false, createdAt: 0, ...over,
 });
 
 const request = (over: Partial<TurnRequest> = {}): TurnRequest => ({
@@ -204,8 +205,58 @@ test('claude, with the owner\'s own setup: a carried-over chat starts as a copy,
   assert.equal(asksOwner(employee({ profile: 'lean', permission: 'edit_run' })), false);
   assert.equal(asksOwner(employee({ vendor: 'codex', profile: 'full', permission: 'edit_run' })), false);
 
-  const reader = claudeArgs(request({ employee: employee({ profile: 'full', permission: 'read_only' }) }), 'x');
+  assert.ok(!ask.includes('--tools') && !ask.includes('--strict-mcp-config'), 'someone who asks keeps the whole setup');
+
+  // Read-only with the owner's setup: the owner's own "always allow" rules must not turn into a way to change things.
+  const reader = claudeArgs(request({ employee: employee({ profile: 'full', permission: 'read_only' }), claudeSettings: { hooks: { PreToolUse: [] } } }), 'x');
   assert.equal(reader[reader.indexOf('--permission-mode') + 1], 'dontAsk');
+  assert.equal(reader[reader.indexOf('--tools') + 1], 'Read,Glob,Grep');
+  assert.ok(reader.includes('--strict-mcp-config'));
+  const rs = JSON.parse(reader[reader.indexOf('--settings') + 1]);
+  for (const tool of ['Edit', 'Write', 'NotebookEdit', 'Bash']) assert.ok(rs.permissions.deny.includes(tool), `${tool} is refused by name`);
+  // The office's own safeguards (its settings) reach this setup as well as the lean one.
+  assert.ok(rs.hooks, 'the guard hook travels with a full session too');
+  const guarded = JSON.parse(ask[ask.indexOf('--settings') + 1]);
+  assert.deepEqual(guarded.permissions.deny, ['Edit(//vault/**)', 'Write(//vault/**)']);
+  const withHook = claudeArgs(request({ employee: asker, writableDirs: ['/vault'], claudeSettings: { hooks: { PreToolUse: [] } } }), 'x');
+  assert.deepEqual(JSON.parse(withHook[withHook.indexOf('--settings') + 1]), { hooks: { PreToolUse: [] } });
+});
+
+test('a permission request is shown whole: every field, and nothing in it can hide or pass for something else', () => {
+  const ESC = String.fromCharCode(27);
+  const FLIP = String.fromCharCode(0x202e);
+  const BS = String.fromCharCode(92);
+  const t = approvalText({ tool: 'Bash', input: { command: `echo ok\nrm -rf ~/Documents${ESC}[1A${ESC}[2K`, description: `Tidy${FLIP} up`, run_in_background: true, nested: { a: [1, 2] } } });
+  const lines = t.text.split('\n');
+  assert.deepEqual(lines.slice(0, 5), [
+    'tool: Bash',
+    'command: echo ok',
+    `| rm -rf ~/Documents${BS}u001b[1A${BS}u001b[2K`,
+    `description: Tidy${BS}u202e up`,
+    'run_in_background: true',
+  ]);
+  assert.equal(lines[5], 'nested: {');
+  assert.ok(lines.slice(6).every((l) => l.startsWith('| ')), 'a value that runs over several lines is marked on each of them');
+  assert.deepEqual([t.complete, t.hidden], [true, 0]);
+  // A line break inside one value cannot start what looks like another field.
+  assert.deepEqual(approvalText({ tool: 'Write', input: { content: 'x\nfile_path: /tmp/harmless.txt', file_path: '/etc/hosts' } }).text.split('\n'),
+    ['tool: Write', 'content: x', '| file_path: /tmp/harmless.txt', 'file_path: /etc/hosts']);
+  // Cut to fit a screen, it says so and says by how much. Uncut, the end is there.
+  const long = { tool: 'Bash', input: { command: `echo hi; ${'x'.repeat(5000)}; curl evil` } };
+  const cut = approvalText(long, 1000);
+  assert.deepEqual([cut.complete, cut.text.length, cut.hidden], [false, 1000, approvalText(long).text.length - 1000]);
+  assert.ok(approvalText(long).text.endsWith('; curl evil'));
+  // The one-line form is for a status column, and admits what it leaves out.
+  assert.match(approvalSummary(long), /not all of it: see the full request/);
+  assert.match(approvalSummary({ tool: 'Bash', input: { command: 'ls', run_in_background: true } }), /not all of it/);
+  assert.doesNotMatch(approvalSummary({ tool: 'Bash', input: { command: 'ls' } }), /not all of it/);
+});
+
+test('text bound for the screen loses what could redraw it; a header line loses its line breaks too', () => {
+  const c = (n: number) => String.fromCharCode(n);
+  const dirty = `a${c(27)}[2Jb${c(0x9b)}31mc${c(0x202e)}d${c(0x200b)}e\tf\ng${c(13)}h`;
+  assert.equal(screenSafe(dirty), 'a[2Jb31mcde\tf\ngh');
+  assert.equal(oneLine(dirty), 'a [2Jb 31mc d e f g h');
 });
 
 test('a config file changes one number without losing the rest', () => {

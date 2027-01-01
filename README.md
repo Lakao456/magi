@@ -73,14 +73,31 @@ freely. Any other step that needs permission (a command, another tool, a file el
 
 ```
 22:09:30  NEEDS YOUR YES OR NO
-  [apr_1f3a9c2e] dev asks to use Bash: npm test
-  y = yes   n = no   a = yes, and always allow this tool
+  [apr_1f3a9c2e] dev asks for this:
+      tool: Bash
+      command: npm test
+      description: Run the tests
+  y = yes   n = no   a = yes, and always allow this tool        (this answers apr_1f3a9c2e)
+you -> dev  (y / n / a answers apr_1f3a9c2e)>
 ```
 
-In `office talk`, answer `y`, `n` or `a`. From another terminal: `office allow <id>`, `office deny <id> "why"`. No answer
-in ten minutes counts as no. "Always" remembers a whole tool by name; commands and file writes are asked about every
-time, because what they do depends on what they are given. The question travels over a local socket that the office
-owns, and the answer goes back on the same connection, so nothing an employee can write to disk can pass for your yes.
+What you say yes to is what runs, so the request is shown whole: the tool and every field it would be given, each on
+its own line. A value that runs over several lines continues on lines that start with `|`, and characters that could
+move the cursor or hide text are written out (as `\u001b` and the like). Nothing is shortened silently:
+
+- A request longer than a screenful (6,000 characters) is cut with a line that says how much is missing. `y` and `a`
+  are off for it until you have read all of it with `/show` (or `office show <id>`, then `office allow <id> --read`).
+- A request too large to read at all (200,000 characters) never reaches you: it is refused, and the employee is told
+  to work in smaller steps.
+- Only one request is up at a time, and its id is in the prompt. `y`, `n` and `a` answer that one and no other. An
+  answer typed within two seconds of a request appearing is not taken, so a key pressed for one request cannot land
+  on the next. Further requests wait, and each is shown in full when its turn comes. `/allow <id>` and `/deny <id>`
+  answer a request by its id.
+
+From another terminal: `office guards` lists what waits, `office allow <id>`, `office deny <id> "why"`. No answer in ten
+minutes counts as no. "Always" remembers a whole tool by name; commands and file writes are asked about every time,
+because what they do depends on what they are given. The question travels over a local socket that the office owns,
+and the answer goes back on the same connection, so nothing an employee can write to disk can pass for your yes.
 
 Other employees never ask: a lean employee has no command tools at all, and one with plain `edit` is simply refused.
 
@@ -106,7 +123,16 @@ you ──► mail ──► guards ──► queue ──► one turn per emplo
 - **Mail is quoted.** Each message body reaches the reader between two marker lines that change every turn. Only the
   office's line above a body says who sent it, so a message cannot pass itself off as you or as the office.
 - **The office's own files are fenced off.** No employee's file tools may change the database, the settings, or another
-  employee's turn folder.
+  employee's turn folder. The same goes for the office's own program (`engine/`, `bin/`, `package.json`), because
+  whoever can change it can change what "asking you" means. The one way in is yours:
+  `office set <who> --office-code on` lets a single employee work on the program, and `off` takes it back. A project
+  folder, shared folder or working folder that holds the data folder is refused; one that holds the program is refused
+  for everyone but such an employee. This is checked again before every turn.
+- **Read-only means read-only.** Someone with your whole setup and the `read_only` permission gets the three reading
+  tools and nothing else; editing and command tools are refused by name, which outranks any "always allow" rule in
+  your own settings.
+- **Nothing an employee writes can redraw your terminal.** Everything the command prints has control codes and the
+  invisible characters that reorder text taken out.
 
 ## What stops a runaway
 
@@ -152,8 +178,8 @@ Adding a vendor means writing one adapter file.
 }
 ```
 
-`claudeSettings` is handed to every lean Claude session, so a guard hook of yours keeps working inside the confined
-profile. Employees with your own setup get your hooks from your own settings.
+`claudeSettings` is handed to every Claude session, lean or with your own setup, so a guard hook you put here is never
+left out. Employees with your own setup also get the hooks in your own Claude Code settings.
 
 ## Notes for Windows
 

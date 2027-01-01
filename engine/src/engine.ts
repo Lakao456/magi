@@ -10,12 +10,12 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSy
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:net';
 import type { Server, Socket } from 'node:net';
-import { isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join, sep } from 'node:path';
 import { emptyUsage } from './adapters/adapter.ts';
 import type { Adapter, SelfTest, TurnRequest, TurnResult } from './adapters/adapter.ts';
 import { ALWAYS_ASK, RULE_UNSAFE, TOOL_NAME, asksOwner, spellings } from './adapters/claude.ts';
 import { loadConfig, toolServerPath } from './config.ts';
-import { buildHandbook, buildWakeUp, oneLine, sharedNotesPath } from './handbook.ts';
+import { UNSEEN, buildHandbook, buildWakeUp, oneLine, sharedNotesPath } from './handbook.ts';
 import type { Neighbours, Target } from './handbook.ts';
 import { Store, newId } from './store.ts';
 import { OFFICE, USER, USER_NAME } from './types.ts';
@@ -40,7 +40,7 @@ export interface NewProject {
 export interface NewEmployee {
   projectId: string; name: string; title: string; description?: string; vendor: Vendor; model?: string; effort?: string;
   managerId?: string | null; profile?: Profile; permission?: Permission; vaultWrite?: boolean; dailyCallBudget?: number;
-  directLines?: string[]; tier?: Tier; cwd?: string | null; forkFrom?: string | null;
+  directLines?: string[]; tier?: Tier; cwd?: string | null; forkFrom?: string | null; officeCode?: boolean;
 }
 export type OfficeEvent = { type: string; [key: string]: unknown };
 export type ChatEntry =
@@ -59,23 +59,38 @@ const RESERVED = new Set([USER, USER_NAME, OFFICE]);
 const pairOf = (a: string, b: string) => [a, b].sort().join('~');
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-/** What an employee is asking to do, in one line: the command, the file, or the start of whatever else it is. */
+/** A request is kept and shown whole. One too large to read is refused instead of being shown in part. */
+export const REQUEST_LIMIT = 200_000;
+
+/** Characters that could hide text or move the cursor are written out, so they can be seen. Line breaks and tabs stay. */
+const visible = (s: string) => s.replace(UNSEEN, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+
+/**
+ * Everything an employee is asking to do: the tool, and every field of what it would be given, nothing left out.
+ * This is what the owner decides on. A field's own line breaks continue on lines that start with "|", so no value can
+ * pass for another field. With `max`, the text is cut there and `complete` says so.
+ */
+export function approvalText(a: Pick<Approval, 'tool' | 'input'>, max = Infinity): { text: string; complete: boolean; hidden: number } {
+  const lines = [`tool: ${visible(oneLine(a.tool, 200))}`];
+  for (const [k, v] of Object.entries(a.input)) {
+    const value = visible(typeof v === 'string' ? v : JSON.stringify(v, null, 1) ?? String(v)).replace(/\t/g, '    ');
+    const [first, ...rest] = value.split('\n');
+    lines.push(`${visible(oneLine(k, 80))}: ${first}`, ...rest.map((l) => `| ${l}`));
+  }
+  const text = lines.join('\n');
+  return text.length <= max ? { text, complete: true, hidden: 0 } : { text: text.slice(0, max), complete: false, hidden: text.length - max };
+}
+
+/** One line for a status column. Never the thing to decide on: it leaves fields out, and says when it does. */
 export function approvalSummary(a: Pick<Approval, 'tool' | 'input'>): string {
   const i = a.input as Record<string, unknown>;
   const main = i.command ?? i.file_path ?? i.path ?? i.url ?? i.pattern;
-  return `${a.tool}: ${oneLine(typeof main === 'string' ? main : JSON.stringify(i), 600)}`;
+  const s = visible(oneLine(typeof main === 'string' ? main : JSON.stringify(i), 100_000));
+  const more = s.length > 160 || (typeof main === 'string' && Object.keys(i).length > 1);
+  return `${visible(oneLine(a.tool, 120))}: ${s.slice(0, 160)}${more ? ' … (not all of it: see the full request)' : ''}`;
 }
 
-/** Enough of a request to show the owner and keep on record. The real input never passes through here. */
-function forRecord(input: unknown): Record<string, unknown> {
-  if (typeof input !== 'object' || input === null || Array.isArray(input)) return {};
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(input).slice(0, 40)) {
-    const s = typeof v === 'string' ? v : JSON.stringify(v) ?? '';
-    out[k.slice(0, 80)] = s.length > 4000 ? `${s.slice(0, 4000)} … (${s.length} characters in all)` : v;
-  }
-  return out;
-}
+const inside = (child: string, parent: string) => child === parent || child.startsWith(parent.endsWith(sep) ? parent : parent + sep);
 
 function pidAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch (err) { return (err as NodeJS.ErrnoException).code === 'EPERM'; }
@@ -97,6 +112,7 @@ export class Engine extends EventEmitter {
   private door: Server | null = null;
   private asking = new Map<string, Socket>();   // by approval id: the session waiting for the owner's answer
   private protect: string[] = [];
+  private protectCode: string[] = [];
 
   constructor(opts: EngineOptions) {
     super();
@@ -109,7 +125,7 @@ export class Engine extends EventEmitter {
     this.toolServer = opts.toolServer ?? toolServerPath();
     if (this.role === 'owner') {
       this.lock();
-      try { this.protect = this.protectRules(); } catch (err) { this.close(); throw err; }
+      try { this.protect = this.protectRules(); this.protectCode = this.codeRules(); } catch (err) { this.close(); throw err; }
       this.recover();
       this.listen();
     }
@@ -133,6 +149,54 @@ export class Engine extends EventEmitter {
       }
     }
     return rules;
+  }
+
+  /** Where this program lives: the folder that holds engine/ and bin/. */
+  private get codeRoot() { return dirname(dirname(dirname(this.toolServer))); }
+
+  /**
+   * The office's own program: the engine, the tool server that carries permission requests, the command. Whoever could
+   * change these could change what "asking the owner" means, so no employee's file tools may, unless the owner has said
+   * that this one employee works on the office itself.
+   */
+  private codeRules(): string[] {
+    const rules: string[] = [];
+    for (const root of spellings(this.codeRoot)) {
+      if (RULE_UNSAFE.test(root)) throw new Error(`The folder this program is in cannot have any of * ? [ ] { } ( ) ! or a backslash in its path: ${root}`);
+      for (const f of ['engine/**', 'bin/**', 'package.json']) rules.push(`Edit(/${root}/${f})`, `Write(/${root}/${f})`);
+    }
+    return rules;
+  }
+
+  /**
+   * A folder an employee works in must not hold the office itself. File rules only cover the file tools; inside its own
+   * working folders an employee's other tools (commands, in a sandbox that allows those folders) could reach the same files.
+   */
+  private checkFolder(real: string, what: string, mayHoldCode = false) {
+    for (const home of spellings(this.home)) {
+      if (inside(home, real)) throw new Error(`${what} cannot be the office's data folder or a folder above it: ${real}`);
+      if (inside(real, join(home, 'runs'))) throw new Error(`${what} cannot be inside the office's own records: ${real}`);
+    }
+    for (const root of spellings(this.codeRoot)) {
+      if (!mayHoldCode && (inside(join(root, 'engine'), real) || inside(real, join(root, 'engine')) || inside(real, join(root, 'bin')))) {
+        throw new Error(`${what} holds the office's own program (${root}). Only an employee you have allowed to change the office's code may work there.`);
+      }
+    }
+  }
+
+  /** Checked again before every turn: folders move, and an employee may have been hired before a rule existed. */
+  private folderTrouble(e: Employee): string | null {
+    const project = this.store.project(e.projectId);
+    try {
+      if (project) {
+        this.checkFolder(project.folder, 'The project folder');
+        for (const d of project.extraFolders) this.checkFolder(d, 'A shared folder');
+      }
+      if (e.cwd) this.checkFolder(e.cwd, `${e.name}'s working folder`, e.officeCode);
+      return null;
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
   }
 
   /**
@@ -171,7 +235,12 @@ export class Engine extends EventEmitter {
         const tool = oneLine(String(q.tool ?? ''), 120) || 'unknown';
         if (this.stopped()) return refuse('The office is stopped.');
         if (e.allow.includes(tool) && !ALWAYS_ASK.has(tool)) { sock.end(JSON.stringify({ behavior: 'allow' }) + '\n'); return; }
-        const a: Approval = { id: newId('apr'), employeeId: e.id, runId: String(q.run), tool, input: forRecord(q.input), state: 'open', note: null, createdAt: this.now(), decidedAt: null };
+        // The owner decides on exactly what would run. Anything too large to read in full is refused, never shown in part.
+        const input = typeof q.input === 'object' && q.input !== null && !Array.isArray(q.input) ? q.input as Record<string, unknown> : {};
+        if (approvalText({ tool, input }).text.length > REQUEST_LIMIT) {
+          return refuse('This is too large to put in front of the owner in one piece, so it was not allowed. Do it in smaller steps, or inside your own work folder.');
+        }
+        const a: Approval = { id: newId('apr'), employeeId: e.id, runId: String(q.run), tool, input, state: 'open', note: null, createdAt: this.now(), decidedAt: null };
         this.store.insert('approvals', a);
         this.asking.set(a.id, sock);
         sock.on('close', () => {
@@ -303,8 +372,10 @@ export class Engine extends EventEmitter {
   createProject(p: NewProject): Project {
     if (!p.name.trim()) throw new Error('A project needs a name.');
     const folder = this.realFolder(p.folder, 'The project folder');
+    this.checkFolder(folder, 'The project folder');
     // Shared folders are fenced off with permission rules, so they are stored as the real path and may not hold rule characters.
     const extraFolders = [...new Set((p.extraFolders ?? []).map((d) => this.realFolder(d, 'A shared folder', true)))];
+    for (const d of extraFolders) this.checkFolder(d, 'A shared folder');
     if (this.store.projects().some((x) => x.name.toLowerCase() === p.name.toLowerCase())) throw new Error(`There is already a project called ${p.name}.`);
     const project: Project = {
       id: newId('prj'), name: p.name.trim(), folder, extraFolders, brief: p.brief ?? '',
@@ -363,13 +434,14 @@ export class Engine extends EventEmitter {
     }
     for (const id of n.directLines ?? []) if (!this.store.employee(id)) throw new Error(`Direct line to an unknown employee: ${id}`);
     const cwd = n.cwd ? this.realFolder(n.cwd, 'The working folder') : null;
+    if (cwd) this.checkFolder(cwd, 'The working folder', !!n.officeCode);
     const def = this.config.defaultModels[n.vendor];
     const e: Employee = {
       id: newId('emp'), projectId: project.id, name: n.name, title: n.title, description: n.description ?? '', vendor: n.vendor,
       model: n.model || def.model, effort: n.effort ?? def.effort, managerId, profile: n.profile ?? 'lean',
       permission: n.permission ?? 'edit', vaultWrite: n.vaultWrite ?? false, status: 'idle', statusNote: null, sessionId: null,
       sessionTurns: 0, dailyCallBudget: n.dailyCallBudget ?? 0, failStreak: 0, directLines: n.directLines ?? [],
-      tier, cwd, forkFrom: n.forkFrom ?? null, archivedAt: null, allow: [], createdAt: this.now(),
+      tier, cwd, forkFrom: n.forkFrom ?? null, archivedAt: null, allow: [], officeCode: n.officeCode ?? false, createdAt: this.now(),
     };
     this.store.insert('employees', e);
     const boss = e.managerId ? this.nameOf(e.managerId) : USER_NAME;
@@ -378,7 +450,7 @@ export class Engine extends EventEmitter {
     return e;
   }
 
-  updateEmployee(id: string, patch: Partial<Pick<Employee, 'title' | 'description' | 'model' | 'effort' | 'permission' | 'profile' | 'vaultWrite' | 'dailyCallBudget' | 'directLines' | 'allow'>>) {
+  updateEmployee(id: string, patch: Partial<Pick<Employee, 'title' | 'description' | 'model' | 'effort' | 'permission' | 'profile' | 'vaultWrite' | 'dailyCallBudget' | 'directLines' | 'allow' | 'officeCode'>>) {
     this.need(this.store.employee(id), 'employee');
     this.setEmployee(id, patch);
     return this.store.employee(id)!;
@@ -779,6 +851,12 @@ export class Engine extends EventEmitter {
       const at = this.retryAt.get(id);
       if (at && at > now) { waitMs = Math.min(waitMs ?? Infinity, at - now); continue; }
       if (this.overBudget(e, now)) continue;
+      const trouble = this.folderTrouble(e);
+      if (trouble) {
+        this.setEmployee(id, { status: 'blocked', statusNote: trouble.slice(0, 300) });
+        this.ensureGuard({ kind: 'blocked', threadId: null, pairKey: null, employeeId: id, detail: `${e.name} was not started. ${trouble}` });
+        continue;
+      }
       this.begin(e);
       busy[e.vendor] = (busy[e.vendor] ?? 0) + 1;
       started++;
@@ -902,7 +980,7 @@ export class Engine extends EventEmitter {
         ...(asksOwner(e) && this.door ? { OFFICE_SOCKET: this.socketPath, OFFICE_RUN: runId } : {}),
       },
       toolServerPath: this.toolServer, timeoutMs: this.config.callTimeoutMs, signal: abort.signal,
-      claudeSettings: this.config.claudeSettings, protect: this.protect,
+      claudeSettings: this.config.claudeSettings, protect: e.officeCode ? this.protect : [...this.protect, ...this.protectCode],
       onEvent: (ev) => {
         if (ev.type === 'raw') { try { appendFileSync(join(runDir, 'stream.jsonl'), ev.line + '\n'); } catch { /* a debugging aid only */ } return; }
         this.emitEvent({ type: 'stream', employeeId: e.id, runId, event: ev });

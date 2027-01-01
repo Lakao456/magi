@@ -81,29 +81,36 @@ export function claudeArgs(req: TurnRequest, newSessionId: string): string[] {
   const args = ['-p', prompt, '--output-format', 'stream-json', '--verbose', '--model', e.model];
   if (e.effort) args.push('--effort', e.effort);
   const tools = TOOLS[e.permission];
+  const full = e.profile === 'full';
+  const lookOnly = full && e.permission === 'read_only';
   const deny = [...denyRules(req), ...(req.protect ?? [])];
-  if (e.profile === 'full') {
+  // With the owner's whole setup come the owner's own "always allow" rules. For someone who may only read, the tools
+  // that change things are refused by name, which outranks any such rule.
+  if (lookOnly) deny.push('Edit', 'Write', 'NotebookEdit', 'Bash', ...(process.platform === 'win32' ? ['PowerShell'] : []));
+  // The office's own safeguards (a hook that guards a folder, say) go to every employee, whichever setup they have.
+  const settings: Json = { ...(req.claudeSettings ?? {}) };
+  if (deny.length) settings.permissions = { ...(settings.permissions ?? {}), deny: [...(settings.permissions?.deny ?? []), ...deny] };
+  if (full) {
     // The owner's whole Claude Code setup (their settings, hooks, tool servers and skills), plus the office tools.
     // Reading is free and edits inside its own folders go through. Whatever the owner's own settings allow stays allowed.
     // Every other step that needs permission is refused, or, for someone who asks before acting, waits for the owner's yes.
     const ask = asksOwner(e);
-    args.push('--permission-mode', e.permission === 'read_only' ? 'dontAsk' : 'acceptEdits', '--mcp-config', mcpPath);
+    args.push('--permission-mode', lookOnly ? 'dontAsk' : 'acceptEdits', '--mcp-config', mcpPath);
+    // Read-only means read-only: the three reading tools and the office's own, nothing from other tool servers.
+    if (lookOnly) args.push('--tools', TOOLS.read_only.join(','), '--strict-mcp-config');
     if (ask) args.push('--permission-prompt-tool', GATE);
     args.push('--allowedTools', [...TOOLS.read_only, ...OFFICE_TOOLS, ...(ask ? e.allow.filter((t) => TOOL_NAME.test(t) && !ALWAYS_ASK.has(t)) : [])].join(','));
-    if (deny.length) args.push('--settings', JSON.stringify({ permissions: { deny } }));
   } else {
     args.push('--permission-mode', 'dontAsk', '--mcp-config', mcpPath);
-    const settings: Json = { ...(req.claudeSettings ?? {}) };
-    if (deny.length) settings.permissions = { ...(settings.permissions ?? {}), deny: [...(settings.permissions?.deny ?? []), ...deny] };
     args.push(
       '--restricted',                 // no user settings, no command tools, file tools confined to the working folders
       '--strict-mcp-config',          // only the office tool server
       '--disable-slash-commands',     // no skills listing
       '--tools', tools.join(','),
       '--allowedTools', [...tools, ...OFFICE_TOOLS].join(','),
-      '--settings', JSON.stringify(settings),
     );
   }
+  args.push('--settings', JSON.stringify(settings));
   args.push('--append-system-prompt', req.handbook);
   if (req.sessionId) args.push('--resume', req.sessionId);
   else if (req.forkFrom) args.push('--resume', req.forkFrom, '--fork-session');   // a copy: the original chat is left as it is

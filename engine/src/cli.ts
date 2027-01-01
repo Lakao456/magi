@@ -8,11 +8,24 @@ import { createInterface } from 'node:readline';
 import { ClaudeAdapter } from './adapters/claude.ts';
 import { CodexAdapter } from './adapters/codex.ts';
 import { officeHome } from './config.ts';
-import { Engine, approvalSummary } from './engine.ts';
+import { Engine, approvalText } from './engine.ts';
 import type { OfficeEvent } from './engine.ts';
+import { screenSafe } from './handbook.ts';
 import { findClaudeSession, importClaudeSession, listClaudeSessions } from './importer.ts';
 import { TEMPLATES } from './templates.ts';
 import type { Approval, Employee, Permission, Profile, Tier, Vendor } from './types.ts';
+
+// Everything this program prints goes through one filter. Much of it was written by employees, or comes out of files and
+// other programs, and none of it may move the cursor, recolour the screen, or reorder what the owner reads.
+for (const k of ['log', 'error'] as const) {
+  const raw = console[k].bind(console);
+  console[k] = (...parts: unknown[]) => raw(...parts.map((part) => screenSafe(typeof part === 'string' ? part : String(part))));
+}
+
+/** How much of a permission request is printed without being asked. A longer one must be opened before a yes counts. */
+const SCREEN = 6000;
+/** A yes or no typed sooner than this after a request came up was not meant for it. */
+const READ_MS = 2000;
 
 const HELP = `Agent Office
 
@@ -25,7 +38,8 @@ Talking
 
 Waiting for you
   office guards                                 everything that waits for a decision
-  office allow <id> [--always]                  yes (for a permission request, --always remembers the tool)
+  office show <id>                              a permission request in full: every field of what would run
+  office allow <id> [--always] [--read]         yes (--always remembers the tool; --read: you read a long one with "show")
   office deny <id> ["why"]  |  office end <id>  no to a permission request  |  stop a held task
   office verdict <review> approved|notes|rejected ["comment"]
   office stop [<who>]  |  office resume [<who>]  cut running turns (all, or one)  |  let them run again
@@ -38,6 +52,7 @@ The company
               [--manager <name>|owner] [--model M] [--effort E] [--permission read_only|edit|edit_run]
               [--profile lean|full] [--vault-write] [--budget N] [--replaces <name>]
   office set <who> [--title ..] [--job ..] [--model ..] [--effort ..] [--permission ..] [--vault-write on|off] [--budget N]
+                   [--office-code on|off]       may this employee change the office's own program (off for everyone at first)
   office move <who> <manager|owner>             change who a worker reports to
   office archive <who>                          let a worker go; its chat moves to the archive
   office archive                                the archive: everyone who left, and concluded projects
@@ -90,8 +105,19 @@ function projectNamed(office: Engine, name: string | undefined) {
   return p;
 }
 
+/**
+ * A permission request as the owner decides on it: the tool and every field of what it would be given.
+ * Up to `max` characters; when that is not all of it, the last line says so and says how to read the rest.
+ */
+function approvalLines(office: Engine, a: Approval, how: string, max = SCREEN): { lines: string[]; complete: boolean } {
+  const t = approvalText(a, max);
+  const lines = [`  [${a.id}] ${office.nameOf(a.employeeId)} asks for this:`, ...t.text.split('\n').map((l) => `      ${l}`)];
+  if (!t.complete) lines.push(`      ... and ${t.hidden} more characters that are NOT shown here. Read all of it first: ${how} ${a.id}`);
+  return { lines, complete: t.complete };
+}
+
 function printApproval(office: Engine, a: Approval) {
-  console.log(`  [${a.id}] ${office.nameOf(a.employeeId)} asks to use ${clip(approvalSummary(a), 400)}`);
+  for (const l of approvalLines(office, a, 'office show').lines) console.log(l);
 }
 
 /** What an event looks like in the terminal: no lines for the many events that are not worth one. */
@@ -120,8 +146,11 @@ function eventLines(office: Engine, ev: OfficeEvent, focus: string | null = null
     if (g.state === 'open') console.log(`${t}  NEEDS YOU [${g.id}] ${g.kind}: ${g.detail}`);
   } else if (ev.type === 'approval') {
     const a = ev.approval as Approval;
-    if (a.state === 'open') console.log(`${t}  NEEDS YOUR YES OR NO\n  [${a.id}] ${office.nameOf(a.employeeId)} asks to use ${clip(approvalSummary(a), 400)}`);
-    else console.log(`${t}  [${a.id}] ${a.state === 'allowed' ? 'allowed' : a.state === 'denied' ? 'refused' : `not answered (${a.note ?? 'expired'})`}`);
+    if (a.state === 'open') {
+      console.log(`${t}  NEEDS YOUR YES OR NO`);
+      for (const l of approvalLines(office, a, 'office show').lines) console.log(l);
+      console.log(`      office allow ${a.id}   |   office deny ${a.id} "why"`);
+    } else console.log(`${t}  [${a.id}] ${a.state === 'allowed' ? 'allowed' : a.state === 'denied' ? 'refused' : `not answered (${a.note ?? 'expired'})`}`);
   } else if (ev.type === 'vendor') {
     const v = ev.vendor as { vendor: string; state: string; detail: string | null };
     if (v.state !== 'ok' && v.state !== 'unknown') console.log(`${t}  ${v.vendor} is ${v.state}: ${clip(v.detail ?? '')}`);
@@ -210,11 +239,18 @@ function printGuards(office: Engine) {
   for (const r of s.reviewsForOwner) console.log(`[${r.id}] review: ${r.title} (from ${office.nameOf(r.requesterId)})${r.files.length ? `\n    ${r.files.join('\n    ')}` : ''}\n    office verdict ${r.id} approved|notes|rejected "comment"`);
 }
 
-function answer(office: Engine, id: string, action: 'allow' | 'deny' | 'end', opts: { always?: boolean; note?: string } = {}) {
+function answer(office: Engine, id: string, action: 'allow' | 'deny' | 'end', opts: { always?: boolean; note?: string; read?: boolean } = {}) {
   if (id.startsWith('apr_')) {
+    const before = office.store.approval(id);
+    if (!before) throw new Error(`There is no request ${id}.`);
+    if (before.state !== 'open') { console.log(`Too late: [${id}] was ${before.state === 'expired' ? 'no longer waiting' : before.state}.`); return; }
+    // A yes is to the whole request. One too long to have been printed by "status" or "guards" has to be opened first.
+    if (action === 'allow' && !opts.read && !approvalText(before, SCREEN).complete) {
+      throw new Error(`[${id}] is longer than what has been shown to you. Read all of it with "office show ${id}", then "office allow ${id} --read".`);
+    }
     const a = office.decide(id, action === 'allow' ? 'allow' : 'deny', opts);
-    console.log(a.state === 'allowed' ? `Allowed${opts.always ? `, and ${office.nameOf(a.employeeId)} may use ${a.tool} from now on without asking` : ''}.`
-      : a.state === 'denied' ? 'Refused.' : `Too late: that request was ${a.state === 'expired' ? 'no longer waiting' : a.state}.`);
+    console.log(a.state === 'allowed' ? `Allowed [${id}]${opts.always ? `, and ${office.nameOf(a.employeeId)} may use ${a.tool} from now on without asking` : ''}.`
+      : a.state === 'denied' ? `Refused [${id}].` : `Too late: [${id}] was ${a.state === 'expired' ? 'no longer waiting' : a.state}.`);
   } else {
     const g = office.resolveGuard(id, action === 'allow' ? 'allow' : 'stop');
     console.log(g.state === 'resolved' ? `Done: ${action === 'allow' ? 'allowed to continue' : 'stopped there'}.` : 'Still open: part of it is still on hold.');
@@ -222,25 +258,73 @@ function answer(office: Engine, id: string, action: 'allow' | 'deny' | 'end', op
 }
 
 const TALK_HELP = `  Type a message and press Enter to send it to the employee named in the prompt.
-  y / n / a        answer the oldest permission request: yes, no, or yes and always allow that tool
+  y / n / a        answer the permission request named in the prompt: yes, no, or yes and always allow that tool
+                   (only one request is up at a time; the next is shown, in full, after you answer)
+  /show [id]       a permission request in full   /allow <id>  /deny <id> [why]   answer one by its id
   /to <who>        talk to someone else        /status    the company
   /chat            this employee's chat so far   /guards    what waits for you
-  /allow <id>  /deny <id> [why]  /end <id>       answer a specific request or hold
+  /end <id>        stop a held task
   /stop            cut this employee's turn      /resume    let it run again
   /archive         the archive page             /quit      close the office`;
 
 async function talk(office: Engine, first: Employee | null) {
   let cur = first;
-  const waiting: string[] = [];   // open permission requests, oldest first
+  // Permission requests. Only one is "up" at a time, and y / n / a answer that one and no other: it is named in the
+  // prompt, it was printed whole, and it has been on screen long enough to have been meant.
+  const waiting: string[] = [];          // open requests, oldest first
+  const read = new Set<string>();        // requests printed here in full
+  let up = null as { id: string; at: number } | null;
+  let settled: string | null = null;     // the last request whose outcome was printed
   const rl = createInterface({ input: process.stdin, output: process.stdout });
-  const prompt = () => { rl.setPrompt(cur ? `you -> ${cur.name}> ` : 'nobody chosen> '); rl.prompt(true); };
+  const prompt = () => {
+    rl.setPrompt(`${cur ? `you -> ${cur.name}` : 'nobody chosen'}${up ? `  (y / n / a answers ${up.id})` : ''}> `);
+    rl.prompt(true);
+  };
+  const raise = (id: string, heading: string): string[] => {
+    const a = office.store.approval(id);
+    if (!a || a.state !== 'open') return [];
+    const v = approvalLines(office, a, '/show');
+    if (v.complete) read.add(id);
+    up = { id, at: Date.now() };
+    return [heading, ...v.lines, v.complete
+      ? `  y = yes   n = no   a = yes, and always allow this tool        (this answers ${id})`
+      : `  Not all of it is shown, so y and a are off until you have read it: /show ${id}        n = no`];
+  };
+  const decideHere = (id: string, action: 'allow' | 'deny', opts: { always?: boolean; note?: string } = {}) => {
+    const a = office.store.approval(id);
+    if (!a) throw new Error(`There is no request ${id}.`);
+    if (a.state !== 'open') { console.log(`[${id}] is no longer waiting (${a.state}).`); return; }
+    settled = null;
+    // Said before it is done: the outcome, and the next request if there is one, are printed by the events this raises.
+    console.log(`Answering [${id}] from ${office.nameOf(a.employeeId)}: ${action === 'deny' ? 'no' : opts.always ? `yes, and ${a.tool} is allowed from now on` : 'yes'}.`);
+    const after = office.decide(id, action, opts);
+    if (settled !== id) console.log(`[${id}] ${after.state === 'allowed' ? 'allowed' : after.state === 'denied' ? 'refused' : after.state}.`);
+  };
   office.on('event', (ev: OfficeEvent) => {
+    let lines: string[];
     if (ev.type === 'approval') {
       const a = ev.approval as Approval;
-      if (a.state === 'open') waiting.push(a.id); else { const i = waiting.indexOf(a.id); if (i >= 0) waiting.splice(i, 1); }
-    }
-    const lines = eventLines(office, ev, cur?.id ?? '');
-    if (ev.type === 'approval' && (ev.approval as Approval).state === 'open') lines.push('  y = yes   n = no   a = yes, and always allow this tool');
+      const t = time(Date.now());
+      if (a.state === 'open') {
+        if (!waiting.includes(a.id)) waiting.push(a.id);
+        lines = up
+          ? [`${t}  Another request is waiting: [${a.id}] from ${office.nameOf(a.employeeId)}. It is shown after [${up.id}] is answered. y / n / a still answer [${up.id}].`]
+          : raise(a.id, `${t}  NEEDS YOUR YES OR NO`);
+      } else {
+        lines = eventLines(office, ev, cur?.id ?? '');
+        settled = a.id;
+        const i = waiting.indexOf(a.id);
+        if (i >= 0) waiting.splice(i, 1);
+        read.delete(a.id);
+        if (up?.id === a.id) {
+          up = null;
+          while (waiting.length && !up) {
+            const next = raise(waiting[0], `${t}  NEXT REQUEST. This is a different one; read it before you answer.`);
+            if (next.length) lines.push(...next); else waiting.shift();
+          }
+        }
+      }
+    } else lines = eventLines(office, ev, cur?.id ?? '');
     // What the employee in front of you says is read as it arrives.
     if (cur && ((ev.type === 'run.end' && ev.employeeId === cur.id) || (ev.type === 'message' && (ev.message as { fromId: string }).fromId === cur.id))) setImmediate(() => { try { office.markRead(cur!.id); } catch { /* closing */ } });
     if (!lines.length) return;
@@ -257,8 +341,13 @@ async function talk(office: Engine, first: Employee | null) {
     try {
       const low = line.toLowerCase();
       if (!line) { /* nothing */ }
-      else if (waiting.length && ['y', 'yes', 'n', 'no', 'a', 'always'].includes(low)) {
-        answer(office, waiting[0], low.startsWith('n') ? 'deny' : 'allow', { always: low.startsWith('a') });
+      else if (up && ['y', 'yes', 'n', 'no', 'a', 'always'].includes(low)) {
+        const { id, at } = up;
+        const yes = !low.startsWith('n');
+        if (office.store.approval(id)?.state !== 'open') console.log(`[${id}] is no longer waiting. Nothing was answered.`);
+        else if (Date.now() - at < READ_MS) console.log(`[${id}] came up less than ${READ_MS / 1000} seconds ago, so that was not taken as an answer to it. Read it, then answer again.`);
+        else if (yes && !read.has(id)) console.log(`Not all of [${id}] has been shown. Read it with /show ${id}, then answer.`);
+        else decideHere(id, yes ? 'allow' : 'deny', { always: low.startsWith('a') });
       } else if (line.startsWith('/')) {
         const [cmd, ...args] = line.slice(1).split(/\s+/);
         if (cmd === 'quit' || cmd === 'exit') break;
@@ -268,7 +357,20 @@ async function talk(office: Engine, first: Employee | null) {
         else if (cmd === 'guards') printGuards(office);
         else if (cmd === 'archive') printArchive(office);
         else if (cmd === 'chat') { if (cur) { printChat(office, cur); office.markRead(cur.id); } }
-        else if (cmd === 'allow' || cmd === 'deny' || cmd === 'end') answer(office, args[0] ?? '', cmd, { always: args.includes('always') || args.includes('--always'), note: cmd === 'deny' ? args.slice(1).join(' ') : undefined });
+        else if (cmd === 'show') {
+          const id = args[0] ?? up?.id ?? '';
+          const a = office.store.approval(id);
+          if (!a) console.log(id ? `There is no request ${id}.` : 'No request is waiting.');
+          else {
+            for (const l of approvalLines(office, a, '/show', Infinity).lines) console.log(l);
+            console.log(`  (end of [${a.id}]; ${a.state === 'open' ? 'waiting for your answer' : a.state})`);
+            if (a.state === 'open') { read.add(a.id); if (up?.id === a.id) up.at = Date.now(); }
+          }
+        } else if ((cmd === 'allow' || cmd === 'deny') && (args[0] ?? '').startsWith('apr_')) {
+          // By id, so it cannot land on another request. A yes still needs the whole request to have been on screen.
+          if (cmd === 'allow' && !read.has(args[0])) console.log(`You have not been shown all of [${args[0]}] here. Read it with /show ${args[0]}, then /allow ${args[0]}.`);
+          else decideHere(args[0], cmd, { always: args.includes('always') || args.includes('--always'), note: cmd === 'deny' ? args.slice(1).join(' ') : undefined });
+        } else if (cmd === 'allow' || cmd === 'deny' || cmd === 'end') answer(office, args[0] ?? '', cmd);
         else if (cmd === 'stop') { if (cur) { office.stopEmployee(cur.id); console.log(`${cur.name} is stopped. Its mail stays queued; /resume lets it run again.`); } }
         else if (cmd === 'resume') { if (office.stopped()) office.resumeAll(); if (cur) office.resumeEmployee(cur.id); console.log('Running again.'); }
         else console.log(`No command /${cmd}. /help lists them.`);
@@ -326,6 +428,7 @@ async function main() {
       const common = {
         name: pos[1], vendor, description: [flag('job') ?? tpl?.description, flag('focus')].filter(Boolean).join(' ') || undefined, permission, model: flag('model'), effort: flag('effort'),
         profile: flag('profile') as Profile | undefined, vaultWrite: !!flag('vault-write'), dailyCallBudget: Number(flag('budget') ?? 0),
+        officeCode: flag('office-code') === 'on',
       };
       let e: Employee;
       if (flag('replaces')) {
@@ -352,9 +455,10 @@ async function main() {
       if (flag('vault-write')) patch.vaultWrite = flag('vault-write') !== 'off';
       if (flag('budget')) patch.dailyCallBudget = Number(flag('budget'));
       if (flag('forget-allowed')) patch.allow = [];
+      if (flag('office-code')) { if (!['on', 'off'].includes(flag('office-code')!)) throw new Error('Say --office-code on or --office-code off.'); patch.officeCode = flag('office-code') === 'on'; }
       if (!Object.keys(patch).length) throw new Error('Nothing to change. See "office help".');
       const now = office.updateEmployee(e.id, patch);
-      console.log(`${now.name}: ${now.title} (${now.vendor} ${now.model}${now.effort ? `/${now.effort}` : ''}; ${now.permission}${now.vaultWrite ? '; may edit shared folders' : ''}). `
+      console.log(`${now.name}: ${now.title} (${now.vendor} ${now.model}${now.effort ? `/${now.effort}` : ''}; ${now.permission}${now.vaultWrite ? '; may edit shared folders' : ''}${now.officeCode ? "; MAY CHANGE THE OFFICE'S OWN PROGRAM" : ''}). `
         + 'A model or job change applies from the next turn; the job text only reaches a conversation that has not started yet.');
 
     } else if (cmd === 'move') {
@@ -426,8 +530,14 @@ async function main() {
     } else if (cmd === 'guards') {
       printGuards(office);
 
+    } else if (cmd === 'show') {
+      const a = office.store.approval(pos[0] ?? '');
+      if (!a) throw new Error(pos[0] ? `There is no request ${pos[0]}. "office guards" lists what is waiting.` : 'Say which request: office show <id>.');
+      for (const l of approvalLines(office, a, 'office show', Infinity).lines) console.log(l);
+      console.log(`  (end of [${a.id}]; ${a.state === 'open' ? `waiting: office allow ${a.id} --read   |   office deny ${a.id} "why"` : a.state})`);
+
     } else if (cmd === 'allow' || cmd === 'end' || cmd === 'deny') {
-      answer(office, pos[0] ?? '', cmd, { always: !!flag('always'), note: cmd === 'deny' ? pos[1] : undefined });
+      answer(office, pos[0] ?? '', cmd, { always: !!flag('always'), read: !!flag('read'), note: cmd === 'deny' ? pos[1] : undefined });
 
     } else if (cmd === 'verdict') {
       const state = pos[1] === 'approved' ? 'approved' : pos[1] === 'rejected' ? 'rejected' : pos[1] === 'notes' ? 'approved_with_notes' : null;

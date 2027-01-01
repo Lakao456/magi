@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS employees (
   permission TEXT NOT NULL, vault_write INTEGER NOT NULL, status TEXT NOT NULL, status_note TEXT, session_id TEXT,
   session_turns INTEGER NOT NULL, daily_call_budget INTEGER NOT NULL, fail_streak INTEGER NOT NULL,
   direct_lines TEXT NOT NULL, tier TEXT NOT NULL DEFAULT 'worker', cwd TEXT, fork_from TEXT, archived_at INTEGER,
-  allow TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL);
+  allow TEXT NOT NULL DEFAULT '[]', office_code INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS approvals (
   id TEXT PRIMARY KEY, employee_id TEXT NOT NULL, run_id TEXT NOT NULL, tool TEXT NOT NULL, input TEXT NOT NULL,
   state TEXT NOT NULL, note TEXT, created_at INTEGER NOT NULL, decided_at INTEGER);
@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS vendor_state (
 `;
 
 const JSON_FIELDS = new Set(['extraFolders', 'files', 'directLines', 'usage', 'allow', 'input']);
-const BOOL_FIELDS = new Set(['vaultWrite', 'present', 'auto', 'passive']);
+const BOOL_FIELDS = new Set(['vaultWrite', 'present', 'auto', 'passive', 'officeCode']);
 const snake = (s: string) => s.replace(/[A-Z]/g, (c) => '_' + c.toLowerCase());
 const camel = (s: string) => s.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
 
@@ -105,6 +105,7 @@ export class Store {
     this.ensureColumn('employees', 'fork_from', 'TEXT');
     this.ensureColumn('employees', 'archived_at', 'INTEGER');
     this.ensureColumn('employees', 'allow', "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn('employees', 'office_code', 'INTEGER NOT NULL DEFAULT 0');
     this.journalPath = join(dir, 'journal.jsonl');
   }
 
