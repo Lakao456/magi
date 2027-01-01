@@ -96,6 +96,8 @@ function parse(argv: string[]) {
   return { pos, flags, flag: (k: string) => flags[k]?.[0] };
 }
 
+/** One backslash. */
+const BS = String.fromCharCode(92);
 const time = (t: number | null) => (t ? new Date(t).toTimeString().slice(0, 8) : '--:--:--');
 const day = (t: number | null) => (t ? new Date(t).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : 'never');
 const clip = (s: string, n = 160) => { const one = s.replace(/\s+/g, ' ').trim(); return one.length > n ? one.slice(0, n - 1) + '…' : one; };
@@ -498,7 +500,10 @@ async function main() {
         const d = await describePack(file);
         console.log(`${d.employee.name} (${clip(d.employee.title, 60)}; ${d.employee.vendor} ${d.employee.model || 'default model'}), from the project ${d.project || 'unknown'}.`);
         console.log(`Packed ${day(d.packedAt)}: ${d.turns} turn${d.turns === 1 ? '' : 's'}, ${d.mail} message${d.mail === 1 ? '' : 's'}${d.record ? `, conversation record ${size(d.record.bytes)}` : ', no conversation record'}.`);
-        if (d.folder) console.log(`It worked in ${d.folder}\nThat folder is used only if you say so by typing it: --keep-folder "${d.folder}". Otherwise the project's own.`);
+        // The folder's name comes from the file and is printed to be copied into a shell, so it is quoted in the one way
+        // a shell reads nothing into: single quotes, with any single quote inside written out.
+        const quoted = d.folder ? `'${d.folder.split("'").join(`'${BS}''`)}'` : '';
+        if (d.folder) console.log(`It worked in ${d.folder}\nThat folder is used only if you say so by typing it: --keep-folder ${quoted}\nOtherwise the project's own.`);
         console.log('Bring it in: office unpack <file> <project> [name]. Only a file you packed yourself or trust.');
       } else {
         const project = projectNamed(office, pos[1]);
