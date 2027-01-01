@@ -188,7 +188,8 @@ Only bring in a file you packed yourself or trust: it decides what the new emplo
 reason someone brought in **asks before commands** even when your own hires act without asking (`edit_run`; a Codex
 employee, who cannot ask, joins `read_only`), and works in the project's own folder. Raise the permission in the
 chat's message box once you are happy with it. The folder the file names is used only when you tick it in the dialog
-(`--keep-folder` in the terminal); it is shown as the disk resolves it, and that exact path is what you agree to.
+(in the terminal: `--keep-folder <folder>`, typed as `office unpack <file>` prints it); it is shown as the disk
+resolves it, and that exact path is what you agree to.
 
 ## Asking you first
 

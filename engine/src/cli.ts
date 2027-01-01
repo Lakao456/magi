@@ -70,9 +70,10 @@ Carrying chats over from Claude Code
 
 Keeping a chat, or moving it to another machine
   office pack <who | archive id> [file${PACK_EXT}]   the whole chat in one file: what was said, and what the employee remembers
-  office unpack <file> <project> [name] [--keep-folder]
+  office unpack <file> <project> [name] [--keep-folder <folder>]
                                                 a new employee that carries on from a packed chat, asking before commands (Codex: read only);
-                                                --keep-folder: work in the folder the file names, not the project's own
+                                                --keep-folder: work in the folder the file names, not the project's own;
+                                                type that folder as "office unpack <file>" prints it
   office unpack <file>                          only say what the file holds
 
   office selftest                               one small real call to Claude and to Codex
@@ -497,16 +498,13 @@ async function main() {
         const d = await describePack(file);
         console.log(`${d.employee.name} (${clip(d.employee.title, 60)}; ${d.employee.vendor} ${d.employee.model || 'default model'}), from the project ${d.project || 'unknown'}.`);
         console.log(`Packed ${day(d.packedAt)}: ${d.turns} turn${d.turns === 1 ? '' : 's'}, ${d.mail} message${d.mail === 1 ? '' : 's'}${d.record ? `, conversation record ${size(d.record.bytes)}` : ', no conversation record'}.`);
-        if (d.folder) console.log(`It worked in ${d.folder}. That folder is used only with --keep-folder; otherwise the project's own.`);
+        if (d.folder) console.log(`It worked in ${d.folder}\nThat folder is used only if you say so by typing it: --keep-folder "${d.folder}". Otherwise the project's own.`);
         console.log('Bring it in: office unpack <file> <project> [name]. Only a file you packed yourself or trust.');
       } else {
         const project = projectNamed(office, pos[1]);
-        let keepFolder: string | null = null;
-        if (flag('keep-folder')) {
-          keepFolder = (await describePack(file)).folder;
-          if (!keepFolder) throw new Error('The folder this file names is not on this machine (or cannot be shown whole), so there is nothing to keep. Leave out --keep-folder.');
-          console.log(`Working folder, as the file names it: ${keepFolder}`);
-        }
+        // The yes to a folder is the folder itself, typed by the owner. The file is never asked what to agree to.
+        const keepFolder = flag('keep-folder') ?? null;
+        if (keepFolder === 'true') throw new Error('Say which folder: --keep-folder <folder>, typed as "office unpack <file>" prints it. Leave the option out to work in the project\'s own folder.');
         const e = await unpackChat(office, file, { projectId: project.id, name: pos[2], keepFolder });
         console.log(`${e.name} has joined ${project.name} (${e.vendor} ${e.model}; ${e.permission}), reporting to ${e.managerId ? office.nameOf(e.managerId) : 'you'}.`);
         console.log('They remember the packed conversation and carry on from it when you first write to them.');
