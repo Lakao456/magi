@@ -28,6 +28,8 @@ export interface TurnRequest {
   toolEnv: Record<string, string>;
   toolServerPath: string;
   timeoutMs: number;
+  /** Cut the turn when the program has printed nothing for this long. 0 or absent = never. */
+  quietMs?: number;
   signal: AbortSignal;
   onEvent?: (e: StreamEvent) => void;
   claudeSettings?: Record<string, unknown> | null;
@@ -64,6 +66,14 @@ export interface Adapter {
   vendor: Vendor;
   runTurn(req: TurnRequest): Promise<TurnResult>;
   selfTest(): Promise<SelfTest>;
+}
+
+/** Why a turn was cut for time, in words for the owner. */
+export function timeoutText(ended: 'timeout' | 'quiet', req: Pick<TurnRequest, 'timeoutMs' | 'quietMs'>): string {
+  const min = (ms: number) => `${Math.max(1, Math.round(ms / 60_000))} min`;
+  return ended === 'quiet'
+    ? `nothing came from the program for ${min(req.quietMs ?? 0)}, so the turn was taken to be stuck`
+    : `the turn was still running after ${min(req.timeoutMs)}, the longest a turn may take`;
 }
 
 export const emptyUsage = (): Usage => ({

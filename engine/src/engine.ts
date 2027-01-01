@@ -6,22 +6,24 @@
 //
 // Nothing here talks to a model directly: that is the adapters' job.
 import { EventEmitter } from 'node:events';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 import type { Server, Socket } from 'node:net';
-import { dirname, isAbsolute, join, sep } from 'node:path';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { emptyUsage } from './adapters/adapter.ts';
 import type { Adapter, SelfTest, TurnRequest, TurnResult } from './adapters/adapter.ts';
 import { ALWAYS_ASK, RULE_UNSAFE, TOOL_NAME, asksOwner, spellings } from './adapters/claude.ts';
 import { loadConfig, toolServerPath } from './config.ts';
 import { UNSEEN, buildHandbook, buildWakeUp, oneLine, sharedNotesPath } from './handbook.ts';
 import type { Neighbours, Target } from './handbook.ts';
-import { Store, newId } from './store.ts';
+import { alive, claudeRecord, commandFile, remoteCommand, remoteDone, remotePid } from './remote.ts';
+import type { RemoteMode, RemoteSpec, RemoteState } from './remote.ts';
+import { POLICIES, Store, newId } from './store.ts';
 import { OFFICE, USER, USER_NAME } from './types.ts';
 import type {
   Approval, Config, Employee, EmployeeStatus, Guard, GuardKind, Item, Message, MessageKind, Permission, Profile, Project,
-  Review, Run, Tier, Usage, Vendor, VendorState,
+  Proposal, Review, Run, Tier, Usage, Vendor, VendorState,
 } from './types.ts';
 
 export interface EngineOptions {
@@ -32,6 +34,12 @@ export interface EngineOptions {
   role?: 'owner' | 'client';
   now?: () => number;
   toolServer?: string;
+  /**
+   * Other folders that hold this program, named by whoever starts the office. `source`: where it was built from, closed
+   * like the folder it runs from. `sealed`: a built app; closed to every employee, the one let in to the code included,
+   * and so is the program inside it.
+   */
+  program?: { source?: string[]; sealed?: string[] };
 }
 
 export interface NewProject {
@@ -140,21 +148,38 @@ export class Engine extends EventEmitter {
   private dead = false;
   private door: Server | null = null;
   private asking = new Map<string, Socket>();   // by approval id: the session waiting for the owner's answer
+  private configOver: Partial<Config>;
   private protect: string[] = [];
   private protectCode: string[] = [];
+  private protectSealed: string[] = [];
+  /** Folders that hold this program and that the one employee let in to the code may work in. */
+  private openRoots: string[] = [];
+  /** Folders that hold this program and that nobody works in: a built app, and the program inside it. */
+  private sealedRoots: string[] = [];
 
   constructor(opts: EngineOptions) {
     super();
     this.home = opts.home;
     this.role = opts.role ?? 'owner';
     this.store = new Store(opts.home);
+    this.configOver = opts.config ?? {};
     this.config = loadConfig(opts.home, opts.config);
     this.adapters = opts.adapters;
     this.now = opts.now ?? Date.now;
     this.toolServer = opts.toolServer ?? toolServerPath();
+    const named = (list: string[] = []) => [...new Set(list.filter((p) => isAbsolute(p)).map((p) => resolve(p)))];
+    const sealed = named(opts.program?.sealed);
+    const open = named([this.codeRoot, ...(opts.program?.source ?? [])]);
+    this.sealedRoots = [...sealed, ...open.filter((r) => !sealed.includes(r) && sealed.some((app) => within(r, app)))];
+    this.openRoots = open.filter((r) => !this.sealedRoots.includes(r));
     if (this.role === 'owner') {
       this.lock();
-      try { this.protect = this.protectRules(); this.protectCode = this.codeRules(); } catch (err) { this.close(); throw err; }
+      try {
+        this.protect = this.protectRules();
+        this.protectCode = this.codeRules(this.openRoots);
+        this.protectSealed = this.codeRules(this.sealedRoots);
+      } catch (err) { this.close(); throw err; }
+      this.policies();
       this.recover();
       this.listen();
     }
@@ -173,14 +198,14 @@ export class Engine extends EventEmitter {
     const rules: string[] = [];
     for (const root of spellings(this.home)) {
       if (RULE_UNSAFE.test(root)) throw new Error(`The data folder cannot have any of * ? [ ] { } ( ) ! or a backslash in its path: ${root}`);
-      for (const f of ['office.db', 'office.db-wal', 'office.db-shm', 'journal.jsonl', 'config.json', 'engine.lock', 'STOP', 'runs/**']) {
+      for (const f of ['office.db', 'office.db-wal', 'office.db-shm', 'journal.jsonl', 'config.json', 'engine.lock', 'STOP', 'runs/**', 'remote/**']) {
         rules.push(`Edit(/${root}/${f})`, `Write(/${root}/${f})`);
       }
     }
     return rules;
   }
 
-  /** Where this program lives: the folder that holds engine/ and bin/. */
+  /** Where this program runs from: the folder that holds engine/ and bin/. */
   private get codeRoot() { return dirname(dirname(dirname(this.toolServer))); }
 
   /**
@@ -188,13 +213,17 @@ export class Engine extends EventEmitter {
    * that shows a request and takes the owner's answer, and the packages all of these load. Whoever could change any of
    * them could change what "asking the owner" means, so no employee's file tools may, unless the owner has said that
    * this one employee works on the office itself. The whole folder is closed, so a part added later is closed too; the
-   * parts that matter most are also named one by one.
+   * parts that matter most are also named one by one. The same goes for each folder the program is in: the one it runs
+   * from, the one it was built from, and a built app (which stays closed to that one employee as well: what runs is what
+   * the owner built, until the owner builds it again).
    */
-  private codeRules(): string[] {
+  private codeRules(roots: string[]): string[] {
     const rules: string[] = [];
-    for (const root of spellings(this.codeRoot)) {
-      if (RULE_UNSAFE.test(root)) throw new Error(`The folder this program is in cannot have any of * ? [ ] { } ( ) ! or a backslash in its path: ${root}`);
-      for (const f of ['**', 'engine/**', 'bin/**', 'app/**', 'node_modules/**', 'package.json', 'package-lock.json']) rules.push(`Edit(/${root}/${f})`, `Write(/${root}/${f})`);
+    for (const folder of roots) {
+      for (const root of spellings(folder)) {
+        if (RULE_UNSAFE.test(root)) throw new Error(`The folder this program is in cannot have any of * ? [ ] { } ( ) ! or a backslash in its path: ${root}`);
+        for (const f of ['**', 'engine/**', 'bin/**', 'app/**', 'node_modules/**', 'package.json', 'package-lock.json']) rules.push(`Edit(/${root}/${f})`, `Write(/${root}/${f})`);
+      }
     }
     return rules;
   }
@@ -206,10 +235,14 @@ export class Engine extends EventEmitter {
   private checkFolder(real: string, what: string, mayHoldCode = false) {
     if (within(this.home, real)) throw new Error(`${what} cannot be the office's data folder or a folder above it: ${real}`);
     if (within(real, join(this.home, 'runs'))) throw new Error(`${what} cannot be inside the office's own records: ${real}`);
-    const root = this.codeRoot;
+    for (const root of this.sealedRoots) {
+      if (within(root, real) || within(real, root)) throw new Error(`${what} holds the built Agent Office app or is inside it (${root}). No employee works there.`);
+    }
     // Anywhere in the program's folder, or above it: the engine, the window (app/), the command, the packages they load.
-    if (!mayHoldCode && (within(root, real) || within(real, root))) {
-      throw new Error(`${what} holds the office's own program or is inside it (${root}). Only an employee you have allowed to change the office's code may work there.`);
+    if (!mayHoldCode) for (const root of this.openRoots) {
+      if (within(root, real) || within(real, root)) {
+        throw new Error(`${what} holds the office's own program or is inside it (${root}). Only an employee you have allowed to change the office's code may work there.`);
+      }
     }
   }
 
@@ -451,13 +484,8 @@ export class Engine extends EventEmitter {
     const project = this.need(this.store.project(n.projectId), 'project');
     if (project.status === 'concluded') throw new Error(`${project.name} has concluded. Reopen it by restoring its manager.`);
     const tier = n.tier ?? 'worker';
-    if (!NAME.test(n.name) || RESERVED.has(n.name.toLowerCase())) throw new Error(`"${n.name}" cannot be used as a name: up to 24 letters, digits, - or _, starting with a letter.`);
+    this.checkName(n.name, project, tier);
     const everyone = this.store.active();
-    const lower = n.name.toLowerCase();
-    // Names are addresses. A worker's must be free in its project; a manager's or the orchestrator's in the whole company,
-    // because people in other projects write to them.
-    const clash = everyone.find((x) => x.name.toLowerCase() === lower && (x.projectId === project.id || tier !== 'worker' || x.tier !== 'worker'));
-    if (clash) throw new Error(clash.projectId === project.id ? `${project.name} already has an employee called ${n.name}.` : `The name ${n.name} is taken by ${clash.title} in another project.`);
 
     const chief = everyone.find((x) => x.tier === 'orchestrator');
     let managerId = n.managerId ?? null;
@@ -477,10 +505,14 @@ export class Engine extends EventEmitter {
     const cwd = n.cwd ? this.realFolder(n.cwd, 'The working folder') : null;
     if (cwd) this.checkFolder(cwd, 'The working folder', !!n.officeCode);
     const def = this.config.defaultModels[n.vendor];
+    const permission = n.permission ?? this.config.defaultPermission;
     const e: Employee = {
       id: newId('emp'), projectId: project.id, name: n.name, title: n.title, description: n.description ?? '', vendor: n.vendor,
-      model: n.model || def.model, effort: n.effort ?? def.effort, managerId, profile: n.profile ?? 'lean',
-      permission: n.permission ?? 'edit', vaultWrite: n.vaultWrite ?? false, status: 'idle', statusNote: null, sessionId: null,
+      model: n.model || def.model, effort: n.effort ?? def.effort, managerId,
+      // Asking the owner, and acting without asking, both need the owner's whole setup; the cut-down one is for the rest.
+      profile: n.profile ?? (permission === 'bypass' || permission === 'edit_run' ? 'full' : 'lean'),
+      // The orchestrator and the managers keep the vault; a worker writes there only when the hire says so.
+      permission, vaultWrite: n.vaultWrite ?? tier !== 'worker', status: 'idle', statusNote: null, sessionId: null,
       sessionTurns: 0, dailyCallBudget: n.dailyCallBudget ?? 0, failStreak: 0, directLines: n.directLines ?? [],
       tier, cwd, forkFrom: n.forkFrom ?? null, archivedAt: null, allow: [], officeCode: n.officeCode ?? false, createdAt: this.now(),
     };
@@ -492,9 +524,127 @@ export class Engine extends EventEmitter {
   }
 
   updateEmployee(id: string, patch: Partial<Pick<Employee, 'title' | 'description' | 'model' | 'effort' | 'permission' | 'profile' | 'vaultWrite' | 'dailyCallBudget' | 'directLines' | 'allow' | 'officeCode'>>) {
-    this.need(this.store.employee(id), 'employee');
-    this.setEmployee(id, patch);
+    const e = this.need(this.store.employee(id), 'employee');
+    const next = { ...patch };
+    // Asking the owner, and acting without asking, both need the owner's whole Claude Code setup.
+    if (e.vendor === 'claude' && (next.permission === 'edit_run' || next.permission === 'bypass') && next.profile === undefined) next.profile = 'full';
+    this.setEmployee(id, next);
     return this.store.employee(id)!;
+  }
+
+  /** Names are addresses. A worker's must be free in its project; a manager's or the orchestrator's in the whole company, because people in other projects write to them. */
+  private checkName(name: string, project: Project, tier: Tier, except?: string) {
+    if (!NAME.test(name) || RESERVED.has(name.toLowerCase())) throw new Error(`"${name}" cannot be used as a name: up to 24 letters, digits, - or _, starting with a letter.`);
+    const lower = name.toLowerCase();
+    const clash = this.store.active().find((x) => x.id !== except && x.name.toLowerCase() === lower && (x.projectId === project.id || tier !== 'worker' || x.tier !== 'worker'));
+    if (clash) throw new Error(clash.projectId === project.id ? `${project.name} already has an employee called ${name}.` : `The name ${name} is taken by ${clash.title} in another project.`);
+  }
+
+  /**
+   * A new name for someone employed now. Nothing of theirs moves: the chat, the conversation and the desk stay; only the
+   * address changes, so they and everyone who may write to them are told.
+   */
+  renameEmployee(id: string, name: string): Employee {
+    const e = this.need(this.store.employee(id), 'employee');
+    if (e.status === 'archived') throw new Error('Someone in the archive keeps the name they left with. Restore them first.');
+    if (e.status === 'working' || this.live.has(id)) throw new Error(`${e.name} is in the middle of a turn. Rename them when it ends.`);
+    if (name === e.name) return e;
+    this.checkName(name, this.need(this.store.project(e.projectId), 'project'), e.tier, id);
+    this.setEmployee(id, { name });
+    const now = this.store.employee(id)!;
+    this.tellIfInSession(id, `Office update: the owner has renamed you. You are now ${name}; you were ${e.name}. Your work and this conversation carry on as they were.`);
+    this.tellNeighbours(now, `Office update: ${e.name} is now called ${name}. Use the new name when you write to them.`);
+    return now;
+  }
+
+  /**
+   * The owner takes up an employee's suggestion: the new employee joins the suggester's project (under the suggester
+   * when that is a manager or the orchestrator, beside it otherwise), and the hand-off brief is its first mail.
+   */
+  hireProposal(id: string, over: Partial<Pick<NewEmployee, 'name' | 'title' | 'description' | 'vendor' | 'model' | 'effort' | 'permission' | 'managerId'>> & { brief?: string } = {}): Employee {
+    const p = this.need(this.store.proposal(id), 'suggestion');
+    if (p.state !== 'open') throw new Error('That suggestion has been answered already.');
+    const by = this.need(this.store.employee(p.employeeId), 'employee');
+    if (by.status === 'archived') throw new Error(`${by.name} has left; hire from the side panel instead.`);
+    const e = this.addEmployee({
+      projectId: by.projectId, tier: 'worker', name: over.name ?? p.name, title: over.title ?? p.title, description: over.description ?? p.job,
+      vendor: over.vendor ?? by.vendor, model: over.model, effort: over.effort, permission: over.permission,
+      managerId: over.managerId !== undefined ? over.managerId : by.tier === 'worker' ? by.managerId : by.id,
+    });
+    this.store.update('proposals', id, { state: 'hired', hiredId: e.id, decidedAt: this.now() });
+    this.emitEvent({ type: 'proposal', proposal: this.store.proposal(id) });
+    const brief = (over.brief ?? p.brief).trim();
+    if (brief) this.send(e.id, `Hand-off from ${by.name} (${by.title}), passed on by the owner:\n\n${brief}`, { files: p.files });
+    return e;
+  }
+
+  dismissProposal(id: string): Proposal {
+    const p = this.need(this.store.proposal(id), 'suggestion');
+    if (p.state === 'open') {
+      this.store.update('proposals', id, { state: 'dismissed', decidedAt: this.now() });
+      this.emitEvent({ type: 'proposal', proposal: this.store.proposal(id) });
+    }
+    return this.store.proposal(id)!;
+  }
+
+  /**
+   * Settings the owner changes from the window. Written into config.json beside whatever else is there (house rules,
+   * a guard hook), and used from the next turn on. Turns that are running keep what they started with.
+   */
+  setConfig(patch: Partial<Pick<Config, 'defaultModels' | 'defaultPermission' | 'maxConcurrent' | 'vendorDailyCalls' | 'vaultRoundDays' | 'callTimeoutMs' | 'quietTimeoutMs'>>): Config {
+    const path = join(this.home, 'config.json');
+    let file: Record<string, unknown> = {};
+    if (existsSync(path)) {
+      try { file = JSON.parse(readFileSync(path, 'utf8')); } catch (err) { throw new Error(`${path} is not valid JSON, so it was left alone: ${err}`); }
+      if (typeof file !== 'object' || file === null || Array.isArray(file)) throw new Error(`${path} does not hold settings, so it was left alone.`);
+    }
+    const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined) continue;
+      file[k] = isObj(v) && isObj(file[k]) ? { ...(file[k] as object), ...v } : v;
+    }
+    const part = `${path}.${process.pid}.part`;
+    writeFileSync(part, JSON.stringify(file, null, 2) + '\n');
+    renameSync(part, path);
+    Object.assign(this.config, loadConfig(this.home, this.configOver));
+    this.emitEvent({ type: 'config' });
+    return this.config;
+  }
+
+  /**
+   * Changes of house policy that also reach people already employed. Each is applied once per office and recorded, so
+   * whatever the owner sets by hand afterwards stays as set. Nobody's chat or conversation is touched: the next turn of
+   * each simply starts with the new settings.
+   */
+  private policies() {
+    const once = (key: string, apply: () => void) => {
+      if (!POLICIES.includes(key)) throw new Error(`Policy ${key} is not on the list in store.ts.`);
+      if (this.store.meta(key) === 'done') return;
+      this.store.tx(() => { apply(); this.store.setMeta(key, 'done'); });
+    };
+    // 2 Jan 2027, by the owner: everyone acts without asking; the orchestrator and the managers keep the vault; and
+    // nobody runs on Sonnet unless they are hired for small, repetitive work from now on.
+    once('policy:2027-01-02', () => {
+      for (const e of this.store.active()) {
+        const patch: Partial<Employee> = {};
+        if (e.permission !== 'bypass') patch.permission = 'bypass';
+        if (e.vendor === 'claude' && e.profile !== 'full') patch.profile = 'full';
+        if (e.tier !== 'worker' && !e.vaultWrite) patch.vaultWrite = true;
+        if (e.vendor === 'claude' && /sonnet/i.test(e.model)) patch.model = 'opus';
+        if (Object.keys(patch).length) this.store.update('employees', e.id, patch);
+      }
+    });
+  }
+
+  /** Standing duties, brought up with the mail of a turn that is happening anyway. The office never starts a turn for one. */
+  private reminders(e: Employee, project: Project, now: number): string[] {
+    const days = this.config.vaultRoundDays;
+    if (!(days > 0) || e.tier === 'worker' || !e.vaultWrite || !project.extraFolders.length) return [];
+    const key = `vaultRound:${e.id}`;
+    const last = Number(this.store.meta(key)) || e.createdAt;
+    if (now - last < days * 86_400_000) return [];
+    this.store.setMeta(key, String(now));
+    return [`a vault round is due (the last one was ${Math.floor((now - last) / 86_400_000)} days ago). Deal with this turn's mail first. Then do the round, or hand it to an employee, or say in your answer when you will: see "Keeping the vault" in your instructions.`];
   }
 
   /**
@@ -548,6 +698,7 @@ export class Engine extends EventEmitter {
     if (e.status === 'archived') return;
     if (e.tier === 'orchestrator') throw new Error(`${e.name} is the orchestrator and stays for the life of the company.`);
     if (e.tier === 'manager' && !concluding) throw new Error(`${e.name} manages ${this.store.project(e.projectId)?.name} and stays until that project concludes. Conclude the project to let them go.`);
+    if (this.remoteOf(id)) throw new Error(`${e.name}'s chat is open in a terminal. Take it back first.`);
     if (!concluding) for (const r of this.store.reports(id)) this.reparent(r.id, e.managerId);
     const l = this.live.get(id);
     if (l) { l.reason = 'archive'; l.abort.abort(); }
@@ -800,6 +951,7 @@ export class Engine extends EventEmitter {
   /** Cut the running turn now. Its mail goes back in the queue and waits for resumeEmployee(). */
   stopEmployee(id: string) {
     const e = this.need(this.store.employee(id), 'employee');
+    if (this.remoteOf(id)) return;   // its chat is in a terminal: there is no turn of the office's to cut
     const l = this.live.get(id);
     if (l) { l.reason = 'owner'; l.abort.abort(); }
     // A client cannot reach the process; the owner sees the status on its next tick and cuts the turn.
@@ -809,6 +961,7 @@ export class Engine extends EventEmitter {
   /** Let the running turn finish, then take no more mail until resumed. */
   pauseEmployee(id: string) {
     const e = this.need(this.store.employee(id), 'employee');
+    if (this.remoteOf(id)) return;
     if (this.live.has(id)) this.pauseAfter.add(id);
     else if (e.status !== 'archived') this.setEmployee(id, { status: 'paused', statusNote: 'Paused by the owner.' });
   }
@@ -816,6 +969,8 @@ export class Engine extends EventEmitter {
   resumeEmployee(id: string) {
     const e = this.need(this.store.employee(id), 'employee');
     if (e.status === 'archived' || e.status === 'working') return;
+    // Two programs must never write to one conversation: the chat comes back first.
+    if (this.remoteOf(id)) throw new Error(`${e.name}'s chat is open in a terminal. Take it back first, then it carries on here.`);
     this.pauseAfter.delete(id);
     this.retryAt.delete(id);
     this.setEmployee(id, { status: 'idle', statusNote: null, failStreak: 0 });
@@ -826,8 +981,136 @@ export class Engine extends EventEmitter {
 
   /** Forget the conversation: the next turn starts clean, with the handbook again. Saves tokens on a long-lived employee. */
   freshSession(id: string) {
-    this.need(this.store.employee(id), 'employee');
+    const e = this.need(this.store.employee(id), 'employee');
+    if (this.remoteOf(id)) throw new Error(`${e.name}'s chat is open in a terminal. Take it back first.`);
     this.setEmployee(id, { sessionId: null, sessionTurns: 0 });
+  }
+
+  // ------------------------------------------------------------------ a chat opened in a terminal, and Remote Control
+
+  /** The chat that is out of the office's hands, if this employee's is. */
+  remoteOf(id: string): RemoteState | null {
+    const v = this.store.meta(`remote:${id}`);
+    if (!v) return null;
+    try { return JSON.parse(v) as RemoteState; } catch { return null; }
+  }
+
+  /**
+   * Hand an employee's chat to the owner in a terminal: the program's own screen and, for Claude, Remote Control, so it
+   * can be carried on from a phone. Returns the file a terminal has to run. From here until the chat is back, the office
+   * starts no turn for this employee: its mail waits.
+   */
+  startRemote(id: string, mode: RemoteMode): { script: string } {
+    if (this.role !== 'owner') throw new Error('Only the office that runs the turns can hand a chat over. Do it from its window.');
+    const e = this.need(this.store.employee(id), 'employee');
+    const project = this.need(this.store.project(e.projectId), 'project');
+    if (mode !== 'remote' && mode !== 'terminal') throw new Error('A chat is opened in a terminal, or in a terminal with Remote Control.');
+    if (e.status === 'archived') throw new Error(`${e.name} has left the office. Restore them first.`);
+    if (this.remoteOf(id)) throw new Error(`${e.name}'s chat is already open in a terminal.`);
+    if (e.status === 'working' || this.live.has(id)) throw new Error(`${e.name} is in the middle of a turn. Let it end, or stop it, then try again.`);
+    if (mode === 'remote' && e.vendor !== 'claude') throw new Error('Remote Control is part of Claude. A Codex chat can be opened in a terminal.');
+    if (!e.sessionId && (e.forkFrom || e.vendor !== 'claude')) throw new Error(`${e.name} has not had a turn here yet. Write to them once, then open the chat.`);
+    const trouble = this.folderTrouble(e);
+    if (trouble) throw new Error(trouble);
+
+    const dir = join(this.home, 'remote', e.id);
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const state: RemoteState = { mode, startedAt: this.now(), sessionId: e.sessionId ?? randomUUID(), fresh: !e.sessionId, dir, runId: newId('run'), outboxAt: 0, askedEnd: null };
+    const outbox = join(dir, 'outbox.jsonl');
+    writeFileSync(outbox, '');
+    const allowed = this.allowedFor(e);
+    const desk = this.desk(e, project, this.neighbours(e), allowed);
+    const toolEnv = { OFFICE_EMPLOYEE: e.name, OFFICE_ALLOWED: JSON.stringify(allowed.map((a) => a.name)), OFFICE_OUTBOX: outbox };
+    const mcpPath = join(dir, 'mcp.json');
+    writeFileSync(mcpPath, JSON.stringify({ mcpServers: { office: { command: process.execPath, args: [this.toolServer], env: toolEnv } } }), { mode: 0o600 });
+    const { bin, args } = remoteCommand({ ...desk, toolEnv }, { mode, sessionId: state.sessionId, fresh: state.fresh, mcpPath });
+    const spec: RemoteSpec = {
+      // The terminal has its own idea of where programs are; the office's is the one its employees already run with.
+      bin, args, cwd: desk.cwd, env: process.env.PATH ? { PATH: process.env.PATH } : {}, pidFile: join(dir, 'pid'), doneFile: join(dir, 'done'),
+      banner: [`Agent Office: this is ${e.name}'s chat (${e.title}).`,
+        mode === 'remote' ? 'It is also on Remote Control: open Claude on your phone or claude.ai/code and pick this chat by name.' : 'Everything the program can do is here: its commands, connectors and skills.',
+        'The office sends this employee nothing until you are done. To hand the chat back: /exit, or close this window, or "Take back" in the office.'],
+    };
+    const specPath = join(dir, 'spec.json');
+    writeFileSync(specPath, JSON.stringify(spec), { mode: 0o600 });
+    const script = join(dir, `${e.name}.command`);
+    writeFileSync(script, commandFile(process.execPath, join(dirname(this.toolServer), '..', 'src', 'remote-run.ts'), specPath), { mode: 0o700 });
+    chmodSync(script, 0o700);
+
+    this.pauseAfter.delete(id);
+    this.retryAt.delete(id);
+    this.store.setMeta(`remote:${id}`, JSON.stringify(state));
+    this.setEmployee(id, { status: 'paused', statusNote: mode === 'remote' ? 'On Remote Control, in a terminal. Mail waits until the chat is back.' : 'Open in a terminal. Mail waits until the chat is back.' });
+    return { script };
+  }
+
+  /** The owner wants the chat back: the program in the terminal is asked to leave, and the office takes over when it has. */
+  endRemote(id: string) {
+    const st = this.remoteOf(id);
+    if (!st) return;
+    if (this.role !== 'owner') throw new Error('Only the office that runs the turns can take a chat back. Do it from its window.');
+    const pid = remotePid(st.dir);
+    if (pid !== null && alive(pid) && !remoteDone(st.dir)) {
+      try { process.kill(pid, 'SIGHUP'); } catch { /* it went by itself */ }
+      this.store.setMeta(`remote:${id}`, JSON.stringify({ ...st, askedEnd: this.now() }));
+      this.kick();
+    } else this.finishRemote(id, st);
+  }
+
+  /** What an employee sent with the office tools while its chat is out: delivered as it comes, each line once. */
+  private remoteMail(e: Employee, st: RemoteState): RemoteState {
+    let all: Buffer;
+    try { all = readFileSync(join(st.dir, 'outbox.jsonl')); } catch { return st; }
+    const end = all.lastIndexOf(10) + 1;
+    if (end <= st.outboxAt) return st;
+    const part = join(st.dir, 'outbox.part');
+    writeFileSync(part, all.subarray(st.outboxAt, end));
+    this.ingest(e, st.runId, null, part);
+    const next = { ...st, outboxAt: end };
+    this.store.setMeta(`remote:${e.id}`, JSON.stringify(next));
+    return next;
+  }
+
+  private finishRemote(id: string, st: RemoteState) {
+    const e = this.store.employee(id);
+    const used = remotePid(st.dir) !== null || remoteDone(st.dir);
+    if (e) {
+      st = this.remoteMail(e, st);
+      const now = this.now();
+      if (used) {
+        const hhmm = (t: number) => new Date(t).toTimeString().slice(0, 5);
+        const how = st.mode === 'remote' ? 'On Remote Control and in a terminal' : 'Open in a terminal';
+        // Recorded as one turn, so the chat shows when the conversation moved on without it.
+        this.store.insert('runs', { id: st.runId, employeeId: id, vendor: e.vendor, status: 'ok', errorKind: null, error: null,
+          text: `${how} with the owner, ${hhmm(st.startedAt)} to ${hhmm(now)}. What was said there is in ${e.name}'s memory, not in this chat.`,
+          sessionId: st.sessionId, usage: null, startedAt: st.startedAt, endedAt: now } satisfies Run);
+      }
+      const project = this.store.project(e.projectId);
+      const kept = used && st.fresh && e.vendor === 'claude' && claudeRecord(e.cwd ?? project?.folder ?? '', st.sessionId);
+      if (e.status === 'paused') this.setEmployee(id, { status: 'idle', statusNote: null, ...(kept ? { sessionId: st.sessionId } : {}), ...(used ? { sessionTurns: e.sessionTurns + 1 } : {}) });
+      else if (kept) this.setEmployee(id, { sessionId: st.sessionId });
+    }
+    this.store.setMeta(`remote:${id}`, '');
+    // With the spec gone, a terminal that opens late starts nothing.
+    rmSync(st.dir, { recursive: true, force: true });
+    if (e) this.emitEvent({ type: 'employee', employee: this.store.employee(id) });
+    this.kick();
+  }
+
+  /** Chats that are out: deliver what they sent, and take back the ones whose terminal has closed. */
+  private sweepRemote(now: number) {
+    for (const row of this.store.rows<{ key: string; value: string }>("SELECT key, value FROM meta WHERE key LIKE 'remote:%' AND value != ''")) {
+      const id = row.key.slice('remote:'.length);
+      let st = this.remoteOf(id);
+      const e = this.store.employee(id);
+      if (!st || !e) { this.store.setMeta(row.key, ''); continue; }
+      st = this.remoteMail(e, st);
+      const pid = remotePid(st.dir);
+      if (remoteDone(st.dir) || (pid !== null && !alive(pid))) { this.finishRemote(id, st); continue; }
+      // Asked to leave and still there: it is not mid-sentence with anyone any more, so it is closed.
+      if (st.askedEnd !== null && pid !== null && now - st.askedEnd > 8000) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+    }
   }
 
   // ------------------------------------------------------------------ reviews
@@ -865,6 +1148,7 @@ export class Engine extends EventEmitter {
     const now = this.now();
     this.sweep(now);
     this.sweepApprovals(now);
+    this.sweepRemote(now);
     const stopped = this.stopped();
     // Stops asked for from another process (the command line, later the window) arrive as state.
     for (const [id, l] of this.live) {
@@ -974,6 +1258,22 @@ export class Engine extends EventEmitter {
 
   // ------------------------------------------------------------------ one turn
 
+  /**
+   * Where an employee works, what it may see and change, and the rules that fence it in. One place, so a turn and a
+   * chat opened in a terminal are held to exactly the same.
+   */
+  private desk(e: Employee, project: Project, who: Neighbours, allowed: Array<{ id: string; name: string }>) {
+    // Someone with a working folder of their own still sees the team's folder, where the shared notes are.
+    const cwd = e.cwd ?? project.folder;
+    const team = cwd === project.folder ? [] : [project.folder];
+    return {
+      employee: e, handbook: buildHandbook(e, project, who, allowed.map((a) => a.name), this.config), cwd,
+      addDirs: [...team, ...project.extraFolders], writableDirs: [...team, ...(e.vaultWrite ? project.extraFolders : [])],
+      toolServerPath: this.toolServer, claudeSettings: this.config.claudeSettings,
+      protect: [...this.protect, ...this.protectSealed, ...(e.officeCode ? [] : this.protectCode)],
+    };
+  }
+
   private begin(e: Employee) {
     const adapter = this.adapters[e.vendor]!;
     const project = this.store.project(e.projectId)!;
@@ -1006,22 +1306,17 @@ export class Engine extends EventEmitter {
     const freshKey = `fresh:${e.id}`;
     const fresh = this.store.meta(freshKey) === '1';
     if (fresh) this.store.setMeta(freshKey, '0');
-    const prompt = buildWakeUp({ batch, nameOf: (id) => this.nameOf(id), target, retry: !fresh && !!e.sessionId && batch.some((m) => m.deliveredAt !== null), fresh });
+    const prompt = buildWakeUp({ batch, nameOf: (id) => this.nameOf(id), target, retry: !fresh && !!e.sessionId && batch.some((m) => m.deliveredAt !== null), fresh,
+      reminders: this.reminders(e, project, now) });
 
     const abort = new AbortController();
-    // Someone with a working folder of their own still sees the team's folder, where the shared notes are.
-    const cwd = e.cwd ?? project.folder;
-    const team = cwd === project.folder ? [] : [project.folder];
     const req: TurnRequest = {
-      employee: e, prompt, handbook: buildHandbook(e, project, who, allowed.map((a) => a.name), this.config),
-      sessionId: e.sessionId, forkFrom: e.forkFrom, cwd, addDirs: [...team, ...project.extraFolders],
-      writableDirs: [...team, ...(e.vaultWrite ? project.extraFolders : [])], runDir,
+      ...this.desk(e, project, who, allowed), prompt, sessionId: e.sessionId, forkFrom: e.forkFrom, runDir,
       toolEnv: {
         OFFICE_EMPLOYEE: e.name, OFFICE_ALLOWED: JSON.stringify(allowed.map((a) => a.name)), OFFICE_OUTBOX: outbox,
         ...(asksOwner(e) && this.door ? { OFFICE_SOCKET: this.socketPath, OFFICE_RUN: runId } : {}),
       },
-      toolServerPath: this.toolServer, timeoutMs: this.config.callTimeoutMs, signal: abort.signal,
-      claudeSettings: this.config.claudeSettings, protect: e.officeCode ? this.protect : [...this.protect, ...this.protectCode],
+      timeoutMs: this.config.callTimeoutMs, quietMs: this.config.quietTimeoutMs, signal: abort.signal,
       onEvent: (ev) => {
         if (ev.type === 'raw') { try { appendFileSync(join(runDir, 'stream.jsonl'), ev.line + '\n'); } catch { /* a debugging aid only */ } return; }
         this.emitEvent({ type: 'stream', employeeId: e.id, runId, event: ev });
@@ -1184,6 +1479,19 @@ export class Engine extends EventEmitter {
           ref, text: typeof o.text === 'string' ? o.text.slice(0, 8000) : null, present: o.path ? existsSync(String(o.path)) : true, createdAt: this.now() };
         this.store.insert('items', item);
         this.emitEvent({ type: 'item', item });
+      } else if (o.type === 'suggest') {
+        // A suggestion to hire. Kept short and few: it is a card for the owner, not a queue.
+        const name = oneLine(String(o.name ?? ''), 24).toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[^a-z]+|-+$/g, '').slice(0, 24);
+        const brief = typeof o.brief === 'string' ? o.brief.trim().slice(0, 20_000) : '';
+        const open = this.store.openProposals(e.id);
+        if (!name || !brief || open.length >= 5 || open.some((p) => p.name === name)) continue;
+        const proposal: Proposal = {
+          id: newId('prp'), employeeId: e.id, runId, name, title: oneLine(String(o.title ?? ''), 120) || 'Employee',
+          job: typeof o.job === 'string' ? o.job.trim().slice(0, 4000) : '', brief, files: paths(o.files), why: oneLine(String(o.why ?? ''), 400),
+          state: 'open', hiredId: null, createdAt: this.now(), decidedAt: null,
+        };
+        this.store.insert('proposals', proposal);
+        this.emitEvent({ type: 'proposal', proposal });
       } else if (o.type === 'review') {
         const reviewer = o.reviewer ? allowed.find((a) => a.name === o.reviewer) : { id: e.managerId ?? USER, name: '' };
         if (!reviewer) { refused.add(String(o.reviewer)); continue; }

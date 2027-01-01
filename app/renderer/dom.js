@@ -50,6 +50,28 @@ export function svg(tag, attrs = {}, ns = 'http://www.w3.org/2000/svg') {
 /** @param {string} label @param {(e: MouseEvent) => void} onclick @param {string} [kind] @param {Record<string, any>} [more] */
 export const btn = (label, onclick, kind = '', more = {}) => h('button', { class: `btn ${kind}`.trim(), type: 'button', onclick, ...more }, label);
 
+/** The window's own few icons: one stroke, 16 by 16, drawn in the colour of the text around them. */
+const ICONS = /** @type {Record<string, string>} */ ({
+  plus: 'M8 3.5v9M3.5 8h9',
+  right: 'M6 4l4 4-4 4',
+  down: 'M4 6l4 4 4-4',
+  'panel-left': 'M2.5 3.5h11v9h-11zM6 3.5v9',
+  'panel-right': 'M2.5 3.5h11v9h-11zM10 3.5v9',
+  up: 'M8 12.5v-9M4.5 7L8 3.5 11.5 7',
+  clip: 'M10.6 5.4l-4.3 4.3a1.2 1.2 0 001.7 1.7l4.6-4.6a2.4 2.4 0 00-3.4-3.4L4.5 8.1a3.6 3.6 0 005.1 5.1l3.6-3.6',
+  x: 'M4.5 4.5l7 7M11.5 4.5l-7 7',
+});
+/** @param {string} name @param {number} [size] */
+export function icon(name, size = 16) {
+  const s = svg('svg', { width: size, height: size, viewBox: '0 0 16 16', fill: 'none', class: 'ic', 'aria-hidden': 'true' });
+  s.append(svg('path', { d: ICONS[name] ?? '', stroke: 'currentColor', 'stroke-width': 1.3, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }));
+  return s;
+}
+/** A button that is only an icon. @param {string} name @param {string} title @param {(e: MouseEvent) => void} onclick @param {string} [cls] */
+export const ibtn = (name, title, onclick, cls = '') => h('button', { class: `ibtn ${cls}`.trim(), type: 'button', title, 'aria-label': title, onclick }, icon(name));
+/** A choice drawn as plain text with a small arrow. @param {HTMLSelectElement} select */
+export const pickWrap = (select) => h('span', { class: 'pick-wrap' }, select, icon('down', 12));
+
 // ------------------------------------------------------------------ words for numbers and times
 
 const two = (/** @type {number} */ n) => String(n).padStart(2, '0');
@@ -96,16 +118,24 @@ export function modelName(model) {
 }
 export const effortName = (/** @type {string} */ e) => (e === 'xhigh' ? 'Extra high' : e ? e[0].toUpperCase() + e.slice(1) : 'Default');
 
-/** What to call the state an employee is in, and which colour it gets. @param {any} e */
+const PERMISSION = /** @type {Record<string, string>} */ ({ bypass: 'Bypass permissions', edit_run: 'Edit and run commands', edit: 'Edit files, ask before commands', read_only: 'Read only' });
+export const permissionName = (/** @type {string} */ p) => PERMISSION[p] ?? p;
+
+/**
+ * What to call the state an employee is in. `word` is what the team panel shows beside the name: nothing at all when
+ * there is nothing to say. Amber (waiting, resume) waits for the owner, red (blocked) has stopped, the rest is grey.
+ * @param {any} e
+ */
 export function stateOf(e) {
-  if (e.status === 'archived') return { key: 'gone', label: 'Left the office' };
-  if (e.status === 'blocked') return { key: 'blocked', label: 'Blocked' };
-  if (e.status === 'interrupted') return { key: 'blocked', label: 'Interrupted' };
-  if (e.waiting > 0) return { key: 'waiting', label: 'Waiting for you' };
-  if (e.status === 'working') return { key: 'working', label: 'Working' };
-  if (e.status === 'paused') return { key: 'paused', label: 'Paused' };
-  if (e.notOpened) return { key: 'idle', label: 'Not opened yet' };
-  return { key: 'idle', label: e.queued ? 'In the queue' : 'Idle' };
+  if (e.status === 'archived') return { key: 'gone', label: 'Left the office', word: '' };
+  if (e.remote) return e.remote.mode === 'remote' ? { key: 'remote', label: 'On Remote Control', word: 'On remote' } : { key: 'remote', label: 'Open in Terminal', word: 'In Terminal' };
+  if (e.status === 'blocked') return { key: 'blocked', label: 'Stopped', word: 'Stopped' };
+  if (e.status === 'interrupted') return { key: 'resume', label: 'Needs a Resume', word: 'Needs a Resume' };
+  if (e.waiting > 0) return { key: 'waiting', label: 'Needs you', word: 'Needs you' };
+  if (e.status === 'working') return { key: 'working', label: 'Working', word: 'Working' };
+  if (e.status === 'paused') return { key: 'paused', label: 'Paused', word: 'Paused' };
+  if (e.notOpened) return { key: 'idle', label: 'Not opened yet', word: '' };
+  return { key: 'idle', label: e.queued ? 'In the queue' : 'At rest', word: e.queued ? 'Queued' : '' };
 }
 
 // ------------------------------------------------------------------ an employee's words, laid out

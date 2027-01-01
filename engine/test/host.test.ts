@@ -167,17 +167,18 @@ test('a yes from the window counts only once the request has been in front of th
   b.office.close();
 });
 
-test('the window may ask only for what is on its list, and only change a model or an effort', async () => {
+test('the window may ask only for what is on its list, and never hand out the right to change the office', async () => {
   const b = bench();
   const dev = b.hire('dev', 'claude');
   const host = new Host(b.office);
   for (const m of ['updateEmployee', 'addEmployee', 'close', 'constructor', '__proto__', 'toString', 'office']) {
     assert.throws(() => host.call(m, [dev.id, { permission: 'edit_run' }]), /does not know the request/, m);
   }
-  const before = b.office.store.employee(dev.id)!;
-  host.call('set', [dev.id, { model: 'opus', effort: 'high', permission: 'edit_run', officeCode: true }]);
+  assert.equal(b.office.store.employee(dev.id)!.permission, 'bypass', 'a new employee is never asked');
+  host.call('set', [dev.id, { model: 'opus', effort: 'high', permission: 'edit_run', title: 'Developer', officeCode: true }]);
   const after = b.office.store.employee(dev.id)!;
-  assert.deepEqual([after.model, after.effort, after.permission, after.officeCode], ['opus', 'high', before.permission, false]);
+  assert.deepEqual([after.model, after.effort, after.permission, after.title, after.officeCode], ['opus', 'high', 'edit_run', 'Developer', false]);
+  assert.throws(() => host.call('set', [dev.id, { permission: 'root' }]), /permission/i);
   assert.throws(() => host.call('set', [dev.id, { model: 'opus --dangerously-skip-permissions' }]), /not a model name/);
   assert.throws(() => host.call('set', [dev.id, { effort: 'maximum' }]), /not an effort level/);
   assert.throws(() => host.call('send', [dev.id, 'Look at this.', ['/nowhere/at/all.png']]), /not there/);

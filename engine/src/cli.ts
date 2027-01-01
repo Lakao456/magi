@@ -7,12 +7,15 @@
 import { createInterface } from 'node:readline';
 import { ClaudeAdapter } from './adapters/claude.ts';
 import { CodexAdapter } from './adapters/codex.ts';
-import { officeHome } from './config.ts';
+import { isAbsolute, join, resolve } from 'node:path';
+import { officeHome, programFolders } from './config.ts';
 import { Engine, approvalText } from './engine.ts';
 import type { OfficeEvent } from './engine.ts';
 import { screenSafe } from './handbook.ts';
 import { findClaudeSession, importClaudeSession, listClaudeSessions } from './importer.ts';
+import { PACK_EXT, describePack, packChat, unpackChat } from './pack.ts';
 import { TEMPLATES } from './templates.ts';
+import { PERMISSIONS } from './types.ts';
 import type { Approval, Employee, Permission, Profile, Tier, Vendor } from './types.ts';
 
 // Everything this program prints goes through one filter. Much of it was written by employees, or comes out of files and
@@ -47,12 +50,14 @@ Waiting for you
 The company
   office project add <name> <folder> [--share <folder>]... [--brief "..."] [--budget N]
   office hire <project> <name> --vendor claude|codex [--tier orchestrator|manager|worker]
-              [--as orchestrator|manager|lead|writer|builder|critic|researcher] [--title "..."]
+              [--as orchestrator|manager|lead|writer|builder|critic|researcher|keeper|runner] [--title "..."]
               [--job "..." (replaces the ready-made job)] [--focus "..." (added to it)]
-              [--manager <name>|owner] [--model M] [--effort E] [--permission read_only|edit|edit_run]
+              [--manager <name>|owner] [--model M] [--effort E] [--permission read_only|edit|edit_run|bypass]
               [--profile lean|full] [--vault-write] [--budget N] [--replaces <name>]
+              (nothing said: acts without asking, on Opus; "--as runner" is Sonnet for small repeated work)
   office set <who> [--title ..] [--job ..] [--model ..] [--effort ..] [--permission ..] [--vault-write on|off] [--budget N]
                    [--office-code on|off]       may this employee change the office's own program (off for everyone at first)
+  office rename <who> <new name>                a new name; the chat and the conversation stay
   office move <who> <manager|owner>             change who a worker reports to
   office archive <who>                          let a worker go; its chat moves to the archive
   office archive                                the archive: everyone who left, and concluded projects
@@ -62,6 +67,11 @@ The company
 Carrying chats over from Claude Code
   office sessions [--days N] [--all]            conversations on this machine, newest first
   office import <session id> <project> <name> [--title "..."] [--manager <name>|owner] [--model M]
+
+Keeping a chat, or moving it to another machine
+  office pack <who | archive id> [file${PACK_EXT}]   the whole chat in one file: what was said, and what the employee remembers
+  office unpack <file> <project> [name]         a new employee that carries on from a packed chat
+  office unpack <file>                          only say what the file holds
 
   office selftest                               one small real call to Claude and to Codex
 
@@ -88,7 +98,7 @@ const day = (t: number | null) => (t ? new Date(t).toLocaleString('en-GB', { day
 const clip = (s: string, n = 160) => { const one = s.replace(/\s+/g, ' ').trim(); return one.length > n ? one.slice(0, n - 1) + '…' : one; };
 const size = (b: number) => (b > 1e6 ? `${(b / 1e6).toFixed(0)} MB` : `${Math.max(1, Math.round(b / 1e3))} KB`);
 const TIERS: Tier[] = ['orchestrator', 'manager', 'worker'];
-const PERMISSIONS: Permission[] = ['read_only', 'edit', 'edit_run'];
+const NOT_A_PERMISSION = `A permission is one of: ${PERMISSIONS.join(', ')}.`;
 
 /** "project/name", or a bare name when only one current employee has it. */
 function who(office: Engine, ref: string | undefined): Employee {
@@ -395,7 +405,7 @@ async function main() {
   if (!cmd || cmd === 'help' || cmd === '--help') { console.log(HELP); return; }
 
   const owner = cmd === 'run' || cmd === 'talk';
-  const office = new Engine({ home: officeHome(), role: owner ? 'owner' : 'client', adapters: { claude: new ClaudeAdapter(), codex: new CodexAdapter() } });
+  const office = new Engine({ home: officeHome(), role: owner ? 'owner' : 'client', adapters: { claude: new ClaudeAdapter(), codex: new CodexAdapter() }, program: programFolders() });
 
   try {
     if (cmd === 'selftest') {
@@ -423,11 +433,13 @@ async function main() {
       if (flag('as') && !tpl) throw new Error(`No template "${flag('as')}". There are: ${Object.keys(TEMPLATES).join(', ')}.`);
       const vendor = flag('vendor') as Vendor;
       if (vendor !== 'claude' && vendor !== 'codex') throw new Error('Say --vendor claude or --vendor codex.');
-      const permission = (flag('permission') as Permission | undefined) ?? tpl?.permission ?? 'edit';
-      if (!PERMISSIONS.includes(permission)) throw new Error('A permission is read_only, edit or edit_run.');
+      // Nothing said: the template's own level if it has one (a critic only reads), else the office's default.
+      const permission = (flag('permission') as Permission | undefined) ?? tpl?.permission;
+      if (permission !== undefined && !PERMISSIONS.includes(permission)) throw new Error(NOT_A_PERMISSION);
       const common = {
-        name: pos[1], vendor, description: [flag('job') ?? tpl?.description, flag('focus')].filter(Boolean).join(' ') || undefined, permission, model: flag('model'), effort: flag('effort'),
-        profile: flag('profile') as Profile | undefined, vaultWrite: !!flag('vault-write'), dailyCallBudget: Number(flag('budget') ?? 0),
+        name: pos[1], vendor, description: [flag('job') ?? tpl?.description, flag('focus')].filter(Boolean).join(' ') || undefined, permission,
+        model: flag('model') ?? (vendor === 'claude' ? tpl?.model : undefined), effort: flag('effort'),
+        profile: flag('profile') as Profile | undefined, vaultWrite: flag('vault-write') ? true : tpl?.vaultWrite, dailyCallBudget: Number(flag('budget') ?? 0),
         officeCode: flag('office-code') === 'on',
       };
       let e: Employee;
@@ -451,7 +463,7 @@ async function main() {
       if (flag('job')) patch.description = flag('job');
       if (flag('model')) patch.model = flag('model');
       if (flag('effort')) patch.effort = flag('effort') === 'default' ? '' : flag('effort');
-      if (flag('permission')) { if (!PERMISSIONS.includes(flag('permission') as Permission)) throw new Error('A permission is read_only, edit or edit_run.'); patch.permission = flag('permission') as Permission; }
+      if (flag('permission')) { if (!PERMISSIONS.includes(flag('permission') as Permission)) throw new Error(NOT_A_PERMISSION); patch.permission = flag('permission') as Permission; }
       if (flag('vault-write')) patch.vaultWrite = flag('vault-write') !== 'off';
       if (flag('budget')) patch.dailyCallBudget = Number(flag('budget'));
       if (flag('forget-allowed')) patch.allow = [];
@@ -460,6 +472,36 @@ async function main() {
       const now = office.updateEmployee(e.id, patch);
       console.log(`${now.name}: ${now.title} (${now.vendor} ${now.model}${now.effort ? `/${now.effort}` : ''}; ${now.permission}${now.vaultWrite ? '; may edit shared folders' : ''}${now.officeCode ? "; MAY CHANGE THE OFFICE'S OWN PROGRAM" : ''}). `
         + 'A model or job change applies from the next turn; the job text only reaches a conversation that has not started yet.');
+
+    } else if (cmd === 'rename') {
+      const e = who(office, pos[0]);
+      if (!pos[1]) throw new Error('Say the new name: office rename <who> <new name>.');
+      const now = office.renameEmployee(e.id, pos[1]);
+      console.log(`${e.name} is now ${now.name}. Their chat and conversation stay as they are; they and the people around them have been told.`);
+
+    } else if (cmd === 'pack') {
+      const e = pos[0]?.startsWith('emp_') ? office.store.employee(pos[0]) : who(office, pos[0]);
+      if (!e) throw new Error(`Nobody in the office or the archive has the id ${pos[0]}.`);
+      const stamp = new Date().toISOString().slice(0, 10);
+      const dest = pos[1] ? (isAbsolute(pos[1]) ? pos[1] : resolve(pos[1])) : join(process.cwd(), `${e.name} ${stamp}${PACK_EXT}`);
+      const r = await packChat(office, e.id, dest);
+      console.log(`${e.name}'s chat is packed: ${r.file} (${size(r.bytes)}, ${r.turns} turn${r.turns === 1 ? '' : 's'}${r.record ? '' : '; no conversation to carry yet'}).`);
+      console.log('It holds the whole conversation. Keep it as you would keep the chat itself. Nothing here was changed.');
+
+    } else if (cmd === 'unpack') {
+      if (!pos[0]) throw new Error('Say which file: office unpack <file> <project> [name].');
+      const file = isAbsolute(pos[0]) ? pos[0] : resolve(pos[0]);
+      if (!pos[1]) {
+        const d = await describePack(file);
+        console.log(`${d.employee.name} (${clip(d.employee.title, 60)}; ${d.employee.vendor} ${d.employee.model || 'default model'}), from the project ${d.project || 'unknown'}.`);
+        console.log(`Packed ${day(d.packedAt)}: ${d.turns} turn${d.turns === 1 ? '' : 's'}, ${d.mail} message${d.mail === 1 ? '' : 's'}${d.record ? `, conversation record ${size(d.record.bytes)}` : ', no conversation record'}.`);
+        console.log('Bring it in: office unpack <file> <project> [name]');
+      } else {
+        const project = projectNamed(office, pos[1]);
+        const e = await unpackChat(office, file, { projectId: project.id, name: pos[2] });
+        console.log(`${e.name} has joined ${project.name} (${e.vendor} ${e.model}; ${e.permission}), reporting to ${e.managerId ? office.nameOf(e.managerId) : 'you'}.`);
+        console.log('They remember the packed conversation and carry on from it when you first write to them.');
+      }
 
     } else if (cmd === 'move') {
       const e = who(office, pos[0]);

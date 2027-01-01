@@ -1,7 +1,12 @@
 // Shared shapes. Plain data only: everything here is stored in SQLite or sent to the window.
 
 export type Vendor = 'claude' | 'codex';
-export type Permission = 'read_only' | 'edit' | 'edit_run';
+/**
+ * read_only: looks, changes nothing. edit: changes files in its own folders, nothing else. edit_run: the same, and asks
+ * the owner before any other step. bypass: acts without asking (files anywhere, commands, every tool).
+ */
+export type Permission = 'read_only' | 'edit' | 'edit_run' | 'bypass';
+export const PERMISSIONS: Permission[] = ['read_only', 'edit', 'edit_run', 'bypass'];
 export type Profile = 'lean' | 'standard' | 'full';
 /** orchestrator: one, for the life of the company. manager: runs a project until it concludes. worker: comes and goes. */
 export type Tier = 'orchestrator' | 'manager' | 'worker';
@@ -167,6 +172,23 @@ export interface Review {
   decidedAt: number | null;
 }
 
+/** An employee's suggestion that a piece of work gets its own employee. The owner hires from it with one click, or lets it go. */
+export interface Proposal {
+  id: string;
+  employeeId: string;       // who suggested it
+  runId: string | null;
+  name: string;
+  title: string;
+  job: string;
+  brief: string;            // the hand-off: becomes the new employee's first mail
+  files: string[];
+  why: string;
+  state: 'open' | 'hired' | 'dismissed';
+  hiredId: string | null;
+  createdAt: number;
+  decidedAt: number | null;
+}
+
 export interface VendorState {
   vendor: Vendor;
   state: 'unknown' | 'ok' | 'signed_out' | 'limited' | 'broken';
@@ -181,7 +203,10 @@ export interface VendorState {
 export interface Config {
   maxConcurrent: Record<Vendor, number>;
   vendorDailyCalls: Record<Vendor, number>; // 0 = no cap
+  /** The longest one turn may run, however busy it is. */
   callTimeoutMs: number;
+  /** A turn whose program has printed nothing for this long is taken to be stuck, and is cut. 0 = never. */
+  quietTimeoutMs: number;
   roundCap: number;
   chainLimit: number;
   pairRate: { count: number; windowMs: number };
@@ -191,6 +216,10 @@ export interface Config {
   /** How long a turn waits for the owner's yes or no before the request counts as refused. */
   approvalWaitMs: number;
   defaultModels: Record<Vendor, { model: string; effort: string }>;
+  /** What a new employee may do when the hire does not say. */
+  defaultPermission: Permission;
+  /** How often a manager or the orchestrator is reminded to go through the vault, in days. 0 = never. */
+  vaultRoundDays: number;
   houseRules: string[];
   /** Your own rules, added after the house rules (set in config.json). */
   extraRules: string[];

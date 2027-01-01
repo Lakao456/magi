@@ -50,7 +50,7 @@ test('the tool server lists its tools, queues an allowed message and refuses the
     assert.equal(init.result.serverInfo.name, 'office');
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
     const list = await rpc('tools/list');
-    assert.deepEqual(list.result.tools.map((t: { name: string }) => t.name), ['send_message', 'show_item', 'request_review']);
+    assert.deepEqual(list.result.tools.map((t: { name: string }) => t.name), ['send_message', 'show_item', 'request_review', 'suggest_employee']);
 
     const ok = await rpc('tools/call', { name: 'send_message', arguments: { to: 'critic', kind: 'question', body: 'Is it good?', files: ['/a.md'] } });
     assert.equal(ok.result.isError, false);
@@ -128,7 +128,7 @@ test('the wake-up text says where the final answer goes', () => {
   const b = buildWakeUp({ batch: [m({ kind: 'report' }), m({ kind: 'note' })], nameOf, target: { to: 'nobody', manager: 'lead' }, retry: true, fresh: false });
   assert.match(b, /2 messages, oldest first/);
   assert.match(b, /not delivered to anyone/);
-  assert.match(b, /cut off/);
+  assert.match(b, /ended before its final answer/);
 });
 
 test('a message body cannot pass itself off as the office or the owner', () => {
@@ -186,7 +186,7 @@ test('claude, with the owner\'s own setup: a carried-over chat starts as a copy,
   assert.ok(!first.includes('--session-id') && !first.includes('--restricted') && !first.includes('--strict-mcp-config'));
   assert.equal(first[first.indexOf('--permission-mode') + 1], 'acceptEdits');
   assert.ok(!first.includes('--permission-prompt-tool'), 'plain edit rights never ask: what needs a yes is refused');
-  assert.equal(first[first.indexOf('--allowedTools') + 1], 'Read,Glob,Grep,mcp__office__send_message,mcp__office__show_item,mcp__office__request_review');
+  assert.equal(first[first.indexOf('--allowedTools') + 1], 'Read,Glob,Grep,mcp__office__send_message,mcp__office__show_item,mcp__office__request_review,mcp__office__suggest_employee');
   assert.deepEqual(JSON.parse(first[first.indexOf('--settings') + 1]).permissions.deny, ['Edit(//vault/**)', 'Write(//vault/**)', 'Write(//office/config.json)']);
 
   // Once it has a conversation of its own, that is the one it reopens, and the handbook is not sent again.
@@ -200,7 +200,7 @@ test('claude, with the owner\'s own setup: a carried-over chat starts as a copy,
   const ask = claudeArgs(request({ employee: asker }), 'x');
   assert.equal(ask[ask.indexOf('--permission-prompt-tool') + 1], 'mcp__office__approve');
   assert.equal(ask[ask.indexOf('--permission-mode') + 1], 'acceptEdits');
-  assert.equal(ask[ask.indexOf('--allowedTools') + 1], 'Read,Glob,Grep,mcp__office__send_message,mcp__office__show_item,mcp__office__request_review,mcp__blender__look',
+  assert.equal(ask[ask.indexOf('--allowedTools') + 1], 'Read,Glob,Grep,mcp__office__send_message,mcp__office__show_item,mcp__office__request_review,mcp__office__suggest_employee,mcp__blender__look',
     'a remembered tool is pre-approved; commands, file writes and patterns never are');
   assert.equal(asksOwner(employee({ profile: 'lean', permission: 'edit_run' })), false);
   assert.equal(asksOwner(employee({ vendor: 'codex', profile: 'full', permission: 'edit_run' })), false);

@@ -1,12 +1,11 @@
 // @ts-check
 // The panel on the right: what an employee has shown (Preview), and its numbers for today (Statistics).
-import { btn, count, effortName, fill, h, modelName, span, stateOf, vendorName, when } from './dom.js';
+import { btn, count, effortName, fill, h, modelName, permissionName, span, stateOf, vendorName, when } from './dom.js';
 import { S, act, attempt, call, desk, person, remember, toast } from './state.js';
 
-const KIND = /** @type {Record<string, string>} */ ({ image: 'Image', video: 'Video', snippet: 'Snippet', link: 'Link', html: 'HTML page', file: 'File' });
-const PERMISSION = /** @type {Record<string, string>} */ ({ read_only: 'Reads only', edit: 'Edits files in its folder, asks before commands', edit_run: 'Edits files and runs commands' });
+const KIND = /** @type {Record<string, string>} */ ({ image: 'Image', video: 'Video', snippet: 'Snippet', link: 'Link', html: 'Page', file: 'File' });
 
-/** Whose items and numbers the dock shows: the open chat, or the person picked in the team graph. */
+/** Whose items and numbers the panel shows: the open chat, or the person picked in the team graph. */
 export const dockFor = () => (S.active.startsWith('chat:') ? S.active.slice(5) : S.active === 'graph' ? S.picked : '');
 
 /** The end of a long path is the part worth reading. @param {string} ref */
@@ -20,12 +19,11 @@ function shortRef(ref) {
 
 /** @param {any} it */
 function itemCard(it) {
-  const copied = () => toast('Copied.');
-  const acts = [btn('Copy', () => attempt(async () => { await desk('copyItem', it.id); copied(); }))];
-  if (it.isFile && it.present) acts.push(btn('Show in folder', () => attempt(() => desk('revealItem', it.id))));
-  if (it.link) acts.push(btn('Open in browser', () => attempt(() => desk('openItem', it.id))));
+  const acts = [btn('Copy', () => attempt(async () => { await desk('copyItem', it.id); toast('Copied.'); }), 'quiet small')];
+  if (it.isFile && it.present) acts.push(btn('Show in folder', () => attempt(() => desk('revealItem', it.id)), 'quiet small'));
+  if (it.link) acts.push(btn('Open in browser', () => attempt(() => desk('openItem', it.id)), 'quiet small'));
   else if (it.openable) {
-    acts.push(btn(it.kind === 'html' ? 'Open in browser' : 'Open', () => attempt(() => desk('openItem', it.id)), '', {
+    acts.push(btn(it.kind === 'html' ? 'Open in browser' : 'Open', () => attempt(() => desk('openItem', it.id)), 'quiet small', {
       title: it.kind === 'html'
         ? 'Opens a read-only copy of this one file in your browser. If the page needs the files beside it, use "Show in folder".'
         : 'Opens a read-only copy. To work on the file itself, use "Show in folder".',
@@ -38,19 +36,16 @@ function itemCard(it) {
   else if (it.link) body = null;
   else body = h('div', { class: 'placeholder' }, !it.present ? 'not on disk any more' : it.kind === 'html' ? 'page' : 'file');
   return h('div', { class: 'item', data: { item: it.id } },
-    h('div', { class: 'item-top' }, h('span', { class: 'tag' }, KIND[it.kind] ?? it.kind), h('strong', null, it.title), h('span', { class: 'when' }, when(it.createdAt))),
     body,
-    it.ref && !it.text && h('div', { class: 'ref', title: it.ref }, shortRef(it.ref)),
+    h('div', { class: 'item-name', title: it.title }, it.title),
+    h('div', { class: 'ref', title: it.ref && !it.text ? it.ref : '' }, [KIND[it.kind] ?? it.kind, when(it.createdAt), it.ref && !it.text ? shortRef(it.ref) : ''].filter(Boolean).join(', ')),
     h('div', { class: 'actions' }, acts));
 }
 
 /** @param {any} chat @param {any} e */
 function preview(chat, e) {
-  if (!chat.items.length) {
-    return [h('div', { class: 'dock-label' }, `From ${e.name}`),
-      h('div', { class: 'empty' }, `Nothing shown yet. When ${e.name} shows you a picture, a clip, a snippet, a link or a page, it appears here.`)];
-  }
-  return [h('div', { class: 'dock-label' }, `From ${e.name} · ${chat.items.length} ${chat.items.length === 1 ? 'item' : 'items'}`), chat.items.map(itemCard)];
+  if (!chat.items.length) return h('div', { class: 'empty' }, `Nothing shown yet. When ${e.name} shows you a picture, a clip, a snippet, a link or a page, it appears here.`);
+  return chat.items.map(itemCard);
 }
 
 /** @param {number[]} hours */
@@ -58,7 +53,7 @@ function chart(hours) {
   const top = Math.max(1, ...hours);
   const now = new Date().getHours();
   return h('div', { class: 'chart' },
-    h('div', { class: 'bars' }, hours.map((n, i) => h('div', { class: `bar ${i === now ? 'now' : ''}`, title: `${String(i).padStart(2, '0')}:00 · ${n} ${n === 1 ? 'call' : 'calls'}` },
+    h('div', { class: 'bars' }, hours.map((n, i) => h('div', { class: `bar-h ${i === now ? 'now' : ''}`, title: `${String(i).padStart(2, '0')}:00, ${n} ${n === 1 ? 'call' : 'calls'}` },
       h('div', { class: 'fill', style: { height: `${Math.round((n / top) * 100)}%` } })))),
     h('div', { class: 'axis' }, ['00', '06', '12', '18', '23'].map((t) => h('span', null, t))));
 }
@@ -70,53 +65,49 @@ function stats(chat, e, id) {
   const inChat = S.active === `chat:${id}`;
   const gone = e.status === 'archived';
   const row = (/** @type {string} */ k, /** @type {any} */ v, cls = '') => h('div', { class: 'stat-row' }, h('span', null, k), h('span', { class: cls }, v));
-  const waiting = chat.approvals.length + chat.guards.length + chat.reviews.length;
+  const waiting = chat.approvals.length + chat.guards.length + chat.reviews.length + (chat.proposals?.length ?? 0);
   return [
-    h('div', { class: 'dock-name' }, e.title || e.name),
-    h('div', { class: 'dock-sub' }, `${e.name} · ${chat.project?.name ?? ''}`),
-    h('div', { class: 'actions' },
-      !inChat && btn('Open chat', () => act.openChat(id), 'go'),
-      !gone && e.status === 'working' && btn('Pause', () => attempt(() => call('pause', id))),
-      !gone && e.status === 'working' && btn('Stop', () => attempt(() => call('stop', id)), 'stop'),
-      !gone && e.status === 'idle' && btn('Pause', () => attempt(() => call('pause', id))),
-      !gone && (e.status === 'paused' || e.status === 'blocked' || e.status === 'interrupted') && btn('Resume', () => attempt(() => call('resume', id)), 'go')),
+    h('div', { class: 'dock-name' }, e.name),
+    h('div', { class: 'dock-sub' }, [e.title, chat.project?.name].filter(Boolean).join(', ')),
+    !inChat && h('div', { class: 'actions' },
+      btn('Open chat', () => act.openChat(id), 'go'),
+      !gone && !e.remote && e.status === 'working' && btn('Stop', () => attempt(() => call('stop', id))),
+      !gone && !e.remote && (e.status === 'paused' || e.status === 'blocked' || e.status === 'interrupted') && btn('Resume', () => attempt(() => call('resume', id)))),
     h('div', { class: 'stat-rows' },
       row('Status', st.label, `c-${st.key}`),
-      row('Runs on', `${vendorName(e.vendor)} · ${modelName(e.model)}`),
+      row('Runs on', `${vendorName(e.vendor)} ${modelName(e.model)}`),
       row('Effort', effortName(e.effort)),
-      row('May', PERMISSION[e.permission] ?? e.permission),
+      row('May', permissionName(e.permission)),
+      e.vaultWrite && row('Vault', 'May write to it'),
       e.officeCode && row('Also', 'May change the office’s own program', 'c-waiting'),
       row('Working time today', span(s.workMs)),
-      row('Calls today', s.failed ? `${s.calls} (${s.failed} failed)` : String(s.calls)),
-      row('Tokens today', `${count(s.tokensIn)} in · ${count(s.tokensCached)} reused · ${count(s.tokensOut)} out`),
+      row('Calls today', s.failed ? `${s.calls}, ${s.failed} cut short` : String(s.calls)),
+      row('Read today', `${count(s.tokensIn)} tokens`),
+      row('Reused today', `${count(s.tokensCached)} tokens`),
+      row('Wrote today', `${count(s.tokensOut)} tokens`),
       row('Conversation size', e.contextTokens ? `${count(e.contextTokens)} tokens` : '–'),
       row('Turns in this conversation', String(e.sessionTurns))),
     h('div', { class: 'dock-label' }, 'Calls per hour'),
     chart(s.hours),
     e.description && [h('div', { class: 'dock-label' }, 'The job'), h('div', { class: 'job' }, e.description)],
     waiting > 0 && [
-      h('div', { class: 'dock-label' }, `Waiting for you · ${waiting}`),
-      chat.approvals.map((/** @type {any} */ a) => h('div', { class: 'mini' }, h('span', { class: 'tag amber' }, 'Permission'), `wants to use ${a.tool}`)),
-      chat.guards.map((/** @type {any} */ g) => h('div', { class: 'mini' }, h('span', { class: 'tag red' }, 'Held'), g.detail)),
-      chat.reviews.map((/** @type {any} */ r) => h('div', { class: 'mini' }, h('span', { class: 'tag amber' }, 'Review'), r.title)),
+      h('div', { class: 'dock-label c-waiting' }, `Needs you: ${waiting}`),
+      chat.approvals.map((/** @type {any} */ a) => h('div', { class: 'mini' }, `Wants to use ${a.tool}`)),
+      chat.guards.map((/** @type {any} */ g) => h('div', { class: 'mini' }, g.detail)),
+      chat.reviews.map((/** @type {any} */ r) => h('div', { class: 'mini' }, `Review: ${r.title}`)),
+      (chat.proposals ?? []).map((/** @type {any} */ p) => h('div', { class: 'mini' }, `Suggests hiring ${p.name}`)),
       !inChat && h('div', { class: 'actions' }, btn('Answer in the chat', () => act.openChat(id))),
     ],
   ];
 }
 
-/** @param {HTMLElement} el */
+/** @param {HTMLElement} el the inner box of the panel; the panel itself is sized and opened by app.js */
 export function renderDock(el) {
   const id = dockFor();
-  el.classList.toggle('shut', !S.dock.open);
-  if (!S.dock.open) {
-    fill(el, btn('‹‹', () => { S.dock.open = true; remember(); act.render(); }, 'small', { title: 'Open the panel' }));
-    return;
-  }
   const tab = (/** @type {string} */ key, /** @type {string} */ label) => h('button', {
     class: `dock-tab ${S.dock.tab === key ? 'on' : ''}`, type: 'button', onclick: () => { S.dock.tab = key; remember(); act.renderDock(); },
   }, label);
-  const top = h('div', { class: 'dock-top' }, tab('preview', 'Preview'), tab('stats', 'Statistics'), h('span', { class: 'grow' }),
-    btn('Collapse ››', () => { S.dock.open = false; remember(); act.render(); }, 'small'));
+  const top = h('div', { class: 'bar' }, tab('preview', 'Preview'), tab('stats', 'Statistics'), h('span', { class: 'grow' }));
   const chat = id ? S.chats.get(id) : null;
   const e = id ? (person(id) ?? chat?.employee) : null;
   const keep = el.querySelector('.dock-body')?.scrollTop ?? 0;

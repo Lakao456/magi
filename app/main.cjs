@@ -1,28 +1,64 @@
 // @ts-check
 'use strict';
-// The window's main process. It does three things and nothing else:
+// The app's main process. It does four things and nothing else:
 //   1. shows one window, whose page can reach nothing by itself (no Node, no files, no network);
 //   2. starts the office (engine/src/host.ts) with the system's Node and talks to it over a private channel;
 //   3. passes a short list of requests from the page to the office, and does the few desktop things the page
-//      may ask for (pick files to attach, copy text, open or reveal something an employee has shown).
+//      may ask for (pick files to attach, copy text, open or reveal something an employee has shown);
+//   4. keeps the office running when the window is closed: an icon in the menu bar opens the window again, and the
+//      built app can start with the Mac (no window, only that icon).
 // The page never hands over a path: it names an item, and the office says where that item is and what may be done with it.
-const { app, BrowserWindow, Menu, clipboard, dialog, ipcMain, protocol, session, shell } = require('electron');
-const { spawn, execFileSync } = require('node:child_process');
+const { app, BrowserWindow, Menu, Tray, clipboard, dialog, ipcMain, nativeImage, powerMonitor, protocol, session, shell } = require('electron');
+const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { Readable } = require('node:stream');
 const { MOVED, openPlain, privateCopy } = require('./files.cjs');
+const { findNode, officeEnv } = require('./env.cjs');
+const login = require('./login.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
+/** The window's pages. */
 const PAGES = path.join(__dirname, 'renderer');
+/**
+ * Goes up whenever the pages start to need something new from this program. The pages ask for it first: a window
+ * opened again after an update, while the program from before the update is still running, says so instead of breaking.
+ */
+const PAGES_VERSION = 2;
 const HOST = path.join(ROOT, 'engine', 'src', 'host.ts');
 const ORIGIN = 'office://app';
 const SHOTS = process.env.AGENT_OFFICE_SHOTS || '';
+const MAC = process.platform === 'darwin';
+/** Started with the Mac, or by anything else that wants the office without its window. */
+const QUIET = process.argv.includes(login.BACKGROUND);
+/** The built app itself, when this is one (.../Agent Office.app). Empty when run from the source. */
+const BUNDLE = app.isPackaged && MAC && /\.app$/.test(path.resolve(process.execPath, '..', '..', '..')) ? path.resolve(process.execPath, '..', '..', '..') : '';
+/** What the build wrote into the app: where it was built from, and the Node and PATH it was built with. */
+const BUILT = readBuilt();
+/** Starting with the Mac is offered by the built app only: a login item has to name a place that stays put. */
+const CAN_LOGIN = !!BUNDLE && !SHOTS;
+
+function readBuilt() {
+  if (!app.isPackaged) return null;
+  try {
+    const b = JSON.parse(fs.readFileSync(path.join(ROOT, 'build.json'), 'utf8'));
+    const text = (/** @type {unknown} */ v) => (typeof v === 'string' ? v : '');
+    return { source: text(b.source), node: text(b.node), path: text(b.path), commit: text(b.commit).slice(0, 40) };
+  } catch { return null; }
+}
 
 /** Everything the page may ask the office. Anything else is refused here, before it gets there. */
 const PAGE_MAY = new Set(['status', 'chat', 'inbox', 'archivePage', 'steps', 'markRead', 'send', 'decide', 'guard', 'verdict',
-  'stop', 'pause', 'resume', 'stopAll', 'resumeAll', 'set', 'archive', 'restore', 'selfTest']);
+  'stop', 'pause', 'resume', 'stopAll', 'resumeAll', 'set', 'archive', 'restore', 'selfTest',
+  'rename', 'hire', 'newProject', 'proposal', 'settings', 'setSettings', 'connections', 'capabilities', 'remoteEnd']);
+
+/** Signing in is done by each program itself, in a terminal. These are the only commands the app ever starts for it. */
+const SIGN_IN = /** @type {Record<string, { name: string, run: string }>} */ ({
+  claude: { name: 'Claude', run: 'claude auth login' },
+  codex: { name: 'Codex', run: 'codex login' },
+  antigravity: { name: 'Antigravity', run: 'agy login' },
+});
 
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
 const MEDIA = {
@@ -42,6 +78,16 @@ const pending = new Map();
 /** @type {{ state: 'starting' | 'ready' | 'failed' | 'closed', text: string, home: string }} */
 let office = { state: 'starting', text: '', home: '' };
 let quitting = false;
+let starting = false;
+/** The Mac is shutting down, restarting or logging out: the app leaves at once and asks nothing. */
+let powerOff = false;
+/** @type {Tray | null} */
+let tray = null;
+/** For the menu bar: how many employees are in a turn, and how many things wait for the owner. */
+let counts = { working: 0, waiting: 0 };
+/** @type {ReturnType<typeof setTimeout> | null} */
+let countTimer = null;
+const startedAt = Date.now();
 
 app.setName('Agent Office');
 // A test run keeps its own settings and does not get in the way of the real window.
@@ -50,26 +96,39 @@ protocol.registerSchemesAsPrivileged([{ scheme: 'office', privileges: { standard
 
 // ------------------------------------------------------------------ the office process
 
-function findNode() {
-  const named = process.env.AGENT_OFFICE_NODE;
-  if (named && fs.existsSync(named)) return named;
-  for (const p of ['/opt/homebrew/bin/node', '/usr/local/bin/node', '/usr/bin/node']) if (fs.existsSync(p)) return p;
-  try { return execFileSync('/bin/sh', ['-lc', 'command -v node'], { encoding: 'utf8' }).trim() || null; } catch { return null; }
+/** @type {Promise<NodeJS.ProcessEnv> | null} */
+let envOnce = null;
+/**
+ * The environment the office and its employees run in. Opened from a terminal, it is already the owner's. The built
+ * app, opened from the Finder or at login, has almost none, so it asks the owner's shell for the PATH once.
+ */
+function officeEnvOnce() {
+  envOnce ??= app.isPackaged ? officeEnv(process.env, { builtPath: BUILT?.path }) : Promise.resolve({ ...process.env });
+  return envOnce;
 }
 
 /** @param {typeof office.state} state */
 function setOffice(state, text = '', home = office.home) {
   office = { state, text, home };
   win?.webContents.send('office:event', { type: 'office', ...office });
+  if (state !== 'ready') counts = { working: 0, waiting: 0 };
+  drawTray();
 }
 
-function startOffice() {
-  const node = findNode();
-  if (!node) { setOffice('failed', 'Node was not found on this machine. The office needs Node 24 or newer.'); return; }
-  /** @type {NodeJS.ProcessEnv} */
-  const env = { ...process.env, AGENT_OFFICE_HOST: '1' };
-  delete env.ELECTRON_RUN_AS_NODE;
+async function startOffice() {
+  if (host || starting) return;
+  starting = true;
   setOffice('starting');
+  /** @type {NodeJS.ProcessEnv} */
+  let env;
+  try { env = { ...(await officeEnvOnce()), AGENT_OFFICE_HOST: '1' }; } finally { starting = false; }
+  if (host || quitting) return;
+  delete env.ELECTRON_RUN_AS_NODE;
+  // The built app and the folder it was built from are part of the program: the office closes both to employees.
+  if (BUNDLE) env.AGENT_OFFICE_SEALED = BUNDLE;
+  if (BUILT?.source) env.AGENT_OFFICE_SOURCE = BUILT.source;
+  const node = findNode({ named: process.env.AGENT_OFFICE_NODE, built: BUILT?.node, pathList: env.PATH });
+  if (!node) { setOffice('failed', 'Node was not found on this machine. The office needs Node 24 or newer.'); return; }
   const child = spawn(node, ['--disable-warning=ExperimentalWarning', HOST], { env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
   host = child;
   let said = '';
@@ -77,9 +136,9 @@ function startOffice() {
   child.stderr?.on('data', (d) => { said = (said + d).slice(-3000); });
   child.on('message', (/** @type {any} */ m) => {
     if (!m || typeof m !== 'object') return;
-    if (m.ready) setOffice('ready', '', String(m.home ?? ''));
+    if (m.ready) { setOffice('ready', '', String(m.home ?? '')); recount(); }
     else if (m.fatal) setOffice('failed', String(m.fatal));
-    else if (m.ev) win?.webContents.send('office:event', m.ev);
+    else if (m.ev) { win?.webContents.send('office:event', m.ev); if (m.ev.type !== 'live') recount(); }
     else if (typeof m.id === 'number') {
       const p = pending.get(m.id);
       if (!p) return;
@@ -139,7 +198,7 @@ ipcMain.handle('office:call', (e, method, args) => answer(() => {
 /** @type {Record<string, (...args: any[]) => unknown>} */
 const DESK = {
   state: () => office,
-  restart: () => { if (!host) startOffice(); return true; },
+  restart: () => { startOffice(); return true; },
   pickFiles: async () => {
     if (!win) return [];
     const r = await dialog.showOpenDialog(win, { title: 'Attach files', properties: ['openFile', 'multiSelections'] });
@@ -166,6 +225,83 @@ const DESK = {
     // What is opened is a read-only copy in the window's own folder, never the name in the employee's folder: that
     // name could be pointed at something else between the check and the opening.
     const trouble = await shell.openPath(await privateCopy(opened(), String(id), sameFile(it)));
+    if (trouble) throw new Error(trouble);
+    return true;
+  },
+  // A chat, written to one file the owner names, to keep or to carry to another machine.
+  packChat: async (id, suggested) => {
+    if (!win) return null;
+    const name = String(suggested ?? 'chat').replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 60) || 'chat';
+    const r = await dialog.showSaveDialog(win, { title: 'Pack this chat', defaultPath: `${name}.aochat`, filters: [{ name: 'Agent Office chat', extensions: ['aochat'] }] });
+    if (r.canceled || !r.filePath) return null;
+    // The dialog has already asked about replacing a file of that name; the office itself never writes over one.
+    try { fs.rmSync(r.filePath, { force: true }); } catch { /* the office says so if it is still there */ }
+    const done = await ask('packTo', [String(id), r.filePath]);
+    shell.showItemInFolder(done.file);
+    return { name: path.basename(done.file), bytes: done.bytes, turns: done.turns, record: done.record };
+  },
+  // A packed chat, picked by the owner, joins a project as a new employee. The owner sees what is in it first.
+  unpackChat: async (projectId) => {
+    if (!win) return null;
+    const r = await dialog.showOpenDialog(win, { title: 'Bring in a packed chat', properties: ['openFile'], filters: [{ name: 'Agent Office chat', extensions: ['aochat'] }] });
+    if (r.canceled || !r.filePaths[0]) return null;
+    const info = await ask('packInfo', [r.filePaths[0]]);
+    const when = new Date(Number(info.packedAt) || 0).toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+    const sure = dialog.showMessageBoxSync(win, {
+      type: 'question', buttons: ['Bring in', 'Cancel'], defaultId: 0, cancelId: 1,
+      message: `Bring in ${info.employee.name} (${info.employee.title})?`,
+      detail: `Packed ${when} from the project "${info.project}". ${info.turns} ${info.turns === 1 ? 'turn' : 'turns'}${info.record ? ', with the conversation it remembers' : ', with no conversation record'}.\n\n`
+        + 'They join as a new employee with this office\'s own settings. Nothing in the file decides what they may do.',
+    });
+    if (sure !== 0) return null;
+    return ask('unpackFrom', [r.filePaths[0], String(projectId)]);
+  },
+  pickFolder: async () => {
+    if (!win) return null;
+    const r = await dialog.showOpenDialog(win, { title: 'Choose the project\'s folder', properties: ['openDirectory', 'createDirectory'] });
+    return r.canceled ? null : r.filePaths[0] ?? null;
+  },
+  // Sign in to one of the programs: a terminal opens and the program's own sign-in runs there. The app sees none of it.
+  connect: async (key) => {
+    const to = Object.hasOwn(SIGN_IN, String(key)) ? SIGN_IN[String(key)] : null;
+    if (!to) throw new Error('There is no such program to sign in to.');
+    const env = await officeEnvOnce();
+    const dir = path.join(app.getPath('userData'), 'sign-in');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const file = path.join(dir, `Sign in to ${to.name}.command`);
+    const word = (/** @type {string} */ s) => `'${s.replace(/'/g, `'\\''`)}'`;
+    fs.writeFileSync(file, ['#!/bin/sh', '# Made by Agent Office. Runs the program\'s own sign-in; the office is told nothing.',
+      `export PATH=${word(env.PATH ?? '/usr/local/bin:/usr/bin:/bin')}`, 'echo', `echo "  Signing in to ${to.name}, with its own sign-in. Nothing is passed to Agent Office."`, 'echo',
+      to.run, 'echo', 'echo "  Done. Back in Agent Office, press Check."', 'echo', ''].join('\n'), { mode: 0o700 });
+    fs.chmodSync(file, 0o700);
+    const trouble = await shell.openPath(file);
+    if (trouble) throw new Error(trouble);
+    return true;
+  },
+  // An employee's chat in a terminal, for Claude with Remote Control. The office writes the file; this only opens it.
+  remote: async (id, mode) => {
+    const script = await ask('remoteStart', [String(id), mode === 'terminal' ? 'terminal' : 'remote']);
+    const trouble = await shell.openPath(String(script));
+    if (trouble) { await ask('remoteEnd', [String(id)]).catch(() => {}); throw new Error(`The terminal could not be opened: ${trouble}`); }
+    return true;
+  },
+  loginItem: () => {
+    if (!CAN_LOGIN) return { can: false, on: false };
+    let on = false;
+    try { on = login.status(os.homedir(), process.execPath) === 'on'; } catch { /* shown as off */ }
+    return { can: true, on };
+  },
+  setLoginItem: (on) => {
+    if (!CAN_LOGIN) throw new Error('Starting with the Mac is offered by the installed app only.');
+    if (on === true) login.enable(os.homedir(), process.execPath); else login.disable(os.homedir());
+    menu();
+    drawTray();
+    return true;
+  },
+  about: () => ({ pages: PAGES_VERSION, version: app.getVersion(), built: !!BUNDLE, source: BUILT?.source ?? '', commit: BUILT?.commit ?? '', home: office.home }),
+  openHome: async () => {
+    if (!office.home) throw new Error('The office is not running.');
+    const trouble = await shell.openPath(office.home);
     if (trouble) throw new Error(trouble);
     return true;
   },
@@ -255,8 +391,10 @@ async function serveMedia(file, request) {
 
 function openWindow() {
   win = new BrowserWindow({
-    width: 1600, height: 1000, minWidth: 1080, minHeight: 680, show: false, title: 'Agent Office', backgroundColor: '#0a0a09',
+    width: 1600, height: 1000, minWidth: 1080, minHeight: 680, show: false, title: 'Agent Office', backgroundColor: '#111111',
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
+    // The window's own top row is 44 high: the three buttons sit in the middle of it.
+    ...(process.platform === 'darwin' ? { trafficLightPosition: { x: 16, y: 15 } } : {}),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true,
       devTools: !app.isPackaged, backgroundThrottling: !SHOTS,
@@ -268,36 +406,115 @@ function openWindow() {
   w.webContents.on('will-attach-webview', (e) => e.preventDefault());
   if (!SHOTS) w.once('ready-to-show', () => w.show());
   w.on('close', (e) => {
-    if (quitting) return;
+    if (quitting || SHOTS) return;
+    // Closing the window does not stop the office: employees finish their turns, and the menu bar icon opens the
+    // window again. Stopping the office is Quit.
     e.preventDefault();
-    ask('status').then((s) => Number(s?.totals?.working ?? 0), () => 0).then((busy) => {
-      if (busy > 0) {
-        const pick = dialog.showMessageBoxSync(w, {
-          type: 'warning', buttons: ['Keep working', 'Quit'], defaultId: 0, cancelId: 0,
-          message: busy === 1 ? 'One employee is in the middle of a turn.' : `${busy} employees are in the middle of a turn.`,
-          detail: 'Quitting cuts those turns. Their mail goes back in the queue, and nothing is lost.',
-        });
-        if (pick === 0) return;
-      }
-      app.quit();
-    });
+    tellOnce(w);
+    const hide = () => { w.hide(); if (MAC) app.dock?.hide(); };
+    if (w.isFullScreen()) { w.once('leave-full-screen', hide); w.setFullScreen(false); } else hide();
   });
   w.on('closed', () => { win = null; });
   w.loadURL(ORIGIN + '/index.html');
   if (SHOTS) w.webContents.once('did-finish-load', () => { takeShots(w).catch((err) => { console.error(err); }).finally(() => app.quit()); });
 }
 
+/** The window, in front. Made if it is not there: the app can run for days without one. */
+function showWindow() {
+  if (MAC) app.dock?.show().catch(() => {});
+  if (!win) { openWindow(); return; }
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+}
+
+const prefsFile = () => path.join(app.getPath('userData'), 'prefs.json');
+
+/** Said once, the first time the window is closed: the office did not stop. @param {BrowserWindow} w */
+function tellOnce(w) {
+  /** @type {Record<string, unknown>} */
+  let prefs = {};
+  try { const p = JSON.parse(fs.readFileSync(prefsFile(), 'utf8')); if (p && typeof p === 'object' && !Array.isArray(p)) prefs = p; } catch { /* first time */ }
+  if (prefs.toldBackground) return;
+  dialog.showMessageBoxSync(w, {
+    type: 'info', buttons: ['OK'], message: 'Agent Office keeps running',
+    detail: 'The office stays open in the menu bar, so employees can finish what they are doing. Click its icon there to open this window again.\n\nTo stop the office, choose Quit Agent Office from that icon, or press Command-Q.',
+  });
+  try { fs.writeFileSync(prefsFile(), JSON.stringify({ ...prefs, toldBackground: true })); } catch { /* it is said again next time */ }
+}
+
+// ------------------------------------------------------------------ the menu bar icon, and starting with the Mac
+
+/** Ask the office for its two numbers a little after something changed, not on every event. */
+function recount() {
+  if (SHOTS || countTimer) return;
+  countTimer = setTimeout(() => {
+    countTimer = null;
+    ask('status').then((s) => ({ working: Number(s?.totals?.working) || 0, waiting: Number(s?.totals?.waiting) || 0 }), () => null).then((c) => {
+      if (!c || (c.working === counts.working && c.waiting === counts.waiting)) return;
+      counts = c;
+      drawTray();
+    });
+  }, 700);
+}
+
+/** Only numbers and fixed words go in this menu: nothing an employee wrote. */
+function drawTray() {
+  if (!tray) return;
+  const parts = [counts.working ? `${counts.working} working` : '', counts.waiting ? `${counts.waiting} waiting for you` : ''].filter(Boolean);
+  const line = office.state === 'ready' ? (parts.join(', ') || 'Nobody is working')
+    : office.state === 'starting' ? 'The office is starting' : 'The office is not running';
+  /** @type {Electron.MenuItemConstructorOptions[]} */
+  const items = [{ label: 'Open Agent Office', click: () => showWindow() }, { type: 'separator' }, { label: line, enabled: false }];
+  if (CAN_LOGIN) items.push({ type: 'separator' }, loginItem());
+  items.push({ type: 'separator' }, { label: 'Quit Agent Office', click: () => app.quit() });
+  tray.setContextMenu(Menu.buildFromTemplate(items));
+  tray.setToolTip(`Agent Office: ${line}`);
+  if (MAC) tray.setTitle(counts.waiting > 0 ? ` ${counts.waiting}` : '');
+}
+
+function makeTray() {
+  if (SHOTS || tray) return;
+  const picture = nativeImage.createFromPath(path.join(__dirname, 'icon', 'trayTemplate.png'));
+  picture.setTemplateImage(true);
+  tray = new Tray(picture);
+  drawTray();
+}
+
+/** @returns {Electron.MenuItemConstructorOptions} */
+function loginItem() {
+  let on = false;
+  try { on = login.status(os.homedir(), process.execPath) === 'on'; } catch { /* shown as off */ }
+  return {
+    label: 'Start at Login', type: 'checkbox', checked: on,
+    click: (item) => {
+      try { if (item.checked) login.enable(os.homedir(), process.execPath); else login.disable(os.homedir()); }
+      catch (err) { dialog.showErrorBox('Start at Login', err instanceof Error ? err.message : String(err)); }
+      menu();
+      drawTray();
+    },
+  };
+}
+
 function menu() {
   const tell = (/** @type {string} */ what) => () => win?.webContents.send('office:event', { type: 'menu', what });
   /** @type {Electron.MenuItemConstructorOptions[]} */
+  const appMenu = [{ role: 'about' }, { type: 'separator' }, { label: 'Settings…', accelerator: 'CmdOrCtrl+,', click: () => { showWindow(); tell('settings')(); } }, { type: 'separator' },
+    ...(CAN_LOGIN ? [loginItem(), /** @type {Electron.MenuItemConstructorOptions} */ ({ type: 'separator' })] : []),
+    { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' }, { type: 'separator' }, { role: 'quit' }];
+  /** @type {Electron.MenuItemConstructorOptions[]} */
   const template = [
-    ...(process.platform === 'darwin' ? [/** @type {Electron.MenuItemConstructorOptions} */ ({ role: 'appMenu' })] : []),
-    { label: 'File', submenu: [{ label: 'Close Tab', accelerator: 'CmdOrCtrl+W', click: tell('close-tab') }, { type: 'separator' }, { role: 'quit' }] },
+    ...(MAC ? [/** @type {Electron.MenuItemConstructorOptions} */ ({ label: app.name, submenu: appMenu })] : []),
+    { label: 'File', submenu: [{ label: 'Close Tab', accelerator: 'CmdOrCtrl+W', click: tell('close-tab') }, { role: 'close', accelerator: 'Shift+CmdOrCtrl+W' }, { type: 'separator' }, { role: 'quit' }] },
     { role: 'editMenu' },
     { label: 'View', submenu: [
       { label: 'Team Graph', accelerator: 'CmdOrCtrl+G', click: tell('graph') },
       { label: 'Waiting for You', accelerator: 'CmdOrCtrl+I', click: tell('inbox') },
       { label: 'Archive', click: tell('archive') },
+      ...(MAC ? [] : [/** @type {Electron.MenuItemConstructorOptions} */ ({ label: 'Settings', accelerator: 'CmdOrCtrl+,', click: tell('settings') })]),
+      { type: 'separator' },
+      { label: 'Show or Hide the Team Panel', accelerator: 'CmdOrCtrl+B', click: tell('toggle-left') },
+      { label: 'Show or Hide the Side Panel', accelerator: 'Alt+CmdOrCtrl+B', click: tell('toggle-dock') },
       { type: 'separator' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { type: 'separator' }, { role: 'togglefullscreen' },
       ...(app.isPackaged ? [] : [/** @type {Electron.MenuItemConstructorOptions} */ ({ type: 'separator' }), /** @type {Electron.MenuItemConstructorOptions} */ ({ role: 'reload' }), /** @type {Electron.MenuItemConstructorOptions} */ ({ role: 'toggleDevTools' })]),
     ] },
@@ -326,10 +543,26 @@ async function takeShots(w) {
   fs.writeFileSync(path.join(SHOTS, 'out.json'), JSON.stringify(out, null, 1));
 }
 
+/** Quit was asked for. Yes, unless employees are in a turn and the owner would rather let them finish. */
+function sureToQuit() {
+  if (counts.working < 1 || powerOff || SHOTS) return true;
+  /** @type {Electron.MessageBoxSyncOptions} */
+  const box = {
+    type: 'warning', buttons: ['Keep working', 'Quit'], defaultId: 0, cancelId: 0,
+    message: counts.working === 1 ? 'One employee is in the middle of a turn.' : `${counts.working} employees are in the middle of a turn.`,
+    detail: 'Quitting cuts those turns. Their mail goes back in the queue, and nothing is lost.\n\nTo let them finish, keep the office running: closing the window does not stop it.',
+  };
+  return (win && win.isVisible() ? dialog.showMessageBoxSync(win, box) : dialog.showMessageBoxSync(box)) === 1;
+}
+
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
+  // Started with the Mac: no Dock icon and no window until the owner asks for one.
+  if (QUIET && MAC) app.dock?.hide();
+  // Opened again while it runs (from the Finder, the Dock, or a second copy): that means "show me the window".
+  app.on('second-instance', (_e, argv) => { if (!argv.includes(login.BACKGROUND)) showWindow(); });
+  app.on('activate', () => { if (!QUIET || Date.now() - startedAt > 3000) showWindow(); });
   app.whenReady().then(() => {
     protocol.handle('office', servePage);
     // The page has no business with the camera, the network, or anything else a web page can ask for.
@@ -339,14 +572,24 @@ if (!app.requestSingleInstanceLock()) {
     });
     // Copies made for opening belong to one run of the window.
     fs.rmSync(opened(), { recursive: true, force: true });
+    powerMonitor.on('shutdown', () => { powerOff = true; });
     menu();
+    makeTray();
     startOffice();
-    openWindow();
+    if (QUIET && !SHOTS) { if (MAC) app.dock?.hide(); } else openWindow();
   });
-  app.on('window-all-closed', () => app.quit());
+  // No window is the normal state of an office that runs in the background.
+  app.on('window-all-closed', () => { if (SHOTS) app.quit(); });
   app.on('before-quit', (e) => {
     if (quitting) return;
+    if (powerOff) {
+      // The Mac is going down. Holding it up would cancel the shutdown; the office closes itself when this app is gone.
+      quitting = true;
+      try { host?.send({ id: ++seq, method: 'close', args: [] }); } catch { /* it sees the channel close */ }
+      return;
+    }
     e.preventDefault();
+    if (!sureToQuit()) return;
     quitting = true;
     closeOffice().then(() => app.quit());
   });

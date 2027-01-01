@@ -53,7 +53,10 @@ const plays: Record<string, (n: number, req: TurnRequest) => FakeStep> = {
     : { text: 'Both agree on version 3. It needs your approval before it goes to the edit.', out: [{ type: 'review', title: 'Shot list v3 · 12 shots · 45 s', files: [join(scene, 'frame-04.png')] }] }),
   lead: (n) => (n === 1
     ? { text: 'Brief sent to the writer. The critic reviews each version before it comes back to me.', out: [{ type: 'message', to: 'writer', kind: 'instruction', body: 'Write a 12-shot list for the 45-second night corridor scene. Handheld or static only, practical light only. Report back to me once the critic has seen it.' }] }
-    : { text: 'Version 3 is done and the critic has approved it.' }),
+    : {
+      text: 'Version 3 is done and the critic has approved it.',
+      out: [{ type: 'suggest', name: 'storyboarder', title: 'Storyboard artist', job: 'Draws the boards from the approved shot list.', brief: 'Draw boards for the 12 approved shots. The list is in the writer’s chat.', files: [], why: 'Drawing the boards is a job of its own. Hire someone for it and I will hand over the shot list.' }],
+    }),
   writer: (n) => (n === 1
     ? {
       text: 'Version 2 is ready. I changed shots 4, 7 and 11 after the critic’s notes. The list and frame 04 are in the dock on the right.\n\n| # | Dur | Size | Move |\n|---|---|---|---|\n| 4 | 3 s | Full shot | Handheld, tracking behind |\n| 7 | 4 s | Medium | Static |\n| 11 | 2 s | Extreme close-up | Handheld, hold |',
@@ -118,7 +121,8 @@ const plan = [
   { js: open(writer.id), wait: 1200, shot: '02-chat' },
   // The picture in the dock comes through the window's own file reader; a broken one has no size.
   { js: `({ pictureShown: [...document.querySelectorAll('.dock img, img')].some((i) => i.complete && i.naturalWidth > 0) })` },
-  { js: `document.querySelector('.msgs .linkish')?.click(); 0`, wait: 600, shot: '03-chat-log-open' },
+  { js: `document.querySelector('.msgs button.line')?.click(); 0`, wait: 600, shot: '03-chat-log-open' },
+  { js: `({ picks: [...document.querySelectorAll('.chat:not([hidden]) .composer .pick')].map((p) => p.value).join(' | ') })` },
   { js: `__office.S.dock.tab = 'stats'; __office.act.render(); 0`, wait: 500, shot: '04-statistics' },
   { js: open(orchestrator.id), wait: 1200, shot: '05-review' },
   { js: open(continuity.id), wait: 1200, shot: '06-problem' },
@@ -144,7 +148,20 @@ const plan = [
   { js: `document.querySelectorAll('button.node')[2]?.click(); 0`, wait: 900, shot: '12-graph' },
   { js: `__office.openTab('archive'); 0`, wait: 900, shot: '13-archive' },
   { js: `__office.S.left.open = false; __office.S.dock.open = false; ${open(lead.id)}`, wait: 1200, shot: '14-panels-collapsed' },
-  { js: `__office.S.left.open = true; __office.S.dock.open = true; __office.call('stopAll').then(() => 0)`, wait: 900, shot: '15-stopped' },
+  { js: `({ shut: [document.querySelector('.left').offsetWidth, document.querySelector('.dock').offsetWidth] })` },
+  // The panels open again, at widths set the way a drag sets them; the suggestion to hire is a card in the chat.
+  { js: `__office.S.left.open = true; __office.S.dock.open = true; __office.S.left.w = 320; __office.S.dock.w = 300; __office.act.render(); 0`, wait: 600, shot: '14b-panels-resized' },
+  { js: `({ wide: [document.querySelector('.left').offsetWidth, document.querySelector('.dock').offsetWidth], suggestion: document.querySelectorAll('.chat:not([hidden]) .cards .card').length })` },
+  { js: `__office.S.left.w = 260; __office.S.dock.w = 360; __office.act.render(); [...document.querySelectorAll('.chat:not([hidden]) .cards .btn.go')].pop()?.click(); 0`, wait: 900, shot: '14c-hire-from-suggestion' },
+  { js: `({ hireForm: document.querySelector('.pop .pop-title')?.textContent ?? '', fields: document.querySelectorAll('.pop .field').length })` },
+  { js: `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); [...document.querySelectorAll('.tree .row')].find((r) => r.textContent.startsWith('lead'))?.querySelector('.add')?.click(); 0`, wait: 900, shot: '14d-hire-under-a-manager' },
+  { js: `({ hireUnder: document.querySelector('.pop .pop-title')?.textContent ?? '' })` },
+  { js: `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); document.querySelector('.tree .section .add')?.click(); 0`, wait: 900, shot: '14e-new-project' },
+  { js: `({ projectForm: document.querySelector('.pop .pop-title')?.textContent ?? '' })` },
+  { js: `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); __office.openTab('settings'); 0`, wait: 2500, shot: '14f-settings' },
+  { js: `({ settingsRows: document.querySelectorAll('.page .set-row').length, popLeft: document.querySelectorAll('.pop').length })` },
+  { js: `${open(lead.id)}`, wait: 600 },
+  { js: `__office.call('stopAll').then(() => 0)`, wait: 900, shot: '15-stopped' },
   { js: `__office.call('resumeAll').then(() => 0)`, wait: 1200 },
   // The sign-out is put on the page only: a real one would hold every Claude employee in this run.
   { js: `__office.S.status.vendors[0].state = 'signed_out'; __office.S.status.vendors[0].detail = 'Not signed in.'; __office.act.render(); 0`, wait: 80, shot: '16-signed-out' },
@@ -155,7 +172,10 @@ const plan = [
 ];
 writeFileSync(join(shots, 'plan.json'), JSON.stringify(plan, null, 1));
 
-const run = spawnSync(process.execPath, [here('../launch.mjs'), '--wait'], {
+// AGENT_OFFICE_APP names a built app's program (.../Agent Office.app/Contents/MacOS/Agent Office): the same walk-through,
+// on the app as it is installed, with nothing from a terminal's environment handed to it but what is set here.
+const built = process.env.AGENT_OFFICE_APP;
+const run = spawnSync(built || process.execPath, built ? [] : [here('../launch.mjs'), '--wait'], {
   stdio: 'inherit', timeout: 120_000,
   env: { ...process.env, AGENT_OFFICE_HOME: home, AGENT_OFFICE_CLAUDE_BIN: bin, AGENT_OFFICE_SHOTS: shots, FAKE_SLOW_MS: '5000' },
 });
@@ -180,6 +200,15 @@ if (!fact('away').includes('hidden:off') || fact('away').includes('hidden:on')) 
 if (!fact('justBack').includes('shown:off') || fact('justBack').includes(':on')) problems.push(`yes was on the moment its card came back into view (${fact('justBack')})`);
 if (!fact('afterReading').includes('shown:on') || fact('afterReading').includes('hidden:on')) problems.push(`yes was not on after the request had been in view (${fact('afterReading')})`);
 if (fact('pictureShown') !== 'true') problems.push(`the picture an employee showed did not load in the dock (${fact('pictureShown')})`);
+// The newer parts of the window: the three choices in the message box, panels that fold and resize, the forms, settings.
+if (fact('picks').split(' | ').length !== 3 || !fact('picks').includes('bypass')) problems.push(`the message box does not offer model, effort and permission (${fact('picks')})`);
+if (fact('shut') !== '0,0') problems.push(`a folded panel still takes room (${fact('shut')})`);
+if (fact('wide') !== '320,300') problems.push(`the panels did not take their new widths (${fact('wide')})`);
+if (fact('suggestion') !== '1') problems.push(`the suggestion to hire is not a card in the chat (${fact('suggestion')})`);
+if (fact('hireForm') !== 'Hire storyboarder') problems.push(`the hire form did not open from the suggestion (${fact('hireForm')})`);
+if (fact('hireUnder') !== 'New employee under lead') problems.push(`the plus on a manager did not open the hire form (${fact('hireUnder')})`);
+if (fact('projectForm') !== 'New project') problems.push(`the plus by Projects did not open the project form (${fact('projectForm')})`);
+if (!(Number(fact('settingsRows')) >= 12) || fact('popLeft') !== '0') problems.push(`the settings page is not all there, or a form stayed open (${fact('settingsRows')} rows, ${fact('popLeft')} forms)`);
 const looked = out.find((x): x is { unreadAfterLooking: number } => typeof x === 'object' && x !== null && 'unreadAfterLooking' in x);
 if (looked?.unreadAfterLooking !== 0) problems.push(`an answer stayed unread with its chat open (${JSON.stringify(looked)})`);
 for (const name of plan.map((step) => step.shot).filter(Boolean)) if (!existsSync(join(shots, `${name}.png`))) problems.push(`no picture for ${name}`);

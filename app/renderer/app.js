@@ -1,22 +1,38 @@
 // @ts-check
-// The window: top bar, the teams on the left, tabs with a chat (or the graph, the archive, what waits for you) in
-// the middle, and the dock on the right. It holds nothing of its own: it asks the office, and redraws when told.
+// The window: the team on the left, tabs with a chat (or the inbox, the graph, the archive, settings) in the middle,
+// and the side panel on the right. Both panels drag to a new width and fold away. The window holds nothing of its
+// own: it asks the office, and redraws when told.
 import { chatView } from './chat.js';
 import { dockFor, renderDock } from './dock.js';
-import { btn, effortName, fill, h, initial, modelName, stateOf, vendorName } from './dom.js';
-import { graphView, miniMap } from './graph.js';
+import { btn, effortName, fill, h, ibtn, icon, modelName, stateOf, vendorName } from './dom.js';
+import { hireForm, projectForm } from './forms.js';
+import { graphView } from './graph.js';
 import { archiveView, inboxView } from './pages.js';
-import { S, act, attempt, call, desk, everyone, listen, person, platform, recall, remember, toast } from './state.js';
+import { settingsView } from './settings.js';
+import { PANEL, S, act, attempt, call, desk, everyone, listen, person, platform, recall, remember, toast } from './state.js';
 
-const top = h('header', { class: `top ${platform === 'darwin' ? 'mac' : ''}` });
+const PAGES = /** @type {Record<string, string>} */ ({ inbox: 'Inbox', graph: 'Team graph', archive: 'Archive', settings: 'Settings' });
+const mac = platform === 'darwin';
+
+const find = h('input', { class: 'find', type: 'search', placeholder: 'Find someone', 'aria-label': 'Find an employee or a project' });
+const nav = h('div', { class: 'nav' });
+const treeBox = h('div', { class: 'tree' });
+const leftFoot = h('div', { class: 'left-foot' });
+const leftIn = h('div', { class: 'pane' },
+  h('div', { class: 'bar' }, ibtn('panel-left', 'Hide the team panel (Cmd-B)', () => togglePanel('left'))),
+  h('div', { class: 'nav' }, find), nav, treeBox, leftFoot);
+const left = h('aside', { class: 'left', 'aria-label': 'Team' }, leftIn);
+const splitL = h('div', { class: 'split', role: 'separator', 'aria-orientation': 'vertical', 'aria-label': 'Width of the team panel', tabIndex: 0 });
+const tabsBar = h('div', { class: 'bar tabs' });
 const banner = h('div', { class: 'banner', hidden: true });
-const left = h('aside', { class: 'left' });
-const tabsBar = h('div', { class: 'tabs' });
 const viewBox = h('div', { class: 'view' });
-const dock = h('aside', { class: 'dock' });
-const search = h('input', { class: 'search', type: 'search', placeholder: 'Search employees and projects', oninput: () => { S.filter = search.value.trim().toLowerCase(); renderLeft(); } });
-fill(/** @type {HTMLElement} */ (document.getElementById('app')), top, banner,
-  h('div', { class: 'body' }, left, h('main', { class: 'mid' }, tabsBar, viewBox), dock));
+const splitR = h('div', { class: 'split', role: 'separator', 'aria-orientation': 'vertical', 'aria-label': 'Width of the side panel', tabIndex: 0 });
+const dockIn = h('div', { class: 'pane' });
+const dock = h('aside', { class: 'dock', 'aria-label': 'Side panel' }, dockIn);
+const app = /** @type {HTMLElement} */ (document.getElementById('app'));
+app.classList.toggle('mac', mac);
+fill(app, h('div', { class: 'body' }, left, splitL, h('main', { class: 'mid' }, tabsBar, banner, viewBox), splitR, dock));
+find.addEventListener('input', () => { S.filter = find.value.trim().toLowerCase(); renderLeft(); });
 
 /** @type {Map<string, { el: HTMLElement, update: () => void, tick: () => void, focus: () => void }>} */
 const views = new Map();
@@ -50,7 +66,7 @@ function loadChat(id) {
         if (chat.live && !S.live.has(id)) S.live.set(id, chat.live);
         read(id);
         renderView();
-        renderDock(dock);
+        renderDock(dockIn);
       }
       resolve(undefined);
     }, 60));
@@ -61,7 +77,7 @@ function loadChat(id) {
 function read(id) {
   const chat = S.chats.get(id);
   if (!chat || S.active !== `chat:${id}` || !document.hasFocus()) return;
-  const open = chat.approvals.length + chat.guards.length + chat.reviews.length;
+  const open = chat.approvals.length + chat.guards.length + chat.reviews.length + (chat.proposals?.length ?? 0);
   if (chat.employee.waiting > open) call('markRead', id).then(refresh, () => {});
 }
 
@@ -75,6 +91,7 @@ async function loadPage() {
 
 /** @param {string} key */
 function openTab(key) {
+  if (!key.startsWith('chat:') && !Object.hasOwn(PAGES, key)) return;
   if (!S.tabs.includes(key)) S.tabs.push(key);
   S.active = key;
   remember();
@@ -100,173 +117,260 @@ act.openTab = openTab;
 act.closeTab = closeTab;
 act.loadChat = loadChat;
 act.render = () => render();
-act.renderDock = () => renderDock(dock);
+act.renderDock = () => renderDock(dockIn);
 act.refresh = refresh;
 
-// ------------------------------------------------------------------ the top bar
+// ------------------------------------------------------------------ the two side panels: width, and open or shut
 
-function renderTop() {
-  const s = S.status;
-  const lights = (s?.vendors ?? []).map((/** @type {any} */ v) => {
-    const key = v.state === 'ok' ? 'working' : v.state === 'limited' ? 'waiting' : v.state === 'unknown' ? 'idle' : 'blocked';
-    const word = v.state === 'ok' ? 'signed in' : v.state === 'limited' ? 'at its plan limit' : v.state === 'signed_out' ? 'signed out' : v.state === 'broken' ? 'not working' : 'not checked yet';
-    return h('span', { class: 'light', title: `${vendorName(v.vendor)}: ${word}${v.detail ? `. ${v.detail}` : ''}${v.version ? ` (${v.version})` : ''}` }, h('span', { class: `dot s-${key}` }), vendorName(v.vendor));
-  });
-  const check = btn(S.checking ? 'Checking…' : 'Check sign-ins', async () => {
-    S.checking = true; renderTop();
-    await attempt(() => call('selfTest'));
-    S.checking = false; refresh();
-  }, 'small', { disabled: S.checking, title: 'One small real call to each, to see that the sign-in still works.' });
-  const stop = s?.stopped
-    ? btn('Resume all', () => attempt(() => call('resumeAll')), 'go')
-    : btn('STOP all', () => attempt(() => call('stopAll')), 'stop', { title: 'Cut every running turn now. Nothing new starts until you resume.' });
-  const keep = document.activeElement === search;
-  fill(top, h('div', { class: 'brand' }, 'Agent Office'), h('div', { class: 'lights' }, lights, s && check), h('span', { class: 'grow' }), search, s && stop);
-  if (keep) search.focus();
-}
-
-function renderBanner() {
-  const o = S.office;
-  banner.hidden = false;
-  if (o.state === 'ready' && S.status?.stopped) {
-    fill(banner, 'The office is stopped. Nothing runs until you resume. What you send waits in the queue.');
-    banner.className = 'banner stopped';
-    return;
+/** The widths as drawn. On a narrow window the panels give way before the chat does; what you chose is kept. */
+function layout() {
+  let lw = S.left.open ? S.left.w : 0, dw = S.dock.open ? S.dock.w : 0;
+  const over = lw + dw - (window.innerWidth - 420);
+  if (over > 0) {
+    const fromDock = Math.min(over, Math.max(0, dw - PANEL.dock.min));
+    dw -= fromDock;
+    lw -= Math.min(over - fromDock, Math.max(0, lw - PANEL.left.min));
   }
-  const down = (S.status?.vendors ?? []).find((/** @type {any} */ v) => v.state === 'signed_out' || v.state === 'limited' || v.state === 'broken');
-  if (o.state === 'ready' && down) {
-    const name = vendorName(down.vendor);
-    const until = down.until ? ` until ${new Date(down.until).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}` : '';
-    const text = down.state === 'signed_out' ? `${name} is signed out, so its employees wait. Sign in from a terminal (run “${down.vendor}” and log in), then check again.`
-      : down.state === 'limited' ? `${name} has reached its plan limit${until}. Its employees wait until it is back.`
-        : `${name} is not working, so its employees wait.`;
-    fill(banner, h('span', null, `${text}${down.detail ? ` It said: ${down.detail}` : ''}`),
-      btn(S.checking ? 'Checking…' : 'Check again', async () => { S.checking = true; render(); await attempt(() => call('selfTest')); S.checking = false; refresh(); }, 'small', { disabled: S.checking }));
-    banner.className = 'banner vendor';
-  } else banner.hidden = true;
+  const root = document.documentElement.style;
+  root.setProperty('--left-w', `${S.left.open ? lw : S.left.w}px`);
+  root.setProperty('--dock-w', `${S.dock.open ? dw : S.dock.w}px`);
+  left.classList.toggle('shut', !S.left.open);
+  dock.classList.toggle('shut', !S.dock.open);
+  // Nothing inside a shut panel can be tabbed to or read out.
+  left.inert = !S.left.open;
+  dock.inert = !S.dock.open;
+  splitL.setAttribute('aria-valuenow', String(lw));
+  splitR.setAttribute('aria-valuenow', String(dw));
 }
 
-// ------------------------------------------------------------------ the left panel
+/** @param {'left' | 'dock'} which */
+function togglePanel(which) {
+  S[which].open = !S[which].open;
+  remember();
+  render();
+}
+
+/**
+ * Drag the line between two regions to set a panel's width. Dragged well past its narrowest, the panel snaps shut;
+ * dragged back out, it opens again. A double click puts the width back. Arrow keys do the same from the keyboard.
+ * @param {HTMLElement} split @param {'left' | 'dock'} which
+ */
+function resizer(split, which) {
+  const lim = PANEL[which];
+  const sign = which === 'left' ? 1 : -1;
+  split.setAttribute('aria-valuemin', '0');
+  split.setAttribute('aria-valuemax', String(lim.max));
+  split.addEventListener('pointerdown', (/** @type {PointerEvent} */ ev) => {
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    const st = S[which];
+    const startX = ev.clientX, startW = st.open ? st.w : 0;
+    split.setPointerCapture(ev.pointerId);
+    split.classList.add('drag');
+    document.body.classList.add('dragging');
+    const move = (/** @type {PointerEvent} */ e) => {
+      const w = startW + sign * (e.clientX - startX);
+      if (w < lim.min - 60) st.open = false;
+      else { st.open = true; st.w = Math.round(Math.min(lim.max, Math.max(lim.min, w))); }
+      layout();
+    };
+    const up = () => {
+      split.removeEventListener('pointermove', move);
+      split.removeEventListener('pointerup', up);
+      split.removeEventListener('pointercancel', up);
+      split.classList.remove('drag');
+      document.body.classList.remove('dragging');
+      remember();
+      render();
+    };
+    split.addEventListener('pointermove', move);
+    split.addEventListener('pointerup', up);
+    split.addEventListener('pointercancel', up);
+  });
+  split.addEventListener('dblclick', () => { S[which].open = true; S[which].w = lim.start; remember(); render(); });
+  split.addEventListener('keydown', (/** @type {KeyboardEvent} */ e) => {
+    const step = e.key === 'ArrowLeft' ? -16 : e.key === 'ArrowRight' ? 16 : 0;
+    if (e.key === 'Enter') { togglePanel(which); return; }
+    if (!step) return;
+    e.preventDefault();
+    const st = S[which];
+    const w = (st.open ? st.w : lim.min - 16) + sign * step;
+    if (w < lim.min) st.open = false; else { st.open = true; st.w = Math.min(lim.max, w); }
+    remember();
+    render();
+  });
+}
+resizer(splitL, 'left');
+resizer(splitR, 'dock');
+window.addEventListener('resize', layout);
+
+// ------------------------------------------------------------------ the team panel
 
 /** @param {any[]} list */
 function worst(list) {
-  const order = ['blocked', 'waiting', 'working', 'paused', 'idle'];
-  return order.find((k) => list.some((e) => stateOf(e).key === k)) ?? 'idle';
+  const order = ['blocked', 'resume', 'waiting', 'working'];
+  const key = order.find((k) => list.some((e) => stateOf(e).key === k));
+  return key ? { key, word: key === 'blocked' ? 'Stopped' : key === 'resume' ? 'Needs a Resume' : key === 'waiting' ? 'Needs you' : 'Working' } : null;
 }
 
-/** Employees of one project, each with how deep it sits under the project's top. @param {any[]} list */
+/** Employees of one project, each with how deep it sits, and whether anyone works under it. @param {any[]} list */
 function tree(list) {
   const here = new Set(list.map((e) => e.id));
-  /** @type {Array<{ e: any, depth: number }>} */
+  /** @type {Array<{ e: any, depth: number, kids: boolean }>} */
   const out = [];
   const walk = (/** @type {string | null} */ parent, /** @type {number} */ depth) => {
     for (const e of list) {
       const top = !e.managerId || !here.has(e.managerId);
-      if ((parent === null && top) || e.managerId === parent) { out.push({ e, depth }); if (depth < 8) walk(e.id, depth + 1); }
+      if (parent === null ? !top : e.managerId !== parent) continue;
+      const kids = list.some((x) => x.managerId === e.id);
+      out.push({ e, depth, kids });
+      if (kids && depth < 8 && !S.left.closed.has(`e:${e.id}`)) walk(e.id, depth + 1);
     }
   };
   walk(null, 0);
   return out;
 }
 
-/** @param {any} e @param {number} depth */
-function personRow(e, depth) {
+/** @param {string} key */
+function fold(key) {
+  if (S.left.closed.has(key)) S.left.closed.delete(key); else S.left.closed.add(key);
+  remember();
+  renderLeft();
+}
+const rowOf = (/** @type {MouseEvent} */ ev) => /** @type {Element} */ (ev.currentTarget).closest('.row, .section');
+
+/** @param {string} label @param {string} key @param {string} [word] @param {string} [cls] */
+const pageRow = (label, key, word = '', cls = '') => h('div', { class: `row ${S.active === key ? 'on' : ''}` },
+  h('button', { class: 'row-main', type: 'button', onclick: () => openTab(key) }, h('span', { class: 'row-name' }, label), word && h('span', { class: `row-state ${cls}` }, word)));
+
+/** One employee: the name, a word only when there is something to say, and a plus that shows on hover. @param {any} e @param {number} depth @param {boolean} kids */
+function personRow(e, depth, kids) {
   const st = stateOf(e);
-  return h('button', {
-    class: `row ${S.active === `chat:${e.id}` ? 'on' : ''}`, type: 'button', style: { paddingLeft: `${12 + depth * 14}px` }, onclick: () => act.openChat(e.id), title: e.description || e.title,
-  },
-    h('span', { class: `dot s-${st.key}` }),
-    h('span', { class: 'row-text' }, h('span', { class: 'row-name' }, e.title || e.name),
-      h('span', { class: 'row-sub' }, `${e.name} · ${vendorName(e.vendor)} ${modelName(e.model)}${e.effort ? ` · ${effortName(e.effort).toLowerCase()}` : ''}`)),
-    e.waiting > 0 && h('span', { class: 'badge' }, String(e.waiting)));
+  const shut = S.left.closed.has(`e:${e.id}`);
+  return h('div', { class: `row ${S.active === `chat:${e.id}` ? 'on' : ''}`, style: { paddingLeft: `${4 + depth * 14}px` } },
+    kids ? h('button', { class: 'twist', type: 'button', 'aria-label': `${shut ? 'Show' : 'Hide'} who works under ${e.name}`, onclick: () => fold(`e:${e.id}`) }, icon(shut ? 'right' : 'down', 12))
+      : h('span', { class: 'twist none' }),
+    h('button', { class: 'row-main', type: 'button', onclick: () => act.openChat(e.id), title: `${e.title ? `${e.title}. ` : ''}${vendorName(e.vendor)} ${modelName(e.model)}${e.effort ? `, ${effortName(e.effort).toLowerCase()} effort` : ''}` },
+      h('span', { class: 'row-name' }, e.name), st.word && h('span', { class: `row-state c-${st.key}` }, st.word)),
+    ibtn('plus', `Hire someone under ${e.name}`, (ev) => hireForm(rowOf(ev), { under: e }), 'small add'));
 }
 
 function renderLeft() {
   const s = S.status;
-  left.classList.toggle('rail', !S.left.open);
-  if (!s) { fill(left); return; }
+  if (!s) { fill(nav); fill(treeBox); fill(leftFoot); return; }
   const t = s.totals;
-  if (!S.left.open) {
-    fill(left,
-      btn('››', () => { S.left.open = true; remember(); render(); }, 'small', { title: 'Open the panel' }),
-      h('span', { class: 'count c-working', title: 'working' }, String(t.working)),
-      h('button', { class: 'count c-waiting', type: 'button', title: 'waiting for you', onclick: () => openTab('inbox') }, String(t.waiting)),
-      h('span', { class: 'count c-blocked', title: 'blocked' }, String(t.blocked)),
-      s.projects.map((/** @type {any} */ p) => h('button', { class: 'rail-project', type: 'button', title: p.name, onclick: () => { S.left.open = true; S.left.closed.delete(p.id); remember(); render(); } },
-        initial(p.name), h('span', { class: `dot s-${worst(p.employees)}` }))),
-      h('span', { class: 'grow' }),
-      h('button', { class: 'rail-project', type: 'button', title: 'Team graph', onclick: () => openTab('graph') }, '◫'));
-    return;
-  }
-  const tile = (/** @type {number} */ n, /** @type {string} */ label, /** @type {string} */ cls, /** @type {(() => void) | null} */ go = null) =>
-    h(go ? 'button' : 'div', { class: `tile ${go ? 'can' : ''}`, type: go ? 'button' : null, onclick: go }, h('span', { class: `num ${cls}` }, String(n)), h('span', { class: 'tile-label' }, label));
-  const use = s.vendors.map((/** @type {any} */ v) => {
-    const part = v.planUse !== null ? v.planUse : v.dailyCap ? v.callsToday / v.dailyCap : 0;
-    const word = v.planUse !== null ? `${Math.round(v.planUse * 100)}%` : `${v.callsToday} ${v.callsToday === 1 ? 'call' : 'calls'}`;
-    return h('div', { class: 'use', title: v.planUse !== null ? 'Share of the plan used, as the vendor reports it.' : `Calls today, out of the ${v.dailyCap || 'unlimited'} the office allows.` },
-      h('span', null, vendorName(v.vendor)), h('span', { class: 'track' }, h('span', { class: `fillbar ${part > 0.85 ? 'hot' : ''}`, style: { width: `${Math.min(100, Math.round(part * 100))}%` } })), h('span', { class: 'use-num' }, word));
-  });
-  let projects;
+  fill(nav,
+    pageRow('Inbox', 'inbox', t.waiting ? `${t.waiting} ${t.waiting === 1 ? 'needs' : 'need'} you` : '', 'c-waiting'),
+    pageRow('Team graph', 'graph'),
+    pageRow('Archive', 'archive', t.archived ? String(t.archived) : '', 'muted'));
+  /** @type {any[]} */
+  let rows;
   if (S.filter) {
     const hit = everyone().filter((e) => `${e.name} ${e.title} ${e.project}`.toLowerCase().includes(S.filter));
-    projects = hit.length ? h('div', { class: 'project open' }, hit.map((e) => personRow(e, 0))) : h('div', { class: 'empty small' }, 'No one matches.');
+    rows = [h('div', { class: 'section' }, 'Found'), hit.length ? hit.map((e) => personRow(e, 0, false)) : h('div', { class: 'section' }, 'No one matches.')];
   } else {
-    projects = s.projects.map((/** @type {any} */ p) => {
-      const open = !S.left.closed.has(p.id);
-      const lead = p.employees.find((/** @type {any} */ e) => e.tier !== 'worker') ?? p.employees[0];
-      const waiting = p.employees.reduce((/** @type {number} */ a, /** @type {any} */ e) => a + e.waiting, 0);
-      return h('div', { class: `project ${open ? 'open' : ''}` },
-        h('button', { class: 'project-head', type: 'button', onclick: () => { open ? S.left.closed.add(p.id) : S.left.closed.delete(p.id); remember(); renderLeft(); } },
-          h('span', { class: 'chev' }, open ? '⌄' : '›'),
-          h('span', { class: 'row-text' }, h('span', { class: 'project-name' }, p.name),
-            h('span', { class: 'row-sub' }, lead ? `${lead.title || lead.name} · ${vendorName(lead.vendor)}` : 'No one yet')),
-          h('span', { class: `dot s-${worst(p.employees)}` }), waiting > 0 && h('span', { class: 'badge' }, String(waiting))),
-        open && tree(p.employees).map(({ e, depth }) => personRow(e, depth)));
-    });
+    // Whoever runs the whole company sits above the projects, not inside one.
+    const chiefs = everyone().filter((e) => e.tier === 'orchestrator');
+    rows = [
+      chiefs.length > 0 && [h('div', { class: 'section' }, 'Company'), chiefs.map((e) => personRow(e, 0, false))],
+      h('div', { class: 'section' }, h('span', null, 'Projects'), ibtn('plus', 'New project', (ev) => projectForm(rowOf(ev)), 'small add')),
+      s.projects.map((/** @type {any} */ p) => {
+        const staff = p.employees.filter((/** @type {any} */ e) => e.tier !== 'orchestrator');
+        if (!staff.length && p.employees.length) return null;
+        const open = !S.left.closed.has(p.id);
+        const state = open ? null : worst(staff);
+        return [
+          h('div', { class: 'row proj', style: { paddingLeft: '4px' } },
+            h('button', { class: 'twist', type: 'button', 'aria-label': `${open ? 'Fold' : 'Unfold'} ${p.name}`, onclick: () => fold(p.id) }, icon(open ? 'down' : 'right', 12)),
+            h('button', { class: 'row-main', type: 'button', onclick: () => fold(p.id), title: p.brief || p.name },
+              h('span', { class: 'row-name' }, p.name), state && h('span', { class: `row-state c-${state.key}` }, state.word)),
+            ibtn('plus', `Hire someone into ${p.name}`, (ev) => hireForm(rowOf(ev), { projectId: p.id, projectName: p.name }), 'small add')),
+          open && tree(staff).map(({ e, depth, kids }) => personRow(e, depth + 1, kids)),
+        ];
+      }),
+    ];
   }
-  const keep = left.querySelector('.projects')?.scrollTop ?? 0;
-  const list = h('div', { class: 'projects' }, projects);
-  fill(left,
-    h('div', { class: 'left-top' }, h('strong', null, 'Company'), btn('‹‹ Collapse', () => { S.left.open = false; remember(); render(); }, 'small')),
-    h('div', { class: 'tiles' }, tile(t.working, 'working', 'c-working'), tile(t.waiting, 'waiting for you', 'c-waiting', () => openTab('inbox')),
-      tile(t.blocked, 'blocked', 'c-blocked'), tile(t.callsToday, 'calls today', '')),
-    h('div', { class: 'side-label' }, 'Plan use today'), use,
-    h('div', { class: 'side-label line' }, S.filter ? 'Found' : 'Projects'),
-    list,
-    h('div', { class: 'left-foot' },
-      h('button', { class: 'foot-link', type: 'button', onclick: () => openTab('archive') }, `Archive${t.archived ? ` · ${t.archived}` : ''}`),
-      h('div', { class: 'side-label' }, 'Map', h('button', { class: 'foot-link', type: 'button', onclick: () => openTab('graph') }, 'Open graph')),
-      h('button', { class: 'map', type: 'button', onclick: () => openTab('graph'), title: 'Open the team graph' }, miniMap())));
-  list.scrollTop = keep;
+  const keep = treeBox.scrollTop;
+  fill(treeBox, rows);
+  treeBox.scrollTop = keep;
+  fill(leftFoot,
+    s.vendors.map((/** @type {any} */ v) => {
+      const bad = v.state === 'signed_out' || v.state === 'limited' || v.state === 'broken';
+      const word = v.state === 'signed_out' ? 'signed out' : v.state === 'limited' ? 'at its plan limit' : v.state === 'broken' ? 'not working'
+        : v.planUse !== null ? `${Math.round(v.planUse * 100)}% of the plan` : `${v.callsToday} ${v.callsToday === 1 ? 'turn' : 'turns'} today`;
+      return h('div', { class: 'use', title: v.planUse !== null ? 'Share of the plan used, as the program reports it.' : `Turns today, out of the ${v.dailyCap || 'unlimited'} the office allows.` },
+        h('span', null, vendorName(v.vendor)), h('span', { class: bad ? 'c-waiting' : '' }, word));
+    }),
+    pageRow('Settings', 'settings'));
 }
 
 // ------------------------------------------------------------------ tabs and the middle
 
 function renderTabs() {
+  const s = S.status;
+  const lead = !S.left.open;
+  tabsBar.classList.toggle('lead', lead);
   const tabs = S.tabs.map((key) => {
-    let label = key === 'inbox' ? 'Waiting for you' : key === 'graph' ? 'Team graph' : 'Archive';
-    let dot = key === 'inbox' && S.status?.totals.waiting ? 'waiting' : '';
+    let label = PAGES[key] ?? 'Chat';
+    let cls = key === 'inbox' && s?.totals.waiting ? 'c-waiting' : '';
     if (key.startsWith('chat:')) {
       const e = person(key.slice(5));
-      label = e ? e.title || e.name : 'Chat';
-      dot = e ? stateOf(e).key : 'idle';
+      label = e ? e.name : 'Chat';
+      const k = e ? stateOf(e).key : '';
+      cls = k === 'waiting' || k === 'resume' || k === 'blocked' ? `c-${k}` : '';
     }
-    return h('div', { class: `tab ${S.active === key ? 'on' : ''}`, onclick: () => openTab(key), title: label },
-      dot && h('span', { class: `dot s-${dot}` }), h('span', { class: 'tab-label' }, label),
-      h('button', { class: 'x', type: 'button', title: 'Close', onclick: (/** @type {Event} */ ev) => { ev.stopPropagation(); closeTab(key); } }, '×'));
+    return h('div', { class: `tab ${S.active === key ? 'on' : ''} ${cls}`, title: label },
+      h('button', { class: 'tab-label', type: 'button', onclick: () => openTab(key) }, label),
+      h('button', { class: 'x', type: 'button', title: 'Close', 'aria-label': `Close ${label}`, onclick: () => closeTab(key) }, icon('x', 12)));
   });
-  const waiting = S.status?.totals.waiting ?? 0;
-  fill(tabsBar, h('div', { class: 'tab-strip' }, tabs),
-    waiting > 0 && btn(`Waiting for you · ${waiting}`, () => openTab('inbox'), 'small amber'),
-    btn('Team graph', () => openTab('graph'), 'small'));
+  fill(tabsBar,
+    lead && h('span', { class: 'left-gap' }),
+    lead && ibtn('panel-left', 'Show the team panel (Cmd-B)', () => togglePanel('left')),
+    h('div', { class: 'tab-strip' }, tabs), h('span', { class: 'grow' }),
+    s && (s.stopped ? btn('Resume all', () => attempt(() => call('resumeAll')), 'go small')
+      : btn('Stop all', () => attempt(() => call('stopAll')), 'quiet small', { title: 'Cut every running turn now. Nothing new starts until you resume.' })),
+    ibtn('panel-right', `${S.dock.open ? 'Hide' : 'Show'} the side panel (Opt-Cmd-B)`, () => togglePanel('dock')));
   tabsBar.querySelector('.tab.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
+/** One line under the tabs, only when the whole office needs you: stopped, a sign-in gone, or chats cut off. */
+function renderBanner() {
+  const o = S.office, s = S.status;
+  banner.hidden = false;
+  banner.className = 'banner';
+  if (o.state === 'ready' && s?.stopped) {
+    fill(banner, h('span', null, 'The office is stopped. Nothing runs until you resume. What you send waits in the queue.'));
+    banner.className = 'banner stopped';
+    return;
+  }
+  const down = (s?.vendors ?? []).find((/** @type {any} */ v) => v.state === 'signed_out' || v.state === 'limited' || v.state === 'broken');
+  const again = () => btn(S.checking ? 'Checking…' : 'Check again', async () => { S.checking = true; render(); await attempt(() => call('selfTest')); S.checking = false; refresh(); }, 'small', { disabled: S.checking });
+  if (o.state === 'ready' && down) {
+    const name = vendorName(down.vendor);
+    const until = down.until ? ` until ${new Date(down.until).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}` : '';
+    const text = down.state === 'signed_out' ? `${name} is signed out, so its employees wait.`
+      : down.state === 'limited' ? `${name} has reached its plan limit${until}. Its employees carry on when it is back.`
+        : `${name} is not working, so its employees wait.`;
+    fill(banner, h('span', null, `${text}${down.detail ? ` It said: ${down.detail}` : ''}`),
+      down.state === 'signed_out' && btn('Sign in…', () => attempt(async () => { await desk('connect', down.vendor); toast('A Terminal window opened with the sign-in. When it is done, press Check again.'); }), 'small'),
+      again());
+    return;
+  }
+  const cut = everyone().filter((e) => e.status === 'interrupted');
+  if (o.state === 'ready' && cut.length) {
+    fill(banner, h('span', null, cut.length === 1 ? `${cut[0].name} was cut off when the office last closed. It waits for a Resume.`
+      : `${cut.length} chats were cut off when the office last closed. They wait for a Resume.`),
+    btn(cut.length === 1 ? 'Resume' : 'Resume them all', () => attempt(async () => { for (const e of cut) await call('resume', e.id); }), 'small'));
+    return;
+  }
+  banner.hidden = true;
 }
 
 /** @param {string} key */
 function viewFor(key) {
   let v = views.get(key);
   if (!v) {
-    v = key.startsWith('chat:') ? chatView(key.slice(5)) : key === 'inbox' ? inboxView() : key === 'graph' ? graphView() : archiveView();
+    v = key.startsWith('chat:') ? chatView(key.slice(5)) : key === 'inbox' ? inboxView() : key === 'graph' ? graphView() : key === 'settings' ? settingsView() : archiveView();
     views.set(key, v);
   }
   return v;
@@ -279,16 +383,16 @@ function renderView() {
     fill(welcome,
       h('h1', { class: 'title' }, o.state === 'starting' ? 'Opening the office…' : twice ? 'The office is already open somewhere else' : 'The office is not running'),
       o.state !== 'starting' && h('div', { class: 'welcome-text' }, twice
-        ? 'Only one thing can run turns at a time, and a terminal is doing it now (“office talk” or “office run”). Close that, then try again. Nothing is lost.'
+        ? 'Only one thing can run turns at a time, and something else is doing it now (another window, or “office talk” or “office run” in a terminal). Close that, then try again. Nothing is lost.'
         : o.text),
-      o.state !== 'starting' && btn('Try again', () => attempt(() => desk('restart')), 'go'));
+      o.state !== 'starting' && h('div', { class: 'actions' }, btn('Try again', () => attempt(() => desk('restart')), 'go')));
     fill(viewBox, welcome);
     return;
   }
   if (!S.active || !S.tabs.includes(S.active)) {
     fill(welcome, h('h1', { class: 'title' }, 'Pick someone to talk to'),
       h('div', { class: 'welcome-text' }, 'Every employee on the left has its own chat. Open one to write to it, see what it is doing, and answer what it asks.'),
-      h('div', { class: 'actions' }, btn('Team graph', () => openTab('graph')), (S.status?.totals.waiting ?? 0) > 0 && btn(`Waiting for you · ${S.status.totals.waiting}`, () => openTab('inbox'), 'amber')));
+      (S.status?.totals.waiting ?? 0) > 0 && h('div', { class: 'actions' }, btn(`Inbox: ${S.status.totals.waiting}`, () => openTab('inbox'))));
     for (const v of views.values()) v.el.hidden = true;
     if (!welcome.isConnected) viewBox.append(welcome);
     welcome.hidden = false;
@@ -302,12 +406,12 @@ function renderView() {
 }
 
 function render() {
-  renderTop();
-  renderBanner();
+  layout();
   renderLeft();
   renderTabs();
+  renderBanner();
   renderView();
-  renderDock(dock);
+  renderDock(dockIn);
 }
 
 // ------------------------------------------------------------------ what the office tells us
@@ -335,26 +439,45 @@ listen((ev) => {
   } else if (ev.type === 'trouble') {
     toast(ev.text, 'bad');
   } else if (ev.type === 'menu') {
-    if (ev.what === 'close-tab') { if (S.active) closeTab(S.active); } else openTab(ev.what);
+    if (ev.what === 'close-tab') { if (S.active) closeTab(S.active); }
+    else if (ev.what === 'toggle-left') togglePanel('left');
+    else if (ev.what === 'toggle-dock') togglePanel('dock');
+    else openTab(ev.what);
   }
 });
 
 async function boot() {
   S.status = await call('status').catch(() => null);
+  S.settings = null;
   // Tabs remembered from last time, minus chats that no longer exist.
   const known = new Set(everyone().map((e) => `chat:${e.id}`));
-  S.tabs = S.tabs.filter((t) => !t.startsWith('chat:') || known.has(t));
+  S.tabs = S.tabs.filter((t) => (t.startsWith('chat:') ? known.has(t) : Object.hasOwn(PAGES, t)));
   if (!S.tabs.includes(S.active)) S.active = S.tabs[0] ?? '';
   render();
   if (S.active.startsWith('chat:')) loadChat(S.active.slice(5));
   loadPage();
 }
 
-recall();
-render();
-desk('state').then((o) => { S.office = o; if (o.state === 'ready') boot(); else render(); }, () => {});
-setInterval(() => views.get(S.active)?.tick(), 1000);
-setInterval(refresh, 30_000);
-window.addEventListener('focus', () => { if (S.active.startsWith('chat:')) read(S.active.slice(5)); });
+/**
+ * These pages and the program behind them are updated together. A window opened again after an update, while the
+ * program from before it is still running, would be asking for things that program has never heard of.
+ */
+const PAGES_VERSION = 2;
+
+function start() {
+  recall();
+  render();
+  desk('state').then((o) => { S.office = o; if (o.state === 'ready') boot(); else render(); }, () => {});
+  setInterval(() => views.get(S.active)?.tick(), 1000);
+  setInterval(refresh, 30_000);
+  window.addEventListener('focus', () => { if (S.active.startsWith('chat:')) read(S.active.slice(5)); });
+}
+
+desk('about').then((a) => a?.pages === PAGES_VERSION, () => false).then((fits) => {
+  if (fits) { start(); return; }
+  fill(document.body, h('div', { class: 'welcome stale' },
+    h('div', { class: 'title' }, 'Agent Office was updated while it was open'),
+    h('div', { class: 'welcome-text' }, 'Quit Agent Office and open it again to finish the update. Employees who are working carry on until you quit; a turn that is cut off by quitting waits for your Resume.')));
+});
 // For the test run that takes pictures of the window. The page's own world: nothing outside it can reach this.
-/** @type {any} */ (window).__office = { S, act, call, openTab, closeTab };
+/** @type {any} */ (window).__office = { S, act, call, openTab, closeTab, togglePanel };

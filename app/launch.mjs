@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Open the window. The office itself runs on the Node that ran this file, so the window gets its path.
 //   node app/launch.mjs            open and return to the prompt
-//   node app/launch.mjs --wait     stay until the window closes (what it prints is shown)
+//   node app/launch.mjs --wait     stay until the app quits (what it prints is shown)
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -16,4 +16,4 @@ const child = spawn(electron, [main], {
   stdio: wait ? 'inherit' : 'ignore', detached: !wait, env: { ...process.env, AGENT_OFFICE_NODE: process.execPath },
 });
 if (wait) child.on('exit', (code) => process.exit(code ?? 0));
-else { child.unref(); console.log('Agent Office is opening. Close the window to stop the office.'); }
+else { child.unref(); console.log('Agent Office is opening. It keeps running when the window is closed: quit it from its menu bar icon.'); }

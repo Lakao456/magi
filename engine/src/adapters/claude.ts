@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Employee, Permission } from '../types.ts';
-import { classifyError, emptyUsage } from './adapter.ts';
+import { classifyError, emptyUsage, timeoutText } from './adapter.ts';
 import type { Adapter, SelfTest, TurnRequest, TurnResult } from './adapter.ts';
 import { capture, runProc } from './proc.ts';
 
@@ -15,8 +15,9 @@ const TOOLS: Record<Permission, string[]> = {
   read_only: ['Read', 'Glob', 'Grep'],
   edit: ['Read', 'Glob', 'Grep', 'Write', 'Edit'],
   edit_run: ['Read', 'Glob', 'Grep', 'Write', 'Edit'],
+  bypass: ['Read', 'Glob', 'Grep', 'Write', 'Edit'],   // not used to cut anything down: see "bypass" below
 };
-export const OFFICE_TOOLS = ['mcp__office__send_message', 'mcp__office__show_item', 'mcp__office__request_review'];
+export const OFFICE_TOOLS = ['mcp__office__send_message', 'mcp__office__show_item', 'mcp__office__request_review', 'mcp__office__suggest_employee'];
 const GATE = 'mcp__office__approve';
 
 /**
@@ -83,7 +84,9 @@ export function claudeArgs(req: TurnRequest, newSessionId: string): string[] {
   const args = ['-p', prompt, '--output-format', 'stream-json', '--verbose', '--model', e.model];
   if (e.effort) args.push('--effort', e.effort);
   const tools = TOOLS[e.permission];
-  const full = e.profile === 'full';
+  // "Act without asking" means Claude Code's own bypass mode with the owner's whole setup: it is never the cut-down one.
+  const bypass = e.permission === 'bypass';
+  const full = e.profile === 'full' || bypass;
   const lookOnly = full && e.permission === 'read_only';
   const deny = [...denyRules(req), ...(req.protect ?? [])];
   // With the owner's whole setup come the owner's own "always allow" rules. For someone who may only read, the tools
@@ -96,12 +99,14 @@ export function claudeArgs(req: TurnRequest, newSessionId: string): string[] {
     // The owner's whole Claude Code setup (their settings, hooks, tool servers and skills), plus the office tools.
     // Reading is free and edits inside its own folders go through. Whatever the owner's own settings allow stays allowed.
     // Every other step that needs permission is refused, or, for someone who asks before acting, waits for the owner's yes.
+    // Someone who acts without asking is not asked about anything. The rules above that refuse (the office's own files,
+    // folders it may only read) are still handed over and still hold for the file tools; a command can get around them.
     const ask = asksOwner(e);
-    args.push('--permission-mode', lookOnly ? 'dontAsk' : 'acceptEdits', '--mcp-config', mcpPath);
+    args.push('--permission-mode', lookOnly ? 'dontAsk' : bypass ? 'bypassPermissions' : 'acceptEdits', '--mcp-config', mcpPath);
     // Read-only means read-only: the three reading tools and the office's own, nothing from other tool servers.
     if (lookOnly) args.push('--tools', TOOLS.read_only.join(','), '--strict-mcp-config');
     if (ask) args.push('--permission-prompt-tool', GATE);
-    args.push('--allowedTools', [...TOOLS.read_only, ...OFFICE_TOOLS, ...(ask ? e.allow.filter((t) => TOOL_NAME.test(t) && !ALWAYS_ASK.has(t)) : [])].join(','));
+    if (!bypass) args.push('--allowedTools', [...TOOLS.read_only, ...OFFICE_TOOLS, ...(ask ? e.allow.filter((t) => TOOL_NAME.test(t) && !ALWAYS_ASK.has(t)) : [])].join(','));
   } else {
     args.push('--permission-mode', 'dontAsk', '--mcp-config', mcpPath);
     args.push(
@@ -135,7 +140,7 @@ export class ClaudeAdapter implements Adapter {
     const seen = new Set<string>();
 
     const proc = await runProc(BIN, args, {
-      cwd: req.cwd, timeoutMs: req.timeoutMs, signal: req.signal,
+      cwd: req.cwd, timeoutMs: req.timeoutMs, quietMs: req.quietMs, signal: req.signal,
       // A step that waits for the owner's yes is one long tool call: it must be allowed to take as long as the turn may.
       env: { MCP_TOOL_TIMEOUT: String(req.timeoutMs) },
       onLine: (line) => {
@@ -187,7 +192,7 @@ export class ClaudeAdapter implements Adapter {
 
     const base = { sessionId: sawInit ? sessionId : null, usage, plan, durationMs: proc.durationMs };
     if (proc.ended === 'stopped') return { ...base, ok: false, text: '', error: { kind: 'stopped', message: 'stopped' } };
-    if (proc.ended === 'timeout') return { ...base, ok: false, text: '', error: { kind: 'timeout', message: `no answer in ${Math.round(req.timeoutMs / 1000)} s` } };
+    if (proc.ended === 'timeout' || proc.ended === 'quiet') return { ...base, ok: false, text: '', error: { kind: 'timeout', message: timeoutText(proc.ended, req) } };
 
     if (r && !r.is_error && r.subtype === 'success') {
       return { ...base, ok: true, text: String(r.result ?? '') };

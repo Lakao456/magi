@@ -8,9 +8,9 @@ any direction.
 It drives the official **Claude Code** and **Codex** command-line programs on your own subscriptions. It never touches
 their login files and never calls a model API itself.
 
-**Status: the engine and a first desktop window.** The engine is used from a terminal or from the window (Electron,
-dark, built and tried on a Mac). Everything below works today and is covered by tests. Not there yet: hiring from the
-window, a packaged app you can double-click, Windows.
+**Status: the engine, a desktop window and a Mac app.** The engine is used from a terminal or from the window
+(Electron, dark, built and tried on a Mac). Everything below works today and is covered by tests. Not there yet:
+Windows, and a build that can be handed to other people (the Mac app is signed for the Mac it was built on).
 
 ## What you need
 
@@ -24,7 +24,7 @@ window, a packaged app you can double-click, Windows.
 
 ```sh
 npm install                      # the type checker and Electron for the window
-npm test                         # 56 tests with stand-in employees: no model calls, no cost
+npm test                         # 65 tests with stand-in employees: no model calls, no cost
 bin/office selftest              # one small real call to each program
 
 bin/office project add Demo /absolute/path/to/a/folder --share /absolute/path/to/shared/notes
@@ -41,22 +41,52 @@ live prompt. Data lives in `~/AgentOffice` (set `AGENT_OFFICE_HOME` to move it; 
 path and a cut-and-resume, inside a throw-away folder (about twenty short turns of plan). `npm run test:carry` makes a
 throw-away Claude Code conversation, carries it over and checks everything in the next two sections (about six).
 
+## The Mac app
+
+```sh
+npm run build:mac -- --install --login    # build, put it in ~/Applications, start it with the Mac
+```
+
+"Agent Office" then opens like any other app. Closing its window leaves it running in the menu bar, where it shows how
+many things wait for you; turns keep running. Started at login it stays in the menu bar until you open it. Quit it from
+the menu bar icon or with Cmd-Q. The login item is one file in `~/Library/LaunchAgents`; switch it off in Settings, in
+the app's menu, or in System Settings > General > Login Items. Leave out `--login` to skip it, and `--install` to only
+build into `dist/`.
+
+The app is the Electron copy in this folder with the program's own files inside, signed for this Mac only. It still
+runs the office on this Mac's Node and your own `claude` and `codex`. After a rebuild macOS may ask again for access
+to folders, because a build signed this way counts as a new app.
+
+**Updating while it runs.** Quit the app, build and install, open it again. A turn that was running when you quit is
+marked interrupted and waits for your Resume; nothing re-runs by itself, and every chat carries on from its own saved
+conversation. A window that is opened again while the program from before the update is still running says so
+instead of half-working.
+
 ## The window
 
 ```sh
-bin/office window                # or: npm run app
+bin/office window                # or: npm run app, or the Mac app
 ```
 
 One window on the whole company, on the same data folder as the terminal:
 
-- **Left:** how many are working, waiting for you or blocked, today's plan use per vendor, every project with its
-  people, the archive, and a small map of the team.
-- **Middle:** one tab per chat. A chat shows who instructed whom, each answer, what every turn cost, the steps of a
-  running turn as they happen, and the cards that need you: a permission request, a held message, a review. The message
-  box takes files, and sets the model and the effort for that employee.
+- **Left, the team:** Inbox (everything that needs your answer), the team graph, the archive, then the company and
+  every project with its people and a word for anyone who is working, paused or waiting for you. Point at a project or
+  a person for a "+" that hires under them; the "+" beside "Projects" starts a new project with its manager. Plan use
+  per vendor and Settings are at the bottom.
+- **Middle:** one tab per chat. A chat shows who instructed whom and each answer. A finished turn is one grey line
+  ("Worked for 2 min") that opens to its steps and cost; a running turn shows its steps as they happen. The box at the
+  bottom takes files, and sets the model, the effort and the permission for that employee. Rename, Pack chat, Remote,
+  Pause and Let go appear when you point at the chat's header.
 - **Right:** what the employee has shown you (pictures, clips, snippets, links, pages), or its numbers for today.
-- **Also:** "Waiting for you" (everything that needs an answer, across all teams), the team graph, the archive with
-  "Read the chat" and "Restore", STOP all, and a sign-in check.
+- **Both side panels** can be dragged wider or narrower, and shut: drag past the narrow end, press Cmd-B (team) or
+  Opt-Cmd-B (right), or use the buttons in the top bar. Double-click a divider to reset it.
+- **Settings:** the programs the office runs on, whether each is signed in, "Sign in" (opens Terminal with that
+  program's own sign-in), the connectors, skills and plugins your employees get, what a new employee starts with, the
+  limits, start at login, and bringing in a packed chat.
+
+Colour means one thing each: amber is waiting for you, red is something that has stopped for good. A turn that ran
+out of time or failed and was tried again stays grey.
 
 The window holds the office while it is open, so `office talk` and `office run` in a terminal wait until it is closed
 (and the window says so if a terminal got there first). Read-only commands such as `office status` work either way.
@@ -71,8 +101,9 @@ What the window is built not to do:
 - **A yes cannot be clicked by accident or by surprise.** A permission card shows the whole request. "Allow" stays off
   for two seconds after the card appears and, for a long request, until you have scrolled to its end; the engine checks
   both again. Each button is tied to one request, and there is no keyboard shortcut for yes.
-- **It changes very little.** From the window you can send, answer, stop, pause, resume, archive, restore, and set an
-  employee's model and effort. Permissions, folders and hiring stay in the terminal.
+- **What it can change is a short list.** Send, answer, stop, pause, resume, let a worker go, restore; hire, start a
+  project, rename; an employee's model, effort and permission; the settings above. Letting an employee change the office's own
+  program (`--office-code`), shared folders, and moving someone to another manager stay in the terminal.
 - **Files are opened by the office, not by the page.** The page names an item by its id, never by a path. Only pictures
   and clips are displayed; documents of safe kinds can be opened, and anything that could run is only shown in its
   folder. A file is judged by where its name really leads, so a link named like a picture that points at a program is
@@ -98,6 +129,37 @@ stand-in for the claude program, checks the rules above that can be checked, and
   `office chat <id>` reads an archived chat; `office restore <id>` brings the employee back with the conversation it had.
 - `office conclude <project>` ends a project: its manager and staff go to the archive. Restoring the manager reopens it.
 
+## What a new employee starts with
+
+| | Nothing said | Why |
+|---|---|---|
+| Permission | `bypass`: acts without asking | Set in Settings, per hire, or in a chat's message box |
+| Model | Opus for the orchestrator, managers and workers | Sonnet only for `--as runner`: small, repeated, least critical work |
+| Setup | Your whole Claude Code setup (connectors, skills, plugins, hooks) | Goes with `bypass` and `edit_run`; `edit` and `read_only` hires are lean |
+| Vault | The orchestrator and managers may write to shared folders | Workers keep project notes and report up; the manager decides what is written down for good |
+
+`bypass` is Claude Code's own bypass mode and Codex's `--dangerously-bypass-approvals-and-sandbox`: **no step is asked
+about, paid tools included**. What is left is the house rules and the fence around the office's own files, and a
+command can get around a fence that only stops the file tools. Pick `edit_run` for someone who should ask before
+commands, `read_only` for a critic. Opus uses a plan's allowance faster than Sonnet.
+
+Any employee can **suggest a hire** when a conversation grows past its job, goes deep on a side topic or branches: a
+card appears in its chat and in the Inbox with a name, a job and a hand-off. You press Hire (and may change anything
+first) or Dismiss. Employees never hire by themselves.
+
+## Remote Control and the program itself
+
+"Remote" in a chat's header puts that employee out in a Terminal window on this Mac:
+
+- **Open on Remote Control** (Claude): the conversation is resumed with Claude Code's Remote Control switched on, under
+  the employee's name, so you can carry on from your phone or claude.ai/code.
+- **Open in Terminal** (Claude or Codex): the program's own screen for this conversation, with everything it offers
+  (artifacts, image generation, connectors, plugins).
+
+While an employee is out, the office holds its mail and starts no turns for it. "Take back" in the chat, or closing
+the Terminal window, brings it back and the waiting mail is delivered. The sitting uses your whole setup, whatever the
+employee's own is, and a folder that program has not seen before asks its usual trust question.
+
 ## Carrying a chat over from Claude Code
 
 ```sh
@@ -111,9 +173,20 @@ write to it in the office. The original stays as it is and can stay open where i
 conversation ran in, with your whole Claude Code setup (settings, hooks, tool servers, skills), so it can do what it
 could do before. Its first turn reloads the whole conversation, so that turn is the slow and costly one.
 
+## Keeping a chat, or moving it to another Mac
+
+```sh
+bin/office pack writer                    # writer.aochat: what was said, and what the employee remembers
+bin/office unpack writer.aochat Demo      # on this Mac or another: a new employee that carries on from it
+```
+
+The same two are in the window: "Pack chat" in a chat's header, "Bring in" in Settings. A packed chat holds the chat,
+the employee's settings and the vendor's own conversation record. No login is in it. Treat the file like the chat
+itself: it holds everything that was said.
+
 ## Asking you first
 
-An employee with the `edit_run` permission and your own setup (every carried-over chat) edits files in its own folders
+Only employees who are **not** on `bypass` ask. An employee with the `edit_run` permission and your own setup (every carried-over chat) edits files in its own folders
 freely. Any other step that needs permission (a command, another tool, a file elsewhere) stops and waits for you:
 
 ```
@@ -162,9 +235,12 @@ you ──► mail ──► guards ──► queue ──► one turn per emplo
   every vendor and only appends to a file. The engine checks every line again before delivering.
 - **Who may message whom:** your manager, your reports, your peers under the same manager, and any direct line you
   grant. Project managers are each other's peers; the orchestrator's reports are the project managers.
-- **Lean by default.** A Claude employee starts with about 7,000 tokens of context instead of the 60,000 a full
-  personal setup can load: no plugins, no skills list, file tools only, confined to the project folder and the shared
-  folders. Shared folders are read-only unless you allow an employee to edit them.
+- **Lean when you ask for it.** A Claude employee hired with `edit` or `read_only` (or `--profile lean`) starts with
+  about 7,000 tokens of context instead of the 60,000 a full personal setup can load: no plugins, no skills list, file
+  tools only, confined to the project folder and the shared folders. Shared folders are read-only unless you allow an
+  employee to edit them.
+- **Every chat is its own saved conversation.** The office keeps the vendor's conversation id per employee and resumes
+  it each turn, the way the Claude and ChatGPT apps keep a chat. Changing or restarting the office does not touch them.
 - **Mail is quoted.** Each message body reaches the reader between two marker lines that change every turn. Only the
   office's line above a body says who sent it, so a message cannot pass itself off as you or as the office.
 - **The office's own files are fenced off.** No employee's file tools may change the database, the settings, or another
@@ -192,6 +268,7 @@ you ──► mail ──► guards ──► queue ──► one turn per emplo
 | Duplicate | The same message twice | Delivered once |
 | Daily limits | Turns per employee, per project, per vendor | Mail waits until tomorrow, or you allow 10 more |
 | Failures | Two failed tries per message; three failed turns in a row | You are asked; the employee is paused |
+| Turn time | A turn longer than 3 hours, or silent for 30 minutes | Cut and tried again once; then you are asked |
 | Plan limit / signed out | The vendor says so | That vendor pauses; its mail waits; the other vendor keeps working |
 | Stop | `office stop`, or a file called `STOP` in the data folder | Running turns are cut; mail stays queued |
 | Crash | The office closed mid-turn | On the next start the turn is marked interrupted and its mail is back in the queue. Nothing re-runs by itself |
@@ -208,7 +285,13 @@ engine/src/adapters/        one file per vendor, all on the same contract (claud
 engine/office-tool/         the shared tool server (plain Node, no dependencies)
 engine/src/cli.ts           the terminal front end
 engine/src/host.ts          what the window may ask the office, and what it is told back
-app/main.cjs                the window's own process: the page's guard, files, menus (Electron)
+engine/src/pack.ts          a chat in one file, and back
+engine/src/remote.ts        an employee out in a Terminal window (Remote Control, or the program itself)
+engine/src/templates.ts     the ready-made jobs: orchestrator, manager, writer, critic, runner and the rest
+app/main.cjs                the window's own process: the page's guard, files, menus, menu bar icon (Electron)
+app/build-mac.mjs           builds and installs the Mac app
+app/login.cjs               start at login
+app/env.cjs                 finding Node and the vendor programs when started from the Finder
 app/files.cjs               reading and opening a file an employee has shown, without trusting its name twice
 app/preload.cjs             the three functions the page is given
 app/renderer/               the page: plain modules, no framework, no build step
@@ -232,6 +315,9 @@ Adding a vendor means writing one adapter file.
 }
 ```
 
+The limits (`maxConcurrent`, `vendorDailyCalls`, `callTimeoutMs`, `quietTimeoutMs`, `vaultRoundDays`) and what a new
+employee starts with (`defaultModels`, `defaultPermission`) are also on the window's Settings page.
+
 `claudeSettings` is handed to every Claude session, lean or with your own setup, so a guard hook you put here is never
 left out. Employees with your own setup also get the hooks in your own Claude Code settings.
 
@@ -244,11 +330,14 @@ engine. Not yet tested on Windows.
 ## Limits to know about
 
 - Only Claude Code conversations can be carried over. Codex and chat-app conversations cannot.
-- Only Claude employees with your own setup can ask before a step. Lean employees have no command tools; Codex runs
-  commands inside its own sandbox and has no way to ask.
+- Only Claude employees with your own setup can ask before a step, and only when they are not on `bypass`. Lean
+  employees have no command tools; Codex runs commands inside its own sandbox and has no way to ask.
+- Codex turns run without your Codex settings, so its own connectors and image generation are there only when the chat
+  is opened in Terminal.
 - A carried-over chat loads your whole Claude Code setup on every turn (about 60,000 tokens, cached after the first).
 - Codex can read any file the user can; its sandbox only limits writing. House rules tell it where not to look.
 - The Codex command line is an alpha that updates by itself, so the self-test runs a real call and checks the shape of
   the answer.
-- Employees cannot hire. Every hire is yours, and for now it is made in the terminal.
+- Employees cannot hire. They suggest; every hire is yours, from the window or the terminal.
+- The office never starts a turn by itself after a restart: interrupted turns wait for Resume.
 - The window and a terminal chat cannot both run turns at once: whichever opened the office first holds it.

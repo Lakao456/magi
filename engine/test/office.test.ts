@@ -182,7 +182,7 @@ test('a turn is cut mid-way, its mail waits, and it runs again on resume', async
   b.office.resumeEmployee(a.id);
   await b.office.idle();
   assert.equal(b.office.store.message(m.id)!.state, 'handled');
-  assert.match(b.claude.calls[1].prompt, /your last turn on this mail was cut off/);
+  assert.match(b.claude.calls[1].prompt, /your last turn on this mail ended before its final answer.*carry on from there/);
   assert.equal(b.mail("to_id = 'user'").at(-1)!.body, 'done after resume');
 });
 

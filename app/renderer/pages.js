@@ -1,23 +1,23 @@
 // @ts-check
 // Two pages that are not a chat: everything that waits for you, and the archive.
-import { approvalCard, guardCard, reviewCard } from './chat.js';
+import { approvalCard, guardCard, proposalCard, reviewCard } from './chat.js';
 import { btn, clip, fill, h, when } from './dom.js';
 import { S, act, attempt, call } from './state.js';
 
-const section = (/** @type {string} */ label, /** @type {any} */ kids) => [h('div', { class: 'dock-label' }, label), kids];
+const section = (/** @type {string} */ label, /** @type {any} */ kids) => [h('div', { class: 'group' }, label), kids];
 
 export function inboxView() {
-  const body = h('div', { class: 'page-body' });
-  const el = h('div', { class: 'page' },
-    h('div', { class: 'page-head' }, h('h1', { class: 'title' }, 'Waiting for you'), h('div', { class: 'page-sub' }, 'Everything that needs your answer, across every team.')),
-    body);
+  const body = h('div');
+  const el = h('div', { class: 'page' }, h('div', { class: 'col' },
+    h('h1', { class: 'title' }, 'Inbox'), h('div', { class: 'page-sub' }, 'Everything that needs your answer, across every team.'), body));
   /** @type {Map<string, HTMLElement>} */
   const askEls = new Map();
   function update() {
     const box = S.inbox;
     if (!box) { fill(body, h('div', { class: 'empty' }, 'Opening…')); return; }
     for (const key of [...askEls.keys()]) if (!box.approvals.some((/** @type {any} */ a) => a.id === key)) askEls.delete(key);
-    const total = box.approvals.length + box.guards.length + box.reviews.length + box.unread.length;
+    const proposals = box.proposals ?? [];
+    const total = box.approvals.length + box.guards.length + box.reviews.length + proposals.length + box.unread.length;
     if (!total) { fill(body, h('div', { class: 'empty' }, 'Nothing is waiting for you.')); return; }
     fill(body,
       box.approvals.length > 0 && section('Permission requests', box.approvals.map((/** @type {any} */ a) => {
@@ -27,34 +27,34 @@ export function inboxView() {
       })),
       box.guards.length > 0 && section('Held by the office', box.guards.map((/** @type {any} */ g) => guardCard(g, { open: true }))),
       box.reviews.length > 0 && section('Reviews', box.reviews.map((/** @type {any} */ r) => reviewCard(r, { open: true }))),
-      box.unread.length > 0 && section('New for you', box.unread.map((/** @type {any} */ m) => h('div', { class: 'card' },
-        h('div', { class: 'card-top' }, h('span', { class: 'tag' }, m.kind), h('strong', null, m.from), h('span', { class: 'when' }, when(m.createdAt)),
-          btn('Open chat', () => act.openChat(m.fromId), 'small')),
-        h('div', { class: 'card-text' }, clip(m.body, 500))))));
+      proposals.length > 0 && section('Suggestions to hire', proposals.map((/** @type {any} */ p) => proposalCard(p, { open: true }))),
+      box.unread.length > 0 && section('New for you', box.unread.map((/** @type {any} */ m) => h('div', { class: 'person' },
+        h('div', { class: 'meta' }, h('button', { class: 'who', type: 'button', onclick: () => act.openChat(m.fromId) }, m.from), h('span', { class: 'label' }, m.kind), h('span', { class: 'when' }, when(m.createdAt))),
+        h('div', { class: 'card-text clamp' }, clip(m.body, 500))))));
   }
   return { el, update, tick: () => {}, focus: () => {} };
 }
 
 export function archiveView() {
-  const body = h('div', { class: 'page-body' });
-  const el = h('div', { class: 'page' },
-    h('div', { class: 'page-head' }, h('h1', { class: 'title' }, 'Archive'),
-      h('div', { class: 'page-sub' }, 'Everyone who has left, newest first, and the projects that concluded. A chat stays readable here, and anyone can be brought back with the conversation they had.')),
-    body);
+  const body = h('div');
+  const el = h('div', { class: 'page' }, h('div', { class: 'col' },
+    h('h1', { class: 'title' }, 'Archive'),
+    h('div', { class: 'page-sub' }, 'Everyone who has left, newest first, and the projects that concluded. A chat stays readable here, and anyone can be brought back with the conversation they had.'),
+    body));
   function update() {
     const a = S.archive;
     if (!a) { fill(body, h('div', { class: 'empty' }, 'Opening…')); return; }
     if (!a.employees.length && !a.projects.length) { fill(body, h('div', { class: 'empty' }, 'The archive is empty. When you let a worker go, or a project concludes, they move here.')); return; }
     fill(body,
-      a.employees.length > 0 && section(`Left the office · ${a.employees.length}`, a.employees.map((/** @type {any} */ e) => h('div', { class: 'card' },
-        h('div', { class: 'card-top' }, h('span', { class: 'tag' }, e.tier), h('strong', null, e.title || e.name), h('span', { class: 'when' }, e.name)),
-        h('div', { class: 'sub' }, [`${e.project}`, `reported to ${e.reportedTo}`, e.archivedAt ? `left ${when(e.archivedAt)}` : null, `${e.turns} ${e.turns === 1 ? 'turn' : 'turns'}`].filter(Boolean).join(' · ')),
+      a.employees.length > 0 && section(`Left the office: ${a.employees.length}`, a.employees.map((/** @type {any} */ e) => h('div', { class: 'person' },
+        h('div', { class: 'meta' }, h('strong', null, e.name), h('span', { class: 'label' }, e.title), h('span', { class: 'when' }, e.archivedAt ? `left ${when(e.archivedAt)}` : '')),
+        h('div', { class: 'sub' }, [`${e.project}`, `reported to ${e.reportedTo}`, `${e.turns} ${e.turns === 1 ? 'turn' : 'turns'}`].filter(Boolean).join(', ')),
         e.lastWords && h('div', { class: 'card-text clamp' }, clip(e.lastWords, 700)),
         h('div', { class: 'actions' },
-          btn('Read the chat', () => act.openChat(e.id)),
-          btn('Restore', () => attempt(async () => { const back = await call('restore', e.id); act.openChat(back); }), 'go'))))),
-      a.projects.length > 0 && section(`Concluded projects · ${a.projects.length}`, a.projects.map((/** @type {any} */ p) => h('div', { class: 'card' },
-        h('div', { class: 'card-top' }, h('span', { class: 'tag' }, 'Project'), h('strong', null, p.name), h('span', { class: 'when' }, p.concludedAt ? `concluded ${when(p.concludedAt)}` : '')),
+          btn('Read the chat', () => act.openChat(e.id), 'quiet'),
+          btn('Restore', () => attempt(async () => { const back = await call('restore', e.id); act.openChat(back); }), 'quiet'))))),
+      a.projects.length > 0 && section(`Concluded projects: ${a.projects.length}`, a.projects.map((/** @type {any} */ p) => h('div', { class: 'person' },
+        h('div', { class: 'meta' }, h('strong', null, p.name), h('span', { class: 'when' }, p.concludedAt ? `concluded ${when(p.concludedAt)}` : '')),
         p.brief && h('div', { class: 'card-text clamp' }, clip(p.brief, 400))))));
   }
   return { el, update, tick: () => {}, focus: () => {} };

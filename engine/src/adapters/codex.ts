@@ -3,7 +3,7 @@
 // ChatGPT app, so the self-test below runs at every launch.
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { classifyError, emptyUsage } from './adapter.ts';
+import { classifyError, emptyUsage, timeoutText } from './adapter.ts';
 import type { Adapter, SelfTest, TurnRequest, TurnResult } from './adapter.ts';
 import { capture, runProc } from './proc.ts';
 
@@ -14,10 +14,12 @@ const q = (s: string) => JSON.stringify(s);
 
 export function codexArgs(req: TurnRequest, lastPath: string): string[] {
   const e = req.employee;
+  const bypass = e.permission === 'bypass';
   const sandbox = e.permission === 'read_only' ? 'read-only' : 'workspace-write';
   // Sandbox, working root and extra writable folders belong to "exec" itself and must come before "resume".
-  const pre = ['exec', '-s', sandbox, '-C', req.cwd];
-  if (sandbox === 'workspace-write') for (const d of req.writableDirs) pre.push('--add-dir', d);
+  // "Act without asking" is Codex's own switch for it: no sandbox and no approvals.
+  const pre = bypass ? ['exec', '--dangerously-bypass-approvals-and-sandbox', '-C', req.cwd] : ['exec', '-s', sandbox, '-C', req.cwd];
+  if (!bypass && sandbox === 'workspace-write') for (const d of req.writableDirs) pre.push('--add-dir', d);
   const env = Object.entries(req.toolEnv).map(([k, v]) => `${k}=${q(v)}`).join(',');
   const flags = [
     '--skip-git-repo-check', '--json', '-o', lastPath,
@@ -48,7 +50,7 @@ export class CodexAdapter implements Adapter {
     const usage = emptyUsage();
 
     const proc = await runProc(BIN, codexArgs(req, last), {
-      cwd: req.cwd, timeoutMs: req.timeoutMs, signal: req.signal,
+      cwd: req.cwd, timeoutMs: req.timeoutMs, quietMs: req.quietMs, signal: req.signal,
       onLine: (line) => {
         req.onEvent?.({ type: 'raw', line });
         let ev: Json;
@@ -83,7 +85,7 @@ export class CodexAdapter implements Adapter {
     // turn.completed carries the conversation's running totals (seen live: 58k, 73k, 105k, 137k over four turns).
     const base = { sessionId, usage, usageIsRunningTotal: true, durationMs: proc.durationMs };
     if (proc.ended === 'stopped') return { ...base, ok: false, text: '', error: { kind: 'stopped', message: 'stopped' } };
-    if (proc.ended === 'timeout') return { ...base, ok: false, text: '', error: { kind: 'timeout', message: `no answer in ${Math.round(req.timeoutMs / 1000)} s` } };
+    if (proc.ended === 'timeout' || proc.ended === 'quiet') return { ...base, ok: false, text: '', error: { kind: 'timeout', message: timeoutText(proc.ended, req) } };
     const text = (existsSync(last) ? readFileSync(last, 'utf8') : lastText).trim();
     const f = failure as string | null;
     if (!f && text) return { ...base, ok: true, text };

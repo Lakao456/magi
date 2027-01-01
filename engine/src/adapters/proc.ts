@@ -5,7 +5,8 @@ import { createInterface } from 'node:readline';
 export interface ProcResult {
   code: number | null;
   stderr: string;             // last few KB
-  ended: 'exit' | 'timeout' | 'stopped';
+  /** 'timeout': ran past the longest a turn may take. 'quiet': printed nothing for too long. */
+  ended: 'exit' | 'timeout' | 'quiet' | 'stopped';
   durationMs: number;
 }
 
@@ -13,6 +14,8 @@ export interface ProcOptions {
   cwd: string;
   env?: Record<string, string>;
   timeoutMs: number;
+  /** Stop the program when it has printed nothing for this long. 0 or absent = never. */
+  quietMs?: number;
   signal?: AbortSignal;
   onLine: (line: string) => void;
 }
@@ -49,11 +52,20 @@ export function runProc(cmd: string, args: string[], opts: ProcOptions): Promise
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(quiet);
       opts.signal?.removeEventListener('abort', onAbort);
       resolve({ code, stderr: (stderr + extra).slice(-4000), ended, durationMs: Date.now() - started });
     };
     const onAbort = () => { ended = 'stopped'; if (child?.pid) killTree(child.pid); };
     const timer = setTimeout(() => { ended = 'timeout'; if (child?.pid) killTree(child.pid); }, opts.timeoutMs);
+    let quiet: ReturnType<typeof setTimeout> | undefined;
+    /** Anything the program prints shows it is alive. */
+    const alive = () => {
+      if (!opts.quietMs || opts.quietMs <= 0 || settled) return;
+      clearTimeout(quiet);
+      quiet = setTimeout(() => { if (ended === 'exit') { ended = 'quiet'; if (child?.pid) killTree(child.pid); } }, opts.quietMs);
+    };
+    alive();
     try {
       child = spawn(cmd, args, {
         cwd: opts.cwd,
@@ -70,9 +82,9 @@ export function runProc(cmd: string, args: string[], opts: ProcOptions): Promise
     opts.signal?.addEventListener('abort', onAbort, { once: true });
     child.on('error', (err) => finish(null, String(err)));
     child.stderr!.setEncoding('utf8');
-    child.stderr!.on('data', (d: string) => { stderr = (stderr + d).slice(-8000); });
+    child.stderr!.on('data', (d: string) => { alive(); stderr = (stderr + d).slice(-8000); });
     const rl = createInterface({ input: child.stdout! });
-    rl.on('line', (line) => { try { opts.onLine(line); } catch { /* a bad line must not kill the run */ } });
+    rl.on('line', (line) => { alive(); try { opts.onLine(line); } catch { /* a bad line must not kill the run */ } });
     child.on('close', (code) => finish(code));
   });
 }

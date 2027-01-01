@@ -1,11 +1,11 @@
 // The database. One SQLite file, plus an append-only journal of every message so the
 // queue can be rebuilt by hand if the file is ever damaged.
 import { DatabaseSync } from 'node:sqlite';
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import type {
-  Approval, Employee, Guard, Item, Message, MessageState, Project, Review, Run, Vendor, VendorState,
+  Approval, Employee, Guard, Item, Message, MessageState, Project, Proposal, Review, Run, Vendor, VendorState,
 } from './types.ts';
 
 const SCHEMA = `
@@ -47,6 +47,10 @@ CREATE TABLE IF NOT EXISTS items (
 CREATE TABLE IF NOT EXISTS reviews (
   id TEXT PRIMARY KEY, requester_id TEXT NOT NULL, reviewer_id TEXT NOT NULL, title TEXT NOT NULL, files TEXT NOT NULL,
   state TEXT NOT NULL, comment TEXT, thread_id TEXT NOT NULL, created_at INTEGER NOT NULL, decided_at INTEGER);
+CREATE TABLE IF NOT EXISTS proposals (
+  id TEXT PRIMARY KEY, employee_id TEXT NOT NULL, run_id TEXT, name TEXT NOT NULL, title TEXT NOT NULL, job TEXT NOT NULL,
+  brief TEXT NOT NULL, files TEXT NOT NULL, why TEXT NOT NULL, state TEXT NOT NULL, hired_id TEXT, created_at INTEGER NOT NULL,
+  decided_at INTEGER);
 CREATE TABLE IF NOT EXISTS vendor_state (
   vendor TEXT PRIMARY KEY, state TEXT NOT NULL, detail TEXT, until INTEGER, version TEXT, plan_use REAL,
   plan_resets_at INTEGER, checked_at INTEGER);
@@ -84,6 +88,12 @@ function decode<T>(row: Row | undefined): T | undefined {
   return out as T;
 }
 
+/**
+ * Changes of house policy that were also applied to people already employed (see Engine.policies). An office made
+ * after a policy already has it in its defaults, so a new database is marked as having them all.
+ */
+export const POLICIES = ['policy:2027-01-02'];
+
 export const newId = (prefix: string) => `${prefix}_${randomBytes(4).toString('hex')}`;
 
 export class Store {
@@ -94,9 +104,11 @@ export class Store {
   constructor(dir: string) {
     this.dir = dir;
     mkdirSync(dir, { recursive: true });
+    const newborn = !existsSync(join(dir, 'office.db'));
     this.db = new DatabaseSync(join(dir, 'office.db'));
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 3000;');
     this.db.exec(SCHEMA);
+    if (newborn) for (const key of POLICIES) this.db.prepare('INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)').run(key, 'done');
     // Columns added after the first release: an older database gains them on open.
     this.ensureColumn('projects', 'status', "TEXT NOT NULL DEFAULT 'active'");
     this.ensureColumn('projects', 'concluded_at', 'INTEGER');
@@ -248,6 +260,14 @@ export class Store {
     return runId
       ? this.rows<Approval>("SELECT * FROM approvals WHERE state = 'open' AND run_id = ? ORDER BY created_at, rowid", runId)
       : this.rows<Approval>("SELECT * FROM approvals WHERE state = 'open' ORDER BY created_at, rowid");
+  }
+
+  // ---- suggestions to hire
+  proposal(id: string) { return this.row<Proposal>('SELECT * FROM proposals WHERE id = ?', id); }
+  openProposals(employeeId?: string) {
+    return employeeId
+      ? this.rows<Proposal>("SELECT * FROM proposals WHERE state = 'open' AND employee_id = ? ORDER BY created_at, rowid", employeeId)
+      : this.rows<Proposal>("SELECT * FROM proposals WHERE state = 'open' ORDER BY created_at, rowid");
   }
 
   // ---- items, reviews, vendors

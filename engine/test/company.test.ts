@@ -237,7 +237,7 @@ test('a step that needs permission waits for the owner: yes lets it through, no 
   });
   for (let i = 0; i < wants.length; i++) { b.office.send(dev.id, `Step ${i + 1}.`); await b.office.idle(); }
 
-  assert.deepEqual(answers[0].listed, ['send_message', 'show_item', 'request_review', 'approve']);
+  assert.deepEqual(answers[0].listed, ['send_message', 'show_item', 'request_review', 'suggest_employee', 'approve']);
   assert.deepEqual([answers[0].behavior, answers[0].updatedInput], ['allow', { command: 'npm test' }]);
   assert.equal(answers[1].behavior, 'deny');
   assert.match(answers[1].message!, /The owner said no: not the build folder\. Do not try another way/);

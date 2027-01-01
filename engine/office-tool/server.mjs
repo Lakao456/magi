@@ -58,6 +58,23 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: 'suggest_employee',
+    description: 'Suggest to the owner that a piece of work gets its own employee: when it has grown past your job, deserves a '
+      + 'conversation of its own, or has split into separate streams. The owner hires with one click and your brief becomes their first mail. '
+      + 'Say in your answer that you suggested it, then carry on with what is yours. Do not wait for the hire.',
+    inputSchema: {
+      type: 'object', required: ['name', 'title', 'job', 'brief'],
+      properties: {
+        name: { type: 'string', description: 'a short name in lower case: letters, digits and "-", for example "set-dresser"' },
+        title: { type: 'string', description: 'their job title' },
+        job: { type: 'string', description: 'their standing job, in two or three sentences' },
+        brief: { type: 'string', description: 'the hand-off: the goal, what is known so far, where the files are, what done looks like' },
+        files: { type: 'array', items: { type: 'string' }, description: 'absolute paths the brief refers to, such as a hand-off note' },
+        why: { type: 'string', description: 'one line: why this should not stay in your conversation' },
+      },
+    },
+  },
 ];
 
 // Claude Code calls this one itself, before a step that needs the owner's yes. The model never sees it.
@@ -114,6 +131,11 @@ function call(name, a) {
     if (a.reviewer && !ALLOWED.includes(a.reviewer)) return text(`Not sent: you (${ME}) may only ask ${ALLOWED.join(', ') || 'nobody'}.`, true);
     write({ type: 'review', title: a.title || 'Review', files: a.files || [], reviewer: a.reviewer || null });
     return text('Review requested. You will be woken with the verdict.');
+  }
+  if (name === 'suggest_employee') {
+    if (!a.name || !a.title || !a.job || !a.brief) return text('A name, a title, the job and a hand-off brief are all needed.', true);
+    write({ type: 'suggest', name: a.name, title: a.title, job: a.job, brief: a.brief, files: a.files || [], why: a.why || '' });
+    return text('Suggested to the owner. Say so in your answer, and carry on with what is yours. Do not wait for the hire.');
   }
   return text(`Unknown tool ${name}`, true);
 }
