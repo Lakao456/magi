@@ -13,7 +13,7 @@ import {
   closeSync, createReadStream, createWriteStream, existsSync, mkdirSync, openSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, sep } from 'node:path';
 import { createGunzip, createGzip } from 'node:zlib';
 import type { Engine } from './engine.ts';
 import { oneLine } from './handbook.ts';
@@ -246,15 +246,27 @@ async function readPack(file: string, to?: (head: PackHead) => string | null): P
 /** What a packed chat holds, without unpacking it. */
 export async function describePack(file: string) {
   const h = await readPack(file);
-  return { employee: h.employee, project: h.project, packedAt: h.packedAt, turns: h.runs.length, mail: h.mail.length, record: h.record ? { vendor: h.record.vendor, bytes: h.record.bytes } : null };
+  // The folder the file says the conversation ran in, and whether this machine has such a folder. A claim, shown to the
+  // owner before anything is done with it.
+  const folder = h.record?.cwd ? oneLine(h.record.cwd, 300) : null;
+  let folderHere = false;
+  try { folderHere = folder !== null && statSync(h.record!.cwd!).isDirectory(); } catch { /* not on this machine */ }
+  return { employee: h.employee, project: h.project, packedAt: h.packedAt, turns: h.runs.length, mail: h.mail.length, record: h.record ? { vendor: h.record.vendor, bytes: h.record.bytes } : null, folder, folderHere };
 }
+
+/** What someone brought in from a file may do, whatever this office gives its own hires: they ask before commands. */
+export const UNPACKED_PERMISSION = { claude: 'edit_run', codex: 'edit' } as const;
 
 /**
  * Bring a packed chat into a project as a new employee. They remember the packed conversation and carry on from it; the
- * mail between them and the owner, and each turn's last words, are shown in their chat as history. Nothing from the file
- * sets what they may do: they join as a worker under the project's manager, with the office's defaults.
+ * mail between them and the owner, and each turn's last words, are shown in their chat as history.
+ *
+ * A packed chat is someone's words and someone's conversation record, and it may have come from anywhere. So nothing in
+ * it sets what the new employee may do: they join as a worker under the project's manager and ask before commands,
+ * even in an office whose own hires act without asking. The owner raises that once they trust what the file holds.
+ * The folder it names is used only inside the chosen project, or when the owner has seen it and said so (keepFolder).
  */
-export async function unpackChat(office: Engine, file: string, as: { projectId: string; name?: string }): Promise<Employee> {
+export async function unpackChat(office: Engine, file: string, as: { projectId: string; name?: string; keepFolder?: boolean }): Promise<Employee> {
   const project = office.store.project(as.projectId);
   if (!project) throw new Error('No such project.');
   const seen = await readPack(file);
@@ -265,11 +277,13 @@ export async function unpackChat(office: Engine, file: string, as: { projectId: 
   let name = base;
   if (!as.name) for (let n = 2; taken.has(name.toLowerCase()) && n < 100; n++) name = `${base.slice(0, 21)}-${n}`;
 
-  // Where the conversation ran, if that folder is on this machine too; else the project's own folder.
+  // Where the file says the conversation ran. Inside the chosen project that is taken as said. Anywhere else on this
+  // machine it is a claim that would decide which folder the employee may edit freely, so the owner has to have said yes.
   let own: string | null = null;
   try {
     const there = seen.record?.cwd ? realpathSync.native(seen.record.cwd) : null;
-    if (there !== null && there !== project.folder && statSync(there).isDirectory()) own = there;
+    const inside = there !== null && there.startsWith(project.folder + sep);
+    if (there !== null && there !== project.folder && (inside || as.keepFolder === true) && statSync(there).isDirectory()) own = there;
   } catch { /* not on this machine */ }
   const cwd = own ?? project.folder;
 
@@ -301,6 +315,7 @@ export async function unpackChat(office: Engine, file: string, as: { projectId: 
     e = office.addEmployee({
       projectId: project.id, name, title: seen.employee.title, description: seen.employee.description, vendor: seen.employee.vendor,
       model: seen.employee.model || undefined, effort: seen.employee.effort, managerId, tier: 'worker', cwd: own,
+      permission: UNPACKED_PERMISSION[seen.employee.vendor],
       forkFrom: seen.employee.vendor === 'claude' ? session : null,
     });
   } catch (err) {

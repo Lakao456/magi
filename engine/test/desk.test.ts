@@ -198,9 +198,12 @@ test('a chat is packed into one file and unpacked as a new employee who remember
   mkdirSync(other);
   const second = b.office.createProject({ name: 'Second', folder: other });
   const lead = b.office.addEmployee({ projectId: second.id, name: 'second-pm', title: 'Project manager', vendor: 'claude', tier: 'manager' });
+  assert.deepEqual([seen.folder, seen.folderHere], [cwd, true], 'the folder the file names is shown before anything is done with it');
   const back = await unpackChat(b.office, packed.file, { projectId: second.id });
-  assert.deepEqual([back.name, back.tier, back.managerId, back.permission, back.officeCode, back.sessionId], ['dev-2', 'worker', lead.id, 'bypass', false, null],
-    'what the new employee may do comes from this office, never from the file');
+  assert.equal(b.office.config.defaultPermission, 'bypass');
+  assert.deepEqual([back.name, back.tier, back.managerId, back.permission, back.officeCode, back.sessionId], ['dev-2', 'worker', lead.id, 'edit_run', false, null],
+    'someone brought in from a file asks before commands, even where the office\'s own hires do not');
+  assert.equal(back.cwd, null, 'the folder the file names, outside the chosen project, is not used unasked');
   assert.ok(back.forkFrom && back.forkFrom !== session, 'the record is placed under an id of this office\'s own');
   const where = b.office.store.employee(back.id)!.cwd ?? second.folder;
   const placed = join(process.env.CLAUDE_CONFIG_DIR!, 'projects', claudeFolderFor(where), `${back.forkFrom}.jsonl`);
@@ -217,7 +220,8 @@ test('a chat is packed into one file and unpacked as a new employee who remember
   assert.equal(b.claude.calls.at(-1)!.forkFrom, back.forkFrom);
 
   // A second copy gets a name of its own; a file that is not a packed chat changes nothing.
-  assert.equal((await unpackChat(b.office, packed.file, { projectId: second.id })).name, 'dev-3');
+  const third = await unpackChat(b.office, packed.file, { projectId: second.id, keepFolder: true });
+  assert.deepEqual([third.name, third.cwd, third.permission], ['dev-3', cwd, 'edit_run'], 'with the owner\'s yes they work where the file says');
   const junk = join(b.home, 'junk.aochat');
   writeFileSync(junk, 'not a packed chat');
   const count = b.office.store.active().length;

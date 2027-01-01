@@ -181,8 +181,14 @@ bin/office unpack writer.aochat Demo      # on this Mac or another: a new employ
 ```
 
 The same two are in the window: "Pack chat" in a chat's header, "Bring in" in Settings. A packed chat holds the chat,
-the employee's settings and the vendor's own conversation record. No login is in it. Treat the file like the chat
-itself: it holds everything that was said.
+the employee's name, job and model, and the vendor's own conversation record. No login is in it. Treat the file like
+the chat itself: it holds everything that was said.
+
+Only bring in a file you packed yourself or trust: it decides what the new employee remembers and was told. For that
+reason someone brought in **asks before commands** (`edit_run`; `edit` on Codex) even when your own hires act without
+asking, and works in the project's own folder. Raise the permission in the chat's message box once you are happy with
+it. The folder the file names is used only inside the project you chose, or when you tick it in the dialog
+(`--keep-folder` in the terminal).
 
 ## Asking you first
 

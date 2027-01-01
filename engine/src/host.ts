@@ -139,7 +139,7 @@ export class Host {
       // For the app's main process only: the owner picks the file in a dialog the page cannot drive.
       packTo: (e, path) => packChat(this.office, id(e), this.filePath(path)),
       packInfo: (path) => describePack(this.filePath(path)),
-      unpackFrom: (path, project) => this.unpackFrom(this.filePath(path), id(project)),
+      unpackFrom: (path, project, keepFolder) => this.unpackFrom(this.filePath(path), id(project), keepFolder === true),
     };
   }
 
@@ -564,8 +564,8 @@ export class Host {
     return { id: e.id, name: e.name };
   }
 
-  private async unpackFrom(path: string, projectId: string) {
-    const e = await unpackChat(this.office, path, { projectId });
+  private async unpackFrom(path: string, projectId: string, keepFolder: boolean) {
+    const e = await unpackChat(this.office, path, { projectId, keepFolder });
     this.tell({ type: 'changed', what: 'employee', ids: [e.id] });
     return { id: e.id, name: e.name };
   }

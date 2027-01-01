@@ -247,14 +247,19 @@ const DESK = {
     if (r.canceled || !r.filePaths[0]) return null;
     const info = await ask('packInfo', [r.filePaths[0]]);
     const when = new Date(Number(info.packedAt) || 0).toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
-    const sure = dialog.showMessageBoxSync(win, {
-      type: 'question', buttons: ['Bring in', 'Cancel'], defaultId: 0, cancelId: 1,
+    // The folder is a claim the file makes, so it is the owner's to accept, and off unless ticked.
+    const keep = info.folderHere && typeof info.folder === 'string';
+    const sure = await dialog.showMessageBox(win, {
+      type: 'question', buttons: ['Bring in', 'Cancel'], defaultId: 1, cancelId: 1,
       message: `Bring in ${info.employee.name} (${info.employee.title})?`,
       detail: `Packed ${when} from the project "${info.project}". ${info.turns} ${info.turns === 1 ? 'turn' : 'turns'}${info.record ? ', with the conversation it remembers' : ', with no conversation record'}.\n\n`
-        + 'They join as a new employee with this office\'s own settings. Nothing in the file decides what they may do.',
+        + 'Only bring in a file you packed yourself or trust: it holds what this employee remembers and was told.\n\n'
+        + 'They join asking before commands, whatever your other employees do. Change that in the chat\'s message box once you are happy with it.'
+        + (keep ? '' : '\n\nThey work in the project\'s own folder.'),
+      ...(keep ? { checkboxLabel: `Work in the folder the file names: ${info.folder}`, checkboxChecked: false } : {}),
     });
-    if (sure !== 0) return null;
-    return ask('unpackFrom', [r.filePaths[0], String(projectId)]);
+    if (sure.response !== 0) return null;
+    return ask('unpackFrom', [r.filePaths[0], String(projectId), keep && sure.checkboxChecked === true]);
   },
   pickFolder: async () => {
     if (!win) return null;

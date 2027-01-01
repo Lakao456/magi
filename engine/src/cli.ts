@@ -70,7 +70,9 @@ Carrying chats over from Claude Code
 
 Keeping a chat, or moving it to another machine
   office pack <who | archive id> [file${PACK_EXT}]   the whole chat in one file: what was said, and what the employee remembers
-  office unpack <file> <project> [name]         a new employee that carries on from a packed chat
+  office unpack <file> <project> [name] [--keep-folder]
+                                                a new employee that carries on from a packed chat, asking before commands;
+                                                --keep-folder: work in the folder the file names, not the project's own
   office unpack <file>                          only say what the file holds
 
   office selftest                               one small real call to Claude and to Codex
@@ -495,12 +497,14 @@ async function main() {
         const d = await describePack(file);
         console.log(`${d.employee.name} (${clip(d.employee.title, 60)}; ${d.employee.vendor} ${d.employee.model || 'default model'}), from the project ${d.project || 'unknown'}.`);
         console.log(`Packed ${day(d.packedAt)}: ${d.turns} turn${d.turns === 1 ? '' : 's'}, ${d.mail} message${d.mail === 1 ? '' : 's'}${d.record ? `, conversation record ${size(d.record.bytes)}` : ', no conversation record'}.`);
-        console.log('Bring it in: office unpack <file> <project> [name]');
+        if (d.folder) console.log(`It says it worked in ${d.folder}${d.folderHere ? '' : ' (not on this machine)'}. That is used only inside the project you choose, or with --keep-folder.`);
+        console.log('Bring it in: office unpack <file> <project> [name]. Only a file you packed yourself or trust.');
       } else {
         const project = projectNamed(office, pos[1]);
-        const e = await unpackChat(office, file, { projectId: project.id, name: pos[2] });
+        const e = await unpackChat(office, file, { projectId: project.id, name: pos[2], keepFolder: !!flag('keep-folder') });
         console.log(`${e.name} has joined ${project.name} (${e.vendor} ${e.model}; ${e.permission}), reporting to ${e.managerId ? office.nameOf(e.managerId) : 'you'}.`);
         console.log('They remember the packed conversation and carry on from it when you first write to them.');
+        console.log(`They ask before commands. To change that: office set ${e.name} --permission bypass`);
       }
 
     } else if (cmd === 'move') {
