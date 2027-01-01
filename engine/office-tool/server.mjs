@@ -6,7 +6,10 @@
 //   OFFICE_EMPLOYEE  the caller's name
 //   OFFICE_ALLOWED   JSON list of names the caller may message
 //   OFFICE_OUTBOX    the file to append to
+//   OFFICE_SOCKET    only for employees who ask before acting: where the office listens for such requests
+//   OFFICE_RUN       the turn this session belongs to
 import { appendFileSync } from 'node:fs';
+import { connect } from 'node:net';
 import { createInterface } from 'node:readline';
 
 const ME = process.env.OFFICE_EMPLOYEE || 'unknown';
@@ -57,10 +60,44 @@ const TOOLS = [
   },
 ];
 
+// Claude Code calls this one itself, before a step that needs the owner's yes. The model never sees it.
+// The question goes to the office over a connection opened from here, and the answer comes back on that same
+// connection, so nothing an employee can write to disk can stand in for the owner's answer.
+const SOCKET = process.env.OFFICE_SOCKET || '';
+const APPROVE = {
+  name: 'approve',
+  description: 'Used by the office itself to ask the owner before a step that needs permission. Never call it.',
+  inputSchema: { type: 'object', properties: { tool_name: { type: 'string' }, input: { type: 'object' }, tool_use_id: { type: 'string' } } },
+};
+if (SOCKET) TOOLS.push(APPROVE);
+
+function askOwner(a) {
+  const refuse = (message) => ({ behavior: 'deny', message });
+  return new Promise((resolve) => {
+    let buf = '';
+    let done = false;
+    const end = (v) => { if (!done) { done = true; resolve(v); sock.destroy(); } };
+    const sock = connect(SOCKET);
+    sock.setEncoding('utf8');
+    sock.on('connect', () => sock.write(JSON.stringify({ type: 'approve', run: process.env.OFFICE_RUN || '', employee: ME, tool: a.tool_name || '', input: a.input || {} }) + '\n'));
+    sock.on('data', (d) => {
+      buf += d;
+      const nl = buf.indexOf('\n');
+      if (nl < 0) return;
+      let ans;
+      try { ans = JSON.parse(buf.slice(0, nl)); } catch { return end(refuse('The office gave no usable answer, so this was not allowed.')); }
+      end(ans.behavior === 'allow' ? { behavior: 'allow', updatedInput: a.input || {} } : refuse(ans.message || 'The owner said no.'));
+    });
+    sock.on('error', () => end(refuse('The owner cannot be asked right now (the office is not listening), so this was not allowed. Say in your answer what you need.')));
+    sock.on('close', () => end(refuse('The office closed before the owner answered, so this was not allowed.')));
+  });
+}
+
 const text = (s, isError = false) => ({ content: [{ type: 'text', text: s }], isError });
 const write = (line) => appendFileSync(OUTBOX, JSON.stringify({ ...line, from: ME, ts: Date.now() }) + '\n');
 
 function call(name, a) {
+  if (name === 'approve') return SOCKET ? askOwner(a).then((v) => text(JSON.stringify(v))) : text(JSON.stringify({ behavior: 'deny', message: 'Not allowed.' }));
   if (!OUTBOX) return text('The office is not reachable from this session.', true);
   if (name === 'send_message') {
     if (!a.to || !a.body) return text('Both "to" and "body" are needed.', true);
@@ -94,7 +131,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     } else if (req.method === 'tools/list') {
       reply(req.id, { result: { tools: TOOLS } });
     } else if (req.method === 'tools/call') {
-      reply(req.id, { result: call(p.name, p.arguments || {}) });
+      Promise.resolve(call(p.name, p.arguments || {}))
+        .then((result) => reply(req.id, { result }), (err) => reply(req.id, { result: text(`The office tool failed: ${err}`, true) }));
     } else if (req.method === 'ping') {
       reply(req.id, { result: {} });
     } else {

@@ -9,6 +9,7 @@
     "office": "node engine/src/cli.ts",
     "test": "node --disable-warning=ExperimentalWarning --test engine/test/*.test.ts",
     "test:live": "node --disable-warning=ExperimentalWarning engine/test/live/live.ts",
+    "test:carry": "node --disable-warning=ExperimentalWarning engine/test/live/carry.ts",
     "typecheck": "tsc -p tsconfig.json"
   },
   "devDependencies": {

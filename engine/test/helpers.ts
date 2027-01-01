@@ -27,6 +27,8 @@ export interface Bench {
   hire: (name: string, vendor: 'claude' | 'codex', manager?: Employee | null, extra?: Partial<NewEmployee>) => Employee;
   mail: (where?: string, ...params: Array<string | number>) => Message[];
   reopen: (role?: 'owner' | 'client') => Engine;
+  /** A second window on the same office: it reads and decides, the first one runs the turns. */
+  client: () => Engine;
 }
 
 export function bench(plays: Plays = {}, config: Partial<Config> = {}): Bench {
@@ -52,6 +54,7 @@ export function bench(plays: Plays = {}, config: Partial<Config> = {}): Bench {
     hire: (name, vendor, manager = null, extra = {}) => b.office.addEmployee({ projectId: project.id, name, title: name, vendor, managerId: manager?.id ?? null, ...extra }),
     mail: (where = '1=1', ...params) => b.office.store.rows<Message>(`SELECT * FROM messages WHERE ${where} ORDER BY seq`, ...params),
     reopen: (role = 'owner') => { b.office = open(role); return b.office; },
+    client: () => open('client'),
   };
   return b;
 }

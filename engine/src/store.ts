@@ -5,20 +5,25 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import type {
-  Employee, Guard, Item, Message, MessageState, Project, Review, Run, Vendor, VendorState,
+  Approval, Employee, Guard, Item, Message, MessageState, Project, Review, Run, Vendor, VendorState,
 } from './types.ts';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, folder TEXT NOT NULL, extra_folders TEXT NOT NULL,
-  brief TEXT NOT NULL, daily_call_budget INTEGER NOT NULL, headcount_cap INTEGER NOT NULL, created_at INTEGER NOT NULL);
+  brief TEXT NOT NULL, daily_call_budget INTEGER NOT NULL, headcount_cap INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'active',
+  concluded_at INTEGER, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS employees (
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL,
   vendor TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL, manager_id TEXT, profile TEXT NOT NULL,
   permission TEXT NOT NULL, vault_write INTEGER NOT NULL, status TEXT NOT NULL, status_note TEXT, session_id TEXT,
   session_turns INTEGER NOT NULL, daily_call_budget INTEGER NOT NULL, fail_streak INTEGER NOT NULL,
-  direct_lines TEXT NOT NULL, created_at INTEGER NOT NULL);
+  direct_lines TEXT NOT NULL, tier TEXT NOT NULL DEFAULT 'worker', cwd TEXT, fork_from TEXT, archived_at INTEGER,
+  allow TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS approvals (
+  id TEXT PRIMARY KEY, employee_id TEXT NOT NULL, run_id TEXT NOT NULL, tool TEXT NOT NULL, input TEXT NOT NULL,
+  state TEXT NOT NULL, note TEXT, created_at INTEGER NOT NULL, decided_at INTEGER);
 CREATE TABLE IF NOT EXISTS messages (
   seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, from_id TEXT NOT NULL, to_id TEXT NOT NULL,
   kind TEXT NOT NULL, body TEXT NOT NULL, files TEXT NOT NULL, thread_id TEXT NOT NULL, reply_to TEXT,
@@ -47,7 +52,7 @@ CREATE TABLE IF NOT EXISTS vendor_state (
   plan_resets_at INTEGER, checked_at INTEGER);
 `;
 
-const JSON_FIELDS = new Set(['extraFolders', 'files', 'directLines', 'usage']);
+const JSON_FIELDS = new Set(['extraFolders', 'files', 'directLines', 'usage', 'allow', 'input']);
 const BOOL_FIELDS = new Set(['vaultWrite', 'present', 'auto', 'passive']);
 const snake = (s: string) => s.replace(/[A-Z]/g, (c) => '_' + c.toLowerCase());
 const camel = (s: string) => s.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
@@ -92,10 +97,23 @@ export class Store {
     this.db = new DatabaseSync(join(dir, 'office.db'));
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 3000;');
     this.db.exec(SCHEMA);
+    // Columns added after the first release: an older database gains them on open.
+    this.ensureColumn('projects', 'status', "TEXT NOT NULL DEFAULT 'active'");
+    this.ensureColumn('projects', 'concluded_at', 'INTEGER');
+    this.ensureColumn('employees', 'tier', "TEXT NOT NULL DEFAULT 'worker'");
+    this.ensureColumn('employees', 'cwd', 'TEXT');
+    this.ensureColumn('employees', 'fork_from', 'TEXT');
+    this.ensureColumn('employees', 'archived_at', 'INTEGER');
+    this.ensureColumn('employees', 'allow', "TEXT NOT NULL DEFAULT '[]'");
     this.journalPath = join(dir, 'journal.jsonl');
   }
 
   close() { this.db.close(); }
+
+  private ensureColumn(table: string, column: string, definition: string) {
+    const have = (this.db.prepare(`PRAGMA table_info(${table})`).all() as Row[]).some((c) => c.name === column);
+    if (!have) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
 
   // ---- generic helpers
   private run(sql: string, ...params: SqlValue[]) { return this.db.prepare(sql).run(...params); }
@@ -136,6 +154,9 @@ export class Store {
       ? this.rows<Employee>("SELECT * FROM employees WHERE project_id = ? AND status != 'archived' ORDER BY created_at, rowid", projectId)
       : this.rows<Employee>("SELECT * FROM employees WHERE status != 'archived' ORDER BY created_at, rowid");
   }
+  /** Everyone still employed, in every project. */
+  active() { return this.rows<Employee>("SELECT * FROM employees WHERE status != 'archived' ORDER BY created_at, rowid"); }
+  archived() { return this.rows<Employee>("SELECT * FROM employees WHERE status = 'archived' ORDER BY archived_at DESC, rowid DESC"); }
   reports(managerId: string) {
     return this.rows<Employee>("SELECT * FROM employees WHERE manager_id = ? AND status != 'archived' ORDER BY created_at, rowid", managerId);
   }
@@ -219,6 +240,14 @@ export class Store {
   setMeta(key: string, value: string) { this.run('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', key, value); }
   stopThread(threadId: string) { this.run('INSERT OR IGNORE INTO stopped_threads (thread_id) VALUES (?)', threadId); }
   threadStopped(threadId: string) { return this.scalar('SELECT COUNT(*) FROM stopped_threads WHERE thread_id = ?', threadId) > 0; }
+
+  // ---- approvals
+  approval(id: string) { return this.row<Approval>('SELECT * FROM approvals WHERE id = ?', id); }
+  openApprovals(runId?: string) {
+    return runId
+      ? this.rows<Approval>("SELECT * FROM approvals WHERE state = 'open' AND run_id = ? ORDER BY created_at, rowid", runId)
+      : this.rows<Approval>("SELECT * FROM approvals WHERE state = 'open' ORDER BY created_at, rowid");
+  }
 
   // ---- items, reviews, vendors
   itemsOf(employeeId: string) { return this.rows<Item>('SELECT * FROM items WHERE employee_id = ? ORDER BY created_at DESC, rowid DESC', employeeId); }

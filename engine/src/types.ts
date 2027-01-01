@@ -3,6 +3,8 @@
 export type Vendor = 'claude' | 'codex';
 export type Permission = 'read_only' | 'edit' | 'edit_run';
 export type Profile = 'lean' | 'standard' | 'full';
+/** orchestrator: one, for the life of the company. manager: runs a project until it concludes. worker: comes and goes. */
+export type Tier = 'orchestrator' | 'manager' | 'worker';
 export type EmployeeStatus = 'idle' | 'working' | 'paused' | 'interrupted' | 'blocked' | 'archived';
 export type MessageKind =
   | 'instruction' | 'report' | 'question' | 'answer' | 'note' | 'review_request' | 'verdict' | 'system';
@@ -27,6 +29,8 @@ export interface Project {
   brief: string;
   dailyCallBudget: number; // 0 = no cap
   headcountCap: number;    // how many employees a manager may add without asking; 0 = always ask
+  status: 'active' | 'concluded';
+  concludedAt: number | null;
   createdAt: number;
 }
 
@@ -50,7 +54,27 @@ export interface Employee {
   dailyCallBudget: number;  // 0 = no cap
   failStreak: number;
   directLines: string[];    // extra employee ids it may message
+  tier: Tier;
+  cwd: string | null;       // its own working folder; null = the project folder
+  /** A conversation from outside the office (a Claude Code session id) that this employee continues as a copy of. */
+  forkFrom: string | null;
+  archivedAt: number | null;
+  /** Tools the owner said it may always use without being asked again (tool names, e.g. an MCP tool). */
+  allow: string[];
   createdAt: number;
+}
+
+/** An employee wants to use something that needs the owner's yes. The turn waits for the answer. */
+export interface Approval {
+  id: string;
+  employeeId: string;
+  runId: string;
+  tool: string;
+  input: Record<string, unknown>;
+  state: 'open' | 'allowed' | 'denied' | 'expired';
+  note: string | null;
+  createdAt: number;
+  decidedAt: number | null;
 }
 
 export interface Message {
@@ -162,6 +186,8 @@ export interface Config {
   maxAttempts: number;
   retryDelayMs: number;
   questionSlaMs: number;
+  /** How long a turn waits for the owner's yes or no before the request counts as refused. */
+  approvalWaitMs: number;
   defaultModels: Record<Vendor, { model: string; effort: string }>;
   houseRules: string[];
   /** Your own rules, added after the house rules (set in config.json). */

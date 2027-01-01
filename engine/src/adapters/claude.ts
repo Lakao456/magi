@@ -1,9 +1,9 @@
 // Claude Code, driven headless: one process per turn, resumed by conversation id.
 // Every flag here was checked against claude 2.1.295 on 1 Jan 2027.
 import { randomUUID } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
+import { realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Permission } from '../types.ts';
+import type { Employee, Permission } from '../types.ts';
 import { classifyError, emptyUsage } from './adapter.ts';
 import type { Adapter, SelfTest, TurnRequest, TurnResult } from './adapter.ts';
 import { capture, runProc } from './proc.ts';
@@ -17,6 +17,18 @@ const TOOLS: Record<Permission, string[]> = {
   edit_run: ['Read', 'Glob', 'Grep', 'Write', 'Edit'],
 };
 export const OFFICE_TOOLS = ['mcp__office__send_message', 'mcp__office__show_item', 'mcp__office__request_review'];
+const GATE = 'mcp__office__approve';
+
+/**
+ * Someone with the owner's whole setup and the "ask before acting" right: edits in its own folders go through,
+ * and every other step that needs permission (a command, another tool, a file elsewhere) is put to the owner.
+ */
+export const asksOwner = (e: Pick<Employee, 'vendor' | 'profile' | 'permission'>) => e.vendor === 'claude' && e.profile === 'full' && e.permission === 'edit_run';
+
+/** A whole tool, by name. Remembered permissions are never patterns: a pattern could mean more than the owner saw. */
+export const TOOL_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,120}$/;
+/** These are asked about every time, whatever was remembered: what they do depends entirely on their input. */
+export const ALWAYS_ASK = new Set(['Bash', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'PowerShell']);
 
 type Json = Record<string, any>;
 
@@ -26,10 +38,33 @@ function summarize(input: Json | undefined): string {
   return String(v ?? JSON.stringify(input)).slice(0, 120);
 }
 
+/** Characters that mean something inside a permission rule. A folder with one of these cannot be fenced off safely. */
+export const RULE_UNSAFE = /[*?[\]{}()!\\\n\r]/;
+
+/** Every spelling of a folder that the vendor might resolve it to: as given, without a trailing slash, and the real path behind links. */
+export function spellings(dir: string): string[] {
+  const out = new Set<string>();
+  const trim = (p: string) => (p.length > 1 ? p.replace(/\/+$/, '') : p);
+  out.add(trim(dir));
+  try { out.add(trim(realpathSync(dir))); } catch { /* not on disk: the given spelling is all there is */ }
+  return [...out];
+}
+
 /** Folders the employee may read but not change become deny rules for the file-editing tools. */
-function denyRules(req: TurnRequest): string[] {
-  const readOnly = req.addDirs.filter((d) => !req.writableDirs.includes(d));
-  return readOnly.flatMap((d) => [`Edit(/${d}/**)`, `Write(/${d}/**)`]);
+export function denyRules(req: Pick<TurnRequest, 'addDirs' | 'writableDirs'>): string[] {
+  const writable = new Set(req.writableDirs.flatMap(spellings));
+  const rules = new Set<string>();
+  for (const dir of req.addDirs) {
+    const all = spellings(dir);
+    if (all.some((p) => writable.has(p))) continue;
+    for (const p of all) {
+      // createProject refuses such folders; if one gets here anyway, fail closed rather than write a rule that means something else.
+      if (RULE_UNSAFE.test(p)) throw new Error(`The shared folder "${p}" has a character that cannot be used in a read-only rule. Rename it or allow editing.`);
+      rules.add(`Edit(/${p}/**)`);
+      rules.add(`Write(/${p}/**)`);
+    }
+  }
+  return [...rules];
 }
 
 export function claudeArgs(req: TurnRequest, newSessionId: string): string[] {
@@ -38,17 +73,27 @@ export function claudeArgs(req: TurnRequest, newSessionId: string): string[] {
   writeFileSync(mcpPath, JSON.stringify({
     mcpServers: { office: { command: process.execPath, args: [req.toolServerPath], env: req.toolEnv } },
   }));
+  // A conversation carried over from outside has its own first instructions, so the handbook rides in with the first mail.
+  const prompt = !req.sessionId && req.forkFrom
+    ? `[This conversation now continues inside the Agent Office app. What came before still stands. Office handbook, read once, it stays true]\n${req.handbook}\n\n${req.prompt}`
+    : req.prompt;
   // The prompt must sit right after -p: several options below take a list and would swallow it.
-  const args = ['-p', req.prompt, '--output-format', 'stream-json', '--verbose', '--model', e.model];
+  const args = ['-p', prompt, '--output-format', 'stream-json', '--verbose', '--model', e.model];
   if (e.effort) args.push('--effort', e.effort);
-  args.push('--permission-mode', 'dontAsk', '--mcp-config', mcpPath);
+  const tools = TOOLS[e.permission];
+  const deny = [...denyRules(req), ...(req.protect ?? [])];
   if (e.profile === 'full') {
-    // The owner's whole Claude Code setup, plus the office tools.
-    args.push('--allowedTools', OFFICE_TOOLS.join(','));
+    // The owner's whole Claude Code setup (their settings, hooks, tool servers and skills), plus the office tools.
+    // Reading is free and edits inside its own folders go through. Whatever the owner's own settings allow stays allowed.
+    // Every other step that needs permission is refused, or, for someone who asks before acting, waits for the owner's yes.
+    const ask = asksOwner(e);
+    args.push('--permission-mode', e.permission === 'read_only' ? 'dontAsk' : 'acceptEdits', '--mcp-config', mcpPath);
+    if (ask) args.push('--permission-prompt-tool', GATE);
+    args.push('--allowedTools', [...TOOLS.read_only, ...OFFICE_TOOLS, ...(ask ? e.allow.filter((t) => TOOL_NAME.test(t) && !ALWAYS_ASK.has(t)) : [])].join(','));
+    if (deny.length) args.push('--settings', JSON.stringify({ permissions: { deny } }));
   } else {
-    const tools = TOOLS[e.permission];
+    args.push('--permission-mode', 'dontAsk', '--mcp-config', mcpPath);
     const settings: Json = { ...(req.claudeSettings ?? {}) };
-    const deny = denyRules(req);
     if (deny.length) settings.permissions = { ...(settings.permissions ?? {}), deny: [...(settings.permissions?.deny ?? []), ...deny] };
     args.push(
       '--restricted',                 // no user settings, no command tools, file tools confined to the working folders
@@ -60,7 +105,9 @@ export function claudeArgs(req: TurnRequest, newSessionId: string): string[] {
     );
   }
   args.push('--append-system-prompt', req.handbook);
-  args.push(...(req.sessionId ? ['--resume', req.sessionId] : ['--session-id', newSessionId]));
+  if (req.sessionId) args.push('--resume', req.sessionId);
+  else if (req.forkFrom) args.push('--resume', req.forkFrom, '--fork-session');   // a copy: the original chat is left as it is
+  else args.push('--session-id', newSessionId);
   if (req.addDirs.length) args.push('--add-dir', ...req.addDirs);
   return args;
 }
@@ -80,6 +127,8 @@ export class ClaudeAdapter implements Adapter {
 
     const proc = await runProc(BIN, args, {
       cwd: req.cwd, timeoutMs: req.timeoutMs, signal: req.signal,
+      // A step that waits for the owner's yes is one long tool call: it must be allowed to take as long as the turn may.
+      env: { MCP_TOOL_TIMEOUT: String(req.timeoutMs) },
       onLine: (line) => {
         req.onEvent?.({ type: 'raw', line });
         let ev: Json;

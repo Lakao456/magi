@@ -77,7 +77,7 @@ test('the handbook names manager, reports and who may be messaged', async () => 
   await b.office.idle();
   assert.match(seen, /You are writer/);
   assert.match(seen, /Your manager: lead \(lead\)\. Your reports: intern \(intern\)\. Your peers: critic \(critic\)\./);
-  assert.match(seen, /You may message only: lead, critic, intern\./);
+  assert.match(seen, /You may message only: lead, intern, critic\./);
   assert.match(seen, /Never open, print, copy or move login or token files/);
   assert.ok(existsSync(join(b.folder, 'OFFICE.md')), 'the shared notes file was made');
 });

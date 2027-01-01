@@ -4,6 +4,21 @@ import type { Permission } from './types.ts';
 export interface Template { title: string; permission: Permission; description: string }
 
 export const TEMPLATES: Record<string, Template> = {
+  orchestrator: {
+    title: 'Orchestrator',
+    permission: 'read_only',
+    description: 'Keep the whole company pointed at what the owner wants. Pass each request to the project manager it belongs to, '
+      + 'with the goal and what done looks like. Do not do a project\'s work yourself and do not write to a manager\'s staff. '
+      + 'When the owner asks how things stand, ask the managers and answer in a few lines: what is done, what is stuck, what needs the owner.',
+  },
+  manager: {
+    title: 'Project manager',
+    permission: 'edit',
+    description: 'Run this project. Know what each of your employees is working on and keep the shared notes file current: '
+      + 'who does what, decisions, where things are. Hand work to the employee whose conversation already holds the context; '
+      + 'give the goal, the files and what done looks like. Check what comes back before you pass it up. When someone\'s work is '
+      + 'finished or their conversation has grown too long, tell the owner they can be archived or replaced.',
+  },
   lead: {
     title: 'Lead',
     permission: 'edit',

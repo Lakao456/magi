@@ -16,6 +16,8 @@ export interface TurnRequest {
   handbook: string;
   /** null on the first turn of a conversation. */
   sessionId: string | null;
+  /** First turn only: begin as a copy of this outside conversation instead of an empty one. The original is not changed. */
+  forkFrom?: string | null;
   cwd: string;
   /** Other folders the employee may see (and change, if writableDirs lists them too). */
   addDirs: string[];
@@ -29,6 +31,8 @@ export interface TurnRequest {
   signal: AbortSignal;
   onEvent?: (e: StreamEvent) => void;
   claudeSettings?: Record<string, unknown> | null;
+  /** Ready-made rules that keep the office's own files out of reach of the file-editing tools. */
+  protect?: string[];
 }
 
 export interface TurnError { kind: ErrorKind; message: string; resetAt?: number }

@@ -6,18 +6,22 @@
 //
 // Nothing here talks to a model directly: that is the adapters' job.
 import { EventEmitter } from 'node:events';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { createServer } from 'node:net';
+import type { Server, Socket } from 'node:net';
 import { isAbsolute, join } from 'node:path';
 import { emptyUsage } from './adapters/adapter.ts';
 import type { Adapter, SelfTest, TurnRequest, TurnResult } from './adapters/adapter.ts';
+import { ALWAYS_ASK, RULE_UNSAFE, TOOL_NAME, asksOwner, spellings } from './adapters/claude.ts';
 import { loadConfig, toolServerPath } from './config.ts';
-import { buildHandbook, buildWakeUp, sharedNotesPath } from './handbook.ts';
+import { buildHandbook, buildWakeUp, oneLine, sharedNotesPath } from './handbook.ts';
 import type { Neighbours, Target } from './handbook.ts';
 import { Store, newId } from './store.ts';
 import { OFFICE, USER, USER_NAME } from './types.ts';
 import type {
-  Config, Employee, EmployeeStatus, Guard, GuardKind, Item, Message, MessageKind, Permission, Profile, Project,
-  Review, Run, Usage, Vendor, VendorState,
+  Approval, Config, Employee, EmployeeStatus, Guard, GuardKind, Item, Message, MessageKind, Permission, Profile, Project,
+  Review, Run, Tier, Usage, Vendor, VendorState,
 } from './types.ts';
 
 export interface EngineOptions {
@@ -36,7 +40,7 @@ export interface NewProject {
 export interface NewEmployee {
   projectId: string; name: string; title: string; description?: string; vendor: Vendor; model?: string; effort?: string;
   managerId?: string | null; profile?: Profile; permission?: Permission; vaultWrite?: boolean; dailyCallBudget?: number;
-  directLines?: string[];
+  directLines?: string[]; tier?: Tier; cwd?: string | null; forkFrom?: string | null;
 }
 export type OfficeEvent = { type: string; [key: string]: unknown };
 export type ChatEntry =
@@ -55,6 +59,24 @@ const RESERVED = new Set([USER, USER_NAME, OFFICE]);
 const pairOf = (a: string, b: string) => [a, b].sort().join('~');
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+/** What an employee is asking to do, in one line: the command, the file, or the start of whatever else it is. */
+export function approvalSummary(a: Pick<Approval, 'tool' | 'input'>): string {
+  const i = a.input as Record<string, unknown>;
+  const main = i.command ?? i.file_path ?? i.path ?? i.url ?? i.pattern;
+  return `${a.tool}: ${oneLine(typeof main === 'string' ? main : JSON.stringify(i), 600)}`;
+}
+
+/** Enough of a request to show the owner and keep on record. The real input never passes through here. */
+function forRecord(input: unknown): Record<string, unknown> {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) return {};
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(input).slice(0, 40)) {
+    const s = typeof v === 'string' ? v : JSON.stringify(v) ?? '';
+    out[k.slice(0, 80)] = s.length > 4000 ? `${s.slice(0, 4000)} … (${s.length} characters in all)` : v;
+  }
+  return out;
+}
+
 function pidAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch (err) { return (err as NodeJS.ErrnoException).code === 'EPERM'; }
 }
@@ -72,6 +94,9 @@ export class Engine extends EventEmitter {
   private pauseAfter = new Set<string>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private dead = false;
+  private door: Server | null = null;
+  private asking = new Map<string, Socket>();   // by approval id: the session waiting for the owner's answer
+  private protect: string[] = [];
 
   constructor(opts: EngineOptions) {
     super();
@@ -84,7 +109,123 @@ export class Engine extends EventEmitter {
     this.toolServer = opts.toolServer ?? toolServerPath();
     if (this.role === 'owner') {
       this.lock();
+      try { this.protect = this.protectRules(); } catch (err) { this.close(); throw err; }
       this.recover();
+      this.listen();
+    }
+  }
+
+  // ------------------------------------------------------------------ asking the owner before a step
+
+  get socketPath() {
+    return process.platform === 'win32'
+      ? `\\\\.\\pipe\\agent-office-${createHash('sha1').update(this.home).digest('hex').slice(0, 12)}`
+      : join(this.home, 'office.sock');
+  }
+
+  /** The office's own files. No employee's file tools may touch them: the database, the settings, other people's turns. */
+  private protectRules(): string[] {
+    const rules: string[] = [];
+    for (const root of spellings(this.home)) {
+      if (RULE_UNSAFE.test(root)) throw new Error(`The data folder cannot have any of * ? [ ] { } ( ) ! or a backslash in its path: ${root}`);
+      for (const f of ['office.db', 'office.db-wal', 'office.db-shm', 'journal.jsonl', 'config.json', 'engine.lock', 'STOP', 'runs/**']) {
+        rules.push(`Edit(/${root}/${f})`, `Write(/${root}/${f})`);
+      }
+    }
+    return rules;
+  }
+
+  /**
+   * Sessions that ask before acting reach the office here. The question comes in on a connection the session's
+   * tool server opened, and the answer goes back on the same one, so only this process can give it.
+   */
+  private listen() {
+    if (process.platform !== 'win32') rmSync(this.socketPath, { force: true });
+    const server = createServer((sock) => this.onAsk(sock));
+    server.on('error', (err) => {
+      this.door = null;
+      this.emitEvent({ type: 'engine.error', error: `The office cannot take permission requests (${err.message}). Steps that need your yes will be refused.` });
+    });
+    server.listen(this.socketPath);
+    server.unref();
+    this.door = server;
+  }
+
+  private onAsk(sock: Socket) {
+    let buf = '';
+    sock.setEncoding('utf8');
+    sock.on('error', () => { /* the session went away; its request expires */ });
+    const refuse = (message: string) => { try { sock.end(JSON.stringify({ behavior: 'deny', message }) + '\n'); } catch { /* gone */ } };
+    const onData = (d: string) => {
+      buf += d;
+      if (buf.length > 8_000_000) { sock.destroy(); return; }
+      const nl = buf.indexOf('\n');
+      if (nl < 0) return;
+      sock.off('data', onData);
+      try {
+        if (this.dead) return refuse('The office is closing.');
+        const q = JSON.parse(buf.slice(0, nl)) as { run?: string; tool?: string; input?: unknown };
+        const live = [...this.live].find(([, l]) => l.runId === q.run);
+        const e = live ? this.store.employee(live[0]) : undefined;
+        if (!e || !asksOwner(e)) return refuse('This is not something you can ask for here.');
+        const tool = oneLine(String(q.tool ?? ''), 120) || 'unknown';
+        if (this.stopped()) return refuse('The office is stopped.');
+        if (e.allow.includes(tool) && !ALWAYS_ASK.has(tool)) { sock.end(JSON.stringify({ behavior: 'allow' }) + '\n'); return; }
+        const a: Approval = { id: newId('apr'), employeeId: e.id, runId: String(q.run), tool, input: forRecord(q.input), state: 'open', note: null, createdAt: this.now(), decidedAt: null };
+        this.store.insert('approvals', a);
+        this.asking.set(a.id, sock);
+        sock.on('close', () => {
+          if (!this.asking.delete(a.id) || this.dead) return;   // answered already, or the office is closing
+          this.store.update('approvals', a.id, { state: 'expired', note: 'The turn ended before an answer.', decidedAt: this.now() });
+          this.emitEvent({ type: 'approval', approval: this.store.approval(a.id) });
+        });
+        this.setEmployee(e.id, { statusNote: `Waiting for your yes or no. ${approvalSummary(a)}`.slice(0, 300) });
+        this.emitEvent({ type: 'approval', approval: a });
+      } catch (err) {
+        refuse(`The office could not take the request: ${err}`);
+      }
+    };
+    sock.on('data', onData);
+  }
+
+  /** The owner's yes or no. From any process: the one running the turn passes it on within a second. */
+  decide(id: string, action: 'allow' | 'deny', opts: { note?: string; always?: boolean } = {}): Approval {
+    const a = this.need(this.store.approval(id), 'request');
+    if (a.state === 'open') {
+      if (action === 'allow' && opts.always) {
+        if (ALWAYS_ASK.has(a.tool) || !TOOL_NAME.test(a.tool)) throw new Error(`${a.tool} is asked about every time: what it does depends on what it is given.`);
+        const e = this.store.employee(a.employeeId);
+        if (e && !e.allow.includes(a.tool)) this.setEmployee(e.id, { allow: [...e.allow, a.tool] });
+      }
+      this.store.update('approvals', id, { state: action === 'allow' ? 'allowed' : 'denied', note: opts.note ? oneLine(opts.note, 400) : null, decidedAt: this.now() });
+    }
+    this.settle(id);
+    return this.store.approval(id)!;
+  }
+
+  /** Pass a decision to the session that is waiting for it, if this process holds that session. */
+  private settle(id: string) {
+    const sock = this.asking.get(id);
+    const a = this.store.approval(id);
+    if (!sock || !a || a.state === 'open') return;
+    this.asking.delete(id);
+    const message = a.state === 'allowed' ? ''
+      : a.state === 'denied' ? `The owner said no${a.note ? `: ${a.note}` : ''}. Do not try another way to do the same thing. Carry on without it, or say what you need.`
+        : 'The owner did not answer in time, so this was not allowed. Say in your final answer what you need.';
+    try { sock.end(JSON.stringify({ behavior: a.state === 'allowed' ? 'allow' : 'deny', message }) + '\n'); } catch { /* the session is gone */ }
+    const e = this.store.employee(a.employeeId);
+    if (e?.status === 'working') this.setEmployee(e.id, { statusNote: null });
+    this.emitEvent({ type: 'approval', approval: a });
+  }
+
+  /** Decisions made in another window, and requests nobody answered. */
+  private sweepApprovals(now: number) {
+    for (const id of [...this.asking.keys()]) {
+      const a = this.store.approval(id);
+      if (a?.state === 'open' && now - a.createdAt > this.config.approvalWaitMs) {
+        this.store.update('approvals', id, { state: 'expired', note: 'No answer in time.', decidedAt: now });
+      }
+      this.settle(id);
     }
   }
 
@@ -107,6 +248,7 @@ export class Engine extends EventEmitter {
   /** After a crash or a forced quit: nothing is lost and nothing re-runs by itself. */
   private recover() {
     const now = this.now();
+    for (const a of this.store.openApprovals()) this.store.update('approvals', a.id, { state: 'expired', note: 'The office closed before an answer.', decidedAt: now });
     for (const run of this.store.runsByStatus('running')) {
       this.store.update('runs', run.id, { status: 'interrupted', errorKind: 'stopped', error: 'The office closed while this turn was running.', endedAt: now });
       for (const m of this.store.messagesOfRun(run.id)) if (m.state === 'delivered') this.requeue(m, false);
@@ -129,6 +271,9 @@ export class Engine extends EventEmitter {
     if (this.timer) clearInterval(this.timer);
     for (const l of this.live.values()) { l.reason = 'all'; l.abort.abort(); }
     this.dead = true;
+    for (const sock of this.asking.values()) sock.destroy();
+    this.asking.clear();
+    if (this.door) { this.door.close(); this.door = null; if (process.platform !== 'win32') rmSync(this.socketPath, { force: true }); }
     if (this.role === 'owner') {
       // Turns still running are recorded as interrupted by the next start.
       rmSync(this.lockPath, { force: true });
@@ -157,12 +302,13 @@ export class Engine extends EventEmitter {
 
   createProject(p: NewProject): Project {
     if (!p.name.trim()) throw new Error('A project needs a name.');
-    if (!isAbsolute(p.folder) || !existsSync(p.folder)) throw new Error(`The project folder must be an existing absolute path: ${p.folder}`);
-    for (const d of p.extraFolders ?? []) if (!isAbsolute(d) || !existsSync(d)) throw new Error(`Shared folder not found: ${d}`);
+    const folder = this.realFolder(p.folder, 'The project folder');
+    // Shared folders are fenced off with permission rules, so they are stored as the real path and may not hold rule characters.
+    const extraFolders = [...new Set((p.extraFolders ?? []).map((d) => this.realFolder(d, 'A shared folder', true)))];
     if (this.store.projects().some((x) => x.name.toLowerCase() === p.name.toLowerCase())) throw new Error(`There is already a project called ${p.name}.`);
     const project: Project = {
-      id: newId('prj'), name: p.name.trim(), folder: p.folder, extraFolders: p.extraFolders ?? [], brief: p.brief ?? '',
-      dailyCallBudget: p.dailyCallBudget ?? 0, headcountCap: p.headcountCap ?? 0, createdAt: this.now(),
+      id: newId('prj'), name: p.name.trim(), folder, extraFolders, brief: p.brief ?? '',
+      dailyCallBudget: p.dailyCallBudget ?? 0, headcountCap: p.headcountCap ?? 0, status: 'active', concludedAt: null, createdAt: this.now(),
     };
     this.store.insert('projects', project);
     const notes = sharedNotesPath(project);
@@ -175,19 +321,55 @@ export class Engine extends EventEmitter {
     return project;
   }
 
+  /** The one true spelling of a folder: absolute, existing, links resolved, no trailing slash. */
+  private realFolder(path: string, what: string, fenced = false): string {
+    if (!isAbsolute(path) || !existsSync(path) || !statSync(path).isDirectory()) throw new Error(`${what} must be an existing folder, given as an absolute path: ${path}`);
+    const real = realpathSync(path);
+    if (fenced && RULE_UNSAFE.test(real)) throw new Error(`${what} cannot contain any of * ? [ ] { } ( ) ! or a backslash, because it has to be fenced off as read-only: ${real}`);
+    return real;
+  }
+
+  /**
+   * Hire. Three tiers:
+   *   orchestrator  one for the whole company, reports to the owner, is never let go
+   *   manager       runs one project, reports to the orchestrator (or to the owner if there is none), stays until the project concludes
+   *   worker        does the work, reports to someone in its own project, comes and goes
+   */
   addEmployee(n: NewEmployee): Employee {
     const project = this.need(this.store.project(n.projectId), 'project');
+    if (project.status === 'concluded') throw new Error(`${project.name} has concluded. Reopen it by restoring its manager.`);
+    const tier = n.tier ?? 'worker';
     if (!NAME.test(n.name) || RESERVED.has(n.name.toLowerCase())) throw new Error(`"${n.name}" cannot be used as a name: up to 24 letters, digits, - or _, starting with a letter.`);
-    const staff = this.store.employees(project.id);
-    if (staff.some((x) => x.name.toLowerCase() === n.name.toLowerCase())) throw new Error(`${project.name} already has an employee called ${n.name}.`);
-    if (n.managerId && !staff.some((x) => x.id === n.managerId)) throw new Error('The manager must be an employee of the same project.');
+    const everyone = this.store.active();
+    const lower = n.name.toLowerCase();
+    // Names are addresses. A worker's must be free in its project; a manager's or the orchestrator's in the whole company,
+    // because people in other projects write to them.
+    const clash = everyone.find((x) => x.name.toLowerCase() === lower && (x.projectId === project.id || tier !== 'worker' || x.tier !== 'worker'));
+    if (clash) throw new Error(clash.projectId === project.id ? `${project.name} already has an employee called ${n.name}.` : `The name ${n.name} is taken by ${clash.title} in another project.`);
+
+    const chief = everyone.find((x) => x.tier === 'orchestrator');
+    let managerId = n.managerId ?? null;
+    if (tier === 'orchestrator') {
+      if (chief) throw new Error(`The company already has an orchestrator: ${chief.name}.`);
+      if (managerId) throw new Error('The orchestrator reports to the owner.');
+    } else if (tier === 'manager') {
+      const other = everyone.find((x) => x.tier === 'manager' && x.projectId === project.id);
+      if (other) throw new Error(`${project.name} already has a manager: ${other.name}.`);
+      if (managerId && managerId !== chief?.id) throw new Error('A project manager reports to the orchestrator.');
+      managerId = managerId ?? chief?.id ?? null;
+    } else if (managerId) {
+      const boss = this.need(this.store.employee(managerId), 'manager');
+      if (boss.projectId !== project.id || boss.status === 'archived') throw new Error('The manager must be a current employee of the same project.');
+    }
     for (const id of n.directLines ?? []) if (!this.store.employee(id)) throw new Error(`Direct line to an unknown employee: ${id}`);
+    const cwd = n.cwd ? this.realFolder(n.cwd, 'The working folder') : null;
     const def = this.config.defaultModels[n.vendor];
     const e: Employee = {
       id: newId('emp'), projectId: project.id, name: n.name, title: n.title, description: n.description ?? '', vendor: n.vendor,
-      model: n.model || def.model, effort: n.effort ?? def.effort, managerId: n.managerId ?? null, profile: n.profile ?? 'lean',
+      model: n.model || def.model, effort: n.effort ?? def.effort, managerId, profile: n.profile ?? 'lean',
       permission: n.permission ?? 'edit', vaultWrite: n.vaultWrite ?? false, status: 'idle', statusNote: null, sessionId: null,
-      sessionTurns: 0, dailyCallBudget: n.dailyCallBudget ?? 0, failStreak: 0, directLines: n.directLines ?? [], createdAt: this.now(),
+      sessionTurns: 0, dailyCallBudget: n.dailyCallBudget ?? 0, failStreak: 0, directLines: n.directLines ?? [],
+      tier, cwd, forkFrom: n.forkFrom ?? null, archivedAt: null, allow: [], createdAt: this.now(),
     };
     this.store.insert('employees', e);
     const boss = e.managerId ? this.nameOf(e.managerId) : USER_NAME;
@@ -196,18 +378,40 @@ export class Engine extends EventEmitter {
     return e;
   }
 
-  updateEmployee(id: string, patch: Partial<Pick<Employee, 'title' | 'description' | 'model' | 'effort' | 'permission' | 'profile' | 'vaultWrite' | 'dailyCallBudget' | 'directLines'>>) {
+  updateEmployee(id: string, patch: Partial<Pick<Employee, 'title' | 'description' | 'model' | 'effort' | 'permission' | 'profile' | 'vaultWrite' | 'dailyCallBudget' | 'directLines' | 'allow'>>) {
     this.need(this.store.employee(id), 'employee');
     this.setEmployee(id, patch);
     return this.store.employee(id)!;
   }
 
-  /** Move an employee under another manager (null = straight under the owner). */
+  /**
+   * A worker is let go and a new one takes its desk: same manager, same reports, and the same job unless a new one is given.
+   * The new one starts with an empty conversation; the old one's chat stays in the archive.
+   */
+  replaceEmployee(oldId: string, n: Omit<NewEmployee, 'projectId' | 'managerId' | 'title' | 'tier'> & { title?: string }): Employee {
+    const old = this.need(this.store.employee(oldId), 'employee');
+    if (old.tier !== 'worker') throw new Error(`${old.name} is ${old.tier === 'manager' ? 'a project manager' : 'the orchestrator'} and cannot be replaced like this.`);
+    if (old.status === 'archived') throw new Error(`${old.name} has left already.`);
+    const reports = this.store.reports(old.id);
+    this.archive(old.id);
+    try {
+      const e = this.addEmployee({ ...n, projectId: old.projectId, managerId: old.managerId, title: n.title ?? old.title, description: n.description ?? old.description });
+      for (const r of reports) this.reparent(r.id, e.id);
+      return e;
+    } catch (err) {
+      this.restore(old.id);
+      for (const r of reports) this.reparent(r.id, old.id);
+      throw err;
+    }
+  }
+
+  /** Move a worker under another manager in its project (null = straight under the owner). */
   reparent(id: string, managerId: string | null) {
     const e = this.need(this.store.employee(id), 'employee');
+    if (e.tier !== 'worker') throw new Error(`${e.name} is ${e.tier === 'manager' ? 'a project manager' : 'the orchestrator'}; its place in the company is fixed.`);
     if (managerId) {
       const boss = this.need(this.store.employee(managerId), 'manager');
-      if (boss.projectId !== e.projectId) throw new Error('The manager must be in the same project.');
+      if (boss.projectId !== e.projectId || boss.status === 'archived') throw new Error('The manager must be a current employee of the same project.');
       for (let up: Employee | undefined = boss; up; up = up.managerId ? this.store.employee(up.managerId) : undefined) {
         if (up.id === e.id) throw new Error(`${boss.name} already reports to ${e.name}; that would make a circle.`);
       }
@@ -222,37 +426,92 @@ export class Engine extends EventEmitter {
     return moved;
   }
 
-  /** Let an employee go. Its reports move up to its manager; its waiting mail is dropped. */
-  archive(id: string) {
+  /**
+   * Let a worker go. It moves to the archive with its whole chat, its reports move up to its manager, its waiting mail is dropped.
+   * The orchestrator cannot be let go, and a manager only when its project concludes.
+   */
+  archive(id: string, concluding = false) {
     const e = this.need(this.store.employee(id), 'employee');
-    for (const r of this.store.reports(id)) this.reparent(r.id, e.managerId);
+    if (e.status === 'archived') return;
+    if (e.tier === 'orchestrator') throw new Error(`${e.name} is the orchestrator and stays for the life of the company.`);
+    if (e.tier === 'manager' && !concluding) throw new Error(`${e.name} manages ${this.store.project(e.projectId)?.name} and stays until that project concludes. Conclude the project to let them go.`);
+    if (!concluding) for (const r of this.store.reports(id)) this.reparent(r.id, e.managerId);
     const l = this.live.get(id);
     if (l) { l.reason = 'archive'; l.abort.abort(); }
     for (const m of this.store.queuedFor(id)) this.store.setMessage(m.id, { state: 'dropped', note: `Not delivered: ${e.name} has left.` });
-    this.setEmployee(id, { status: 'archived', statusNote: null });
-    this.tellNeighbours(e, `Office update: ${e.name} (${e.title}) has left. Do not message them.`);
+    this.setEmployee(id, { status: 'archived', statusNote: null, archivedAt: this.now() });
+    if (!concluding) this.tellNeighbours(e, `Office update: ${e.name} (${e.title}) has left. Do not message them.`);
+  }
+
+  /** The project is over: everyone on it, the manager last, moves to the archive. */
+  concludeProject(projectId: string) {
+    const project = this.need(this.store.project(projectId), 'project');
+    const staff = this.store.employees(project.id);
+    if (staff.some((e) => e.tier === 'orchestrator')) throw new Error(`${project.name} is where the orchestrator sits; it cannot be concluded.`);
+    for (const e of [...staff.filter((x) => x.tier === 'worker'), ...staff.filter((x) => x.tier === 'manager')]) this.archive(e.id, true);
+    this.store.update('projects', project.id, { status: 'concluded', concludedAt: this.now() });
+    const chief = this.store.active().find((x) => x.tier === 'orchestrator');
+    if (chief) this.tellIfInSession(chief.id, `Office update: the project ${project.name} has concluded. Its manager and staff are in the archive.`);
+    this.emitEvent({ type: 'project', project: this.store.project(project.id) });
+    return this.store.project(project.id)!;
+  }
+
+  /** Bring someone back from the archive, with the conversation they had. Restoring a manager reopens its project. */
+  restore(id: string): Employee {
+    const e = this.need(this.store.employee(id), 'employee');
+    if (e.status !== 'archived') return e;
+    const project = this.need(this.store.project(e.projectId), 'project');
+    if (project.status === 'concluded') {
+      if (e.tier !== 'manager') throw new Error(`${project.name} has concluded. Restore its manager first; that reopens the project.`);
+      this.store.update('projects', project.id, { status: 'active', concludedAt: null });
+    }
+    const everyone = this.store.active();
+    const taken = (name: string) => everyone.some((x) => x.name.toLowerCase() === name.toLowerCase() && (x.projectId === e.projectId || e.tier !== 'worker' || x.tier !== 'worker'));
+    let name = e.name;
+    for (let i = 2; taken(name); i++) name = `${e.name.slice(0, 21)}-${i}`;
+    // Back under whoever it reported to, if they are still here; otherwise under the project's manager.
+    const old = e.managerId ? this.store.employee(e.managerId) : undefined;
+    const fallback = e.tier === 'manager' ? everyone.find((x) => x.tier === 'orchestrator') : everyone.find((x) => x.tier === 'manager' && x.projectId === e.projectId);
+    const managerId = old && old.status !== 'archived' ? old.id : e.managerId === null ? null : fallback?.id ?? null;
+    this.setEmployee(id, { status: 'idle', statusNote: null, archivedAt: null, name, managerId, failStreak: 0 });
+    const back = this.store.employee(id)!;
+    this.tellNeighbours(back, `Office update: ${back.name} (${back.title}) is back and reports to ${managerId ? this.nameOf(managerId) : USER_NAME}. You may message them.`);
+    return back;
+  }
+
+  /** The archive page: everyone who was let go, newest first, and the projects that concluded. */
+  archivePage() {
+    return {
+      employees: this.store.archived().map((e) => {
+        const runs = this.store.runsOf(e.id, 500);
+        const last = [...runs].reverse().find((r) => r.text);
+        return {
+          ...e, project: this.store.project(e.projectId)?.name ?? '?', reportedTo: e.managerId ? this.nameOf(e.managerId) : USER_NAME,
+          turns: runs.length, lastActiveAt: runs.at(-1)?.startedAt ?? null, lastWords: last?.text ?? null,
+        };
+      }),
+      projects: this.store.projects().filter((p) => p.status === 'concluded'),
+    };
   }
 
   /** Everyone this employee may write to. The tool server gets this list, and the engine checks it again. */
   allowedFor(e: Employee): Array<{ id: string; name: string }> {
-    const staff = this.store.employees(e.projectId);
+    const who = this.neighbours(e);
     const out = new Map<string, string>();
-    if (e.managerId) { const m = staff.find((x) => x.id === e.managerId); if (m) out.set(m.id, m.name); }
+    if (who.manager) out.set(who.manager.id, who.manager.name);
     else out.set(USER, USER_NAME);
-    for (const x of staff) {
-      if (x.id === e.id) continue;
-      if (x.managerId === e.id || x.managerId === e.managerId) out.set(x.id, x.name);
-    }
-    for (const id of e.directLines) { const x = this.store.employee(id); if (x && x.status !== 'archived') out.set(x.id, x.name); }
+    for (const x of [...who.reports, ...who.peers, ...who.lines]) out.set(x.id, x.name);
     return [...out].map(([id, name]) => ({ id, name }));
   }
 
+  /** Relations run across projects: the orchestrator's reports are the project managers, and those are each other's peers. */
   private neighbours(e: Employee): Neighbours {
-    const staff = this.store.employees(e.projectId);
+    const boss = e.managerId ? this.store.employee(e.managerId) : undefined;
+    const manager = boss && boss.status !== 'archived' ? boss : null;
     return {
-      manager: staff.find((x) => x.id === e.managerId) ?? null,
-      reports: staff.filter((x) => x.managerId === e.id),
-      peers: staff.filter((x) => x.id !== e.id && x.managerId === e.managerId),
+      manager,
+      reports: this.store.reports(e.id),
+      peers: (manager ? this.store.reports(manager.id) : this.store.employees(e.projectId).filter((x) => !x.managerId)).filter((x) => x.id !== e.id),
       lines: e.directLines.map((id) => this.store.employee(id)).filter((x): x is Employee => !!x && x.status !== 'archived'),
     };
   }
@@ -270,6 +529,7 @@ export class Engine extends EventEmitter {
     return this.store.employee(id)?.name ?? id;
   }
 
+  /** "project/name" for someone employed now. */
   find(projectName: string, employeeName: string): Employee {
     const project = this.need(this.store.projects().find((p) => p.name.toLowerCase() === projectName.toLowerCase()), `project "${projectName}"`);
     return this.need(this.store.employees(project.id).find((e) => e.name.toLowerCase() === employeeName.toLowerCase()), `employee "${employeeName}" in ${project.name}`);
@@ -290,7 +550,7 @@ export class Engine extends EventEmitter {
   /** A message from the owner. It starts a new thread and is never held back. */
   send(toId: string, body: string, opts: { kind?: MessageKind; files?: string[] } = {}): Message {
     const e = this.need(this.store.employee(toId), 'employee');
-    if (e.status === 'archived') throw new Error(`${e.name} has left the office.`);
+    if (e.status === 'archived') throw new Error(`${e.name} has left the office. Restore them from the archive first.`);
     if (!body.trim()) throw new Error('The message is empty.');
     const files = opts.files ?? [];
     const m = this.addMessage({ fromId: USER, toId, kind: opts.kind ?? 'instruction', body, files, note: this.missing(files) });
@@ -491,6 +751,7 @@ export class Engine extends EventEmitter {
     if (this.dead || this.role !== 'owner') return { started: 0, waitMs: null };
     const now = this.now();
     this.sweep(now);
+    this.sweepApprovals(now);
     const stopped = this.stopped();
     // Stops asked for from another process (the command line, later the window) arrive as state.
     for (const [id, l] of this.live) {
@@ -629,13 +890,19 @@ export class Engine extends EventEmitter {
     const prompt = buildWakeUp({ batch, nameOf: (id) => this.nameOf(id), target, retry: !fresh && !!e.sessionId && batch.some((m) => m.deliveredAt !== null), fresh });
 
     const abort = new AbortController();
+    // Someone with a working folder of their own still sees the team's folder, where the shared notes are.
+    const cwd = e.cwd ?? project.folder;
+    const team = cwd === project.folder ? [] : [project.folder];
     const req: TurnRequest = {
       employee: e, prompt, handbook: buildHandbook(e, project, who, allowed.map((a) => a.name), this.config),
-      sessionId: e.sessionId, cwd: project.folder, addDirs: project.extraFolders,
-      writableDirs: e.vaultWrite ? project.extraFolders : [], runDir,
-      toolEnv: { OFFICE_EMPLOYEE: e.name, OFFICE_ALLOWED: JSON.stringify(allowed.map((a) => a.name)), OFFICE_OUTBOX: outbox },
+      sessionId: e.sessionId, forkFrom: e.forkFrom, cwd, addDirs: [...team, ...project.extraFolders],
+      writableDirs: [...team, ...(e.vaultWrite ? project.extraFolders : [])], runDir,
+      toolEnv: {
+        OFFICE_EMPLOYEE: e.name, OFFICE_ALLOWED: JSON.stringify(allowed.map((a) => a.name)), OFFICE_OUTBOX: outbox,
+        ...(asksOwner(e) && this.door ? { OFFICE_SOCKET: this.socketPath, OFFICE_RUN: runId } : {}),
+      },
       toolServerPath: this.toolServer, timeoutMs: this.config.callTimeoutMs, signal: abort.signal,
-      claudeSettings: this.config.claudeSettings,
+      claudeSettings: this.config.claudeSettings, protect: this.protect,
       onEvent: (ev) => {
         if (ev.type === 'raw') { try { appendFileSync(join(runDir, 'stream.jsonl'), ev.line + '\n'); } catch { /* a debugging aid only */ } return; }
         this.emitEvent({ type: 'stream', employeeId: e.id, runId, event: ev });
@@ -666,6 +933,14 @@ export class Engine extends EventEmitter {
     const reason = this.live.get(employeeId)?.reason ?? null;
     this.live.delete(employeeId);
     const now = this.now();
+    // A request the turn was still waiting on has no one left to answer to.
+    for (const a of this.store.openApprovals(runId)) {
+      const sock = this.asking.get(a.id);
+      this.asking.delete(a.id);
+      sock?.destroy();
+      this.store.update('approvals', a.id, { state: 'expired', note: 'The turn ended before an answer.', decidedAt: now });
+      this.emitEvent({ type: 'approval', approval: this.store.approval(a.id) });
+    }
     const e = this.store.employee(employeeId)!;
     const batch = this.store.messagesOfRun(runId).filter((m) => m.state === 'delivered');
     const err = result.error;
@@ -773,7 +1048,7 @@ export class Engine extends EventEmitter {
     try { lines = readFileSync(outbox, 'utf8').split('\n').filter(Boolean); } catch { return sent; }
     const allowed = this.allowedFor(e);
     const refused = new Set<string>();
-    const paths = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').slice(0, 20) : []);
+    const paths = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').map((x) => oneLine(x, 1000)).filter(Boolean).slice(0, 20) : []);
 
     for (const line of lines) {
       let o: Record<string, unknown>;
@@ -858,6 +1133,7 @@ export class Engine extends EventEmitter {
         }),
       })),
       guards: this.store.openGuards(),
+      approvals: this.store.openApprovals().map((a) => ({ ...a, employee: this.nameOf(a.employeeId), summary: approvalSummary(a) })),
       reviewsForOwner: reviews.filter((r) => r.reviewerId === USER),
       unreadForOwner: this.store.rows<Message>("SELECT * FROM messages WHERE to_id = 'user' AND state = 'delivered' ORDER BY seq"),
     };

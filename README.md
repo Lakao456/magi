@@ -1,13 +1,14 @@
 # Agent Office
 
-A desk for AI employees. Every AI session is an **employee** with its own chat. Employees sit in a hierarchy: a manager
-instructs its reports, reports answer upwards, and you can talk to any of them directly. Claude and Codex employees work
-on the same files and message each other in any direction.
+A desk for AI employees. Every AI session is an **employee** with its own chat. Employees sit in a company: an
+orchestrator, a manager per project, and workers under them. A manager instructs its reports, reports answer upwards,
+and you can talk to any of them directly. Claude and Codex employees work on the same files and message each other in
+any direction.
 
 It drives the official **Claude Code** and **Codex** command-line programs on your own subscriptions. It never touches
 their login files and never calls a model API itself.
 
-**Status: phase 1, the engine.** No window yet. Everything below works from a terminal and is covered by tests.
+**Status: the engine, used from a terminal.** No window yet. Everything below works today and is covered by tests.
 Next is the desktop window (Electron, dark, Mac first, Windows after).
 
 ## What you need
@@ -17,26 +18,71 @@ Next is the desktop window (Electron, dark, Mac first, Windows after).
 
 ## Try it
 
+`bin/office` is the command. Put `bin` on your PATH or make an alias to it.
+
 ```sh
 npm install                      # only the type checker, for development
-npm test                         # 30 tests with stand-in employees: no model calls, no cost
-npm run office -- selftest       # one small real call to each program
+npm test                         # 43 tests with stand-in employees: no model calls, no cost
+bin/office selftest              # one small real call to each program
 
-npm run office -- project add Demo /absolute/path/to/a/folder --share /absolute/path/to/shared/notes
-npm run office -- hire Demo lead   --vendor claude --as lead
-npm run office -- hire Demo writer --vendor claude --as writer --manager lead --model haiku
-npm run office -- hire Demo critic --vendor codex  --as critic --manager lead
-npm run office -- send Demo/lead "Have writer draft a one-page plan in plan.md, have critic review it, then tell me the verdict."
-npm run office -- run            # runs turns until everything is quiet
-npm run office -- chat Demo/lead
-npm run office -- status
+bin/office project add Demo /absolute/path/to/a/folder --share /absolute/path/to/shared/notes
+bin/office hire Demo lead   --vendor claude --tier manager
+bin/office hire Demo writer --vendor claude --as writer --model haiku      # joins under the manager
+bin/office hire Demo critic --vendor codex  --as critic
+bin/office talk lead             # a live chat: type, read the answer, answer yes or no when asked
 ```
 
-`npm run office` with no arguments lists every command. Data lives in `~/AgentOffice` (set `AGENT_OFFICE_HOME` to move
-it; keep it on a local disk that is not synced).
+`bin/office` with no arguments lists every command. `office send` and `office run` do the same as `talk` without the
+live prompt. Data lives in `~/AgentOffice` (set `AGENT_OFFICE_HOME` to move it; keep it on a local disk that is not synced).
 
 `npm run test:live` runs the real programs through a three-level job, the folder rules, memory across turns, pictures by
-path and a cut-and-resume, inside a throw-away folder. It uses about twenty short turns of plan.
+path and a cut-and-resume, inside a throw-away folder (about twenty short turns of plan). `npm run test:carry` makes a
+throw-away Claude Code conversation, carries it over and checks everything in the next two sections (about six).
+
+## The company
+
+| Tier | How many | Reports to | How long it stays |
+|---|---|---|---|
+| Orchestrator | one | you | for the life of the company; it cannot be let go |
+| Project manager | one per project | the orchestrator | until you conclude the project |
+| Worker | any number | its project's manager, or another worker | comes and goes |
+
+- `office archive <who>` lets a worker go. Its whole chat moves to the **archive**, its reports move up one level, mail
+  it never read is dropped. `office hire ... --replaces <name>` does that and seats a new employee at the same desk.
+- `office archive` is the archive page: everyone who left, with their last words, and the projects that concluded.
+  `office chat <id>` reads an archived chat; `office restore <id>` brings the employee back with the conversation it had.
+- `office conclude <project>` ends a project: its manager and staff go to the archive. Restoring the manager reopens it.
+
+## Carrying a chat over from Claude Code
+
+```sh
+bin/office sessions                       # your Claude Code conversations, newest first
+bin/office import 1a2b3c4d Demo builder   # by the first characters of the id
+bin/office talk builder
+```
+
+The employee continues as a **copy** of that conversation (`--resume <id> --fork-session`), taken the first time you
+write to it in the office. The original stays as it is and can stay open where it was. The copy works in the folder the
+conversation ran in, with your whole Claude Code setup (settings, hooks, tool servers, skills), so it can do what it
+could do before. Its first turn reloads the whole conversation, so that turn is the slow and costly one.
+
+## Asking you first
+
+An employee with the `edit_run` permission and your own setup (every carried-over chat) edits files in its own folders
+freely. Any other step that needs permission (a command, another tool, a file elsewhere) stops and waits for you:
+
+```
+22:09:30  NEEDS YOUR YES OR NO
+  [apr_1f3a9c2e] dev asks to use Bash: npm test
+  y = yes   n = no   a = yes, and always allow this tool
+```
+
+In `office talk`, answer `y`, `n` or `a`. From another terminal: `office allow <id>`, `office deny <id> "why"`. No answer
+in ten minutes counts as no. "Always" remembers a whole tool by name; commands and file writes are asked about every
+time, because what they do depends on what they are given. The question travels over a local socket that the office
+owns, and the answer goes back on the same connection, so nothing an employee can write to disk can pass for your yes.
+
+Other employees never ask: a lean employee has no command tools at all, and one with plain `edit` is simply refused.
 
 ## How it works
 
@@ -52,10 +98,15 @@ you ──► mail ──► guards ──► queue ──► one turn per emplo
 - **The final answer is routed for you.** It goes to whoever sent the instruction or question. For anyone else, the
   employee uses the office tool (`send_message`, `show_item`, `request_review`), a tiny MCP server that is the same for
   every vendor and only appends to a file. The engine checks every line again before delivering.
-- **Who may message whom:** your manager, your reports, your peers under the same manager, and any direct line you grant.
+- **Who may message whom:** your manager, your reports, your peers under the same manager, and any direct line you
+  grant. Project managers are each other's peers; the orchestrator's reports are the project managers.
 - **Lean by default.** A Claude employee starts with about 7,000 tokens of context instead of the 60,000 a full
   personal setup can load: no plugins, no skills list, file tools only, confined to the project folder and the shared
   folders. Shared folders are read-only unless you allow an employee to edit them.
+- **Mail is quoted.** Each message body reaches the reader between two marker lines that change every turn. Only the
+  office's line above a body says who sent it, so a message cannot pass itself off as you or as the office.
+- **The office's own files are fenced off.** No employee's file tools may change the database, the settings, or another
+  employee's turn folder.
 
 ## What stops a runaway
 
@@ -74,9 +125,11 @@ you ──► mail ──► guards ──► queue ──► one turn per emplo
 ## Layout
 
 ```
-engine/src/engine.ts        the office: queue, routing, guards, recovery
+bin/office                  the command
+engine/src/engine.ts        the office: queue, routing, guards, tiers, the archive, permission requests, recovery
 engine/src/store.ts         SQLite (node:sqlite) plus an append-only journal of every message
 engine/src/handbook.ts      the two texts every employee gets: the handbook and the wake-up
+engine/src/importer.ts      finding Claude Code conversations and carrying them over
 engine/src/adapters/        one file per vendor, all on the same contract (claude, codex, and a fake for tests)
 engine/office-tool/         the shared tool server (plain Node, no dependencies)
 engine/src/cli.ts           the terminal front end
@@ -93,21 +146,27 @@ Adding a vendor means writing one adapter file.
 {
   "maxConcurrent": { "claude": 2, "codex": 2 },
   "vendorDailyCalls": { "claude": 300, "codex": 300 },
+  "approvalWaitMs": 600000,
   "extraRules": ["A rule of your own that every employee must follow."],
   "claudeSettings": { "hooks": { "PreToolUse": [] } }
 }
 ```
 
-`claudeSettings` is handed to every lean Claude session, so a guard hook of yours keeps working inside the confined profile.
+`claudeSettings` is handed to every lean Claude session, so a guard hook of yours keeps working inside the confined
+profile. Employees with your own setup get your hooks from your own settings.
 
 ## Notes for Windows
 
-Nothing in the engine is Mac-only: paths come from `node:path`, stopping a turn uses `taskkill /T` there, and the tool
-server is started with the same Node that runs the engine. Not yet tested on Windows.
+Nothing in the engine is Mac-only: paths come from `node:path`, stopping a turn uses `taskkill /T` there, permission
+requests use a named pipe instead of a socket file, and the tool server is started with the same Node that runs the
+engine. Not yet tested on Windows.
 
 ## Limits to know about
 
-- Commands (shell) are off for employees until the window has an approval screen.
+- Only Claude Code conversations can be carried over. Codex and chat-app conversations cannot.
+- Only Claude employees with your own setup can ask before a step. Lean employees have no command tools; Codex runs
+  commands inside its own sandbox and has no way to ask.
+- A carried-over chat loads your whole Claude Code setup on every turn (about 60,000 tokens, cached after the first).
 - Codex can read any file the user can; its sandbox only limits writing. House rules tell it where not to look.
 - The Codex command line is an alpha that updates by itself, so the self-test runs a real call and checks the shape of
   the answer.

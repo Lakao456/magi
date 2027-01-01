@@ -20,6 +20,7 @@ export const DEFAULTS: Config = {
   maxAttempts: 2,
   retryDelayMs: 20_000,
   questionSlaMs: 15 * 60_000,
+  approvalWaitMs: 10 * 60_000,
   defaultModels: {
     claude: { model: 'sonnet', effort: 'medium' },
     codex: { model: 'gpt-6-luna', effort: 'medium' },

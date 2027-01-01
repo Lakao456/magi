@@ -14,6 +14,8 @@ export interface FakeStep {
   /** Never finish until stopped or timed out. */
   hang?: boolean;
   sessionLost?: boolean;
+  /** Something the turn does while it runs (for example, ask the owner for permission). A stop cuts it short. */
+  work?: (req: TurnRequest) => Promise<void>;
   /** Report usage the way Codex does: as the conversation's running total. */
   runningTotal?: { inputTokens: number; cacheRead: number; outputTokens: number };
 }
@@ -22,7 +24,7 @@ export type FakeScript = (req: TurnRequest, callNumber: number) => FakeStep;
 
 export class FakeAdapter implements Adapter {
   readonly vendor: Vendor;
-  readonly calls: Array<{ employee: string; prompt: string; sessionId: string | null }> = [];
+  readonly calls: Array<{ employee: string; prompt: string; sessionId: string | null; forkFrom: string | null; cwd: string }> = [];
   script: FakeScript;
   health: SelfTest = { ok: true, version: 'fake 1.0', state: 'ok', detail: 'fake' };
 
@@ -33,7 +35,7 @@ export class FakeAdapter implements Adapter {
 
   async runTurn(req: TurnRequest): Promise<TurnResult> {
     const n = this.calls.length + 1;
-    this.calls.push({ employee: req.employee.name, prompt: req.prompt, sessionId: req.sessionId });
+    this.calls.push({ employee: req.employee.name, prompt: req.prompt, sessionId: req.sessionId, forkFrom: req.forkFrom ?? null, cwd: req.cwd });
     const step = this.script(req, n);
     const started = Date.now();
     const sessionId = req.sessionId ?? `fake-${req.employee.name}-${n}`;
@@ -42,7 +44,7 @@ export class FakeAdapter implements Adapter {
       const onAbort = () => resolve('stopped');
       req.signal.addEventListener('abort', onAbort, { once: true });
       if (step.hang) setTimeout(() => resolve('timeout'), req.timeoutMs).unref();
-      else setTimeout(() => resolve('done'), step.delayMs ?? 0);
+      else setTimeout(() => (step.work ? step.work(req).then(() => resolve('done'), () => resolve('done')) : resolve('done')), step.delayMs ?? 0);
     });
     const base = { sessionId, usage: { ...emptyUsage(), inputTokens: 100, outputTokens: 20, requests: 1 }, durationMs: Date.now() - started };
     if (waited === 'stopped') return { ...base, ok: false, text: '', error: { kind: 'stopped', message: 'stopped' } };
