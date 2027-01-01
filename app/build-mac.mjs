@@ -31,7 +31,15 @@ for (const a of args) if (!['--install', '--login', '--keep'].includes(a)) fail(
 if (has('--login') && !has('--install')) fail('--login goes with --install: a login item has to name a place that stays put.');
 
 const shell = path.join(ROOT, 'node_modules', 'electron', 'dist', 'Electron.app');
-if (!fs.existsSync(shell)) fail('Electron is not here. Run "npm install" in this folder once, then build again.');
+if (!fs.existsSync(shell)) {
+  // "npm install" brings Electron's package, and the package fetches the app itself the first time it is wanted.
+  const fetch = path.join(ROOT, 'node_modules', 'electron', 'install.js');
+  if (!fs.existsSync(fetch)) fail('Electron is not here. Run "npm install" in this folder once, then build again.');
+  console.log('Fetching Electron, once (about 100 MB, from github.com)...');
+  try { execFileSync(process.execPath, [fetch], { stdio: 'inherit', cwd: path.dirname(fetch) }); }
+  catch { fail('Electron could not be fetched. Check the network, then run this again, or run it yourself: node node_modules/electron/install.js'); }
+  if (!fs.existsSync(shell)) fail('Electron was fetched but its app is not where it should be (node_modules/electron/dist). Delete node_modules, run "npm install", then build again.');
+}
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
 const icon = path.join(ROOT, 'app', 'icon', 'icon.icns');
 if (!fs.existsSync(icon)) fail('The icon is missing. Run "npm run icon" once, then build again.');
@@ -108,6 +116,7 @@ fs.writeFileSync(path.join(payload, 'build.json'), JSON.stringify({
 const licences = path.join(res, 'licenses');
 fs.mkdirSync(licences);
 for (const f of ['LICENSE', 'NOTICE', 'TRADEMARKS.md']) fs.copyFileSync(path.join(ROOT, f), path.join(licences, f));
+for (const f of fs.readdirSync(path.join(ROOT, 'licenses'))) fs.copyFileSync(path.join(ROOT, 'licenses', f), path.join(licences, f));
 for (const [from, to] of [['LICENSE', 'Electron LICENSE'], ['LICENSES.chromium.html', 'Chromium LICENSES.html']]) {
   const file = path.join(ROOT, 'node_modules', 'electron', 'dist', from);
   if (fs.existsSync(file)) fs.copyFileSync(file, path.join(licences, to));
@@ -166,4 +175,7 @@ if (has('--install')) {
     const file = login.enable(os.homedir(), program);
     console.log(`It starts with the Mac from the next login (${file}). Switch it off in the app's menu, or in System Settings > General > Login Items.`);
   }
+} else {
+  console.log(`Open it with: open "${out}"`);
+  console.log('To put it in ~/Applications instead: npm run build:mac -- --install   (add --login to start it with the Mac)');
 }

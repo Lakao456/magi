@@ -60,6 +60,7 @@ const ICONS = /** @type {Record<string, string>} */ ({
   up: 'M8 12.5v-9M4.5 7L8 3.5 11.5 7',
   clip: 'M10.6 5.4l-4.3 4.3a1.2 1.2 0 001.7 1.7l4.6-4.6a2.4 2.4 0 00-3.4-3.4L4.5 8.1a3.6 3.6 0 005.1 5.1l3.6-3.6',
   x: 'M4.5 4.5l7 7M11.5 4.5l-7 7',
+  more: 'M3 8a.7.7 0 101.4 0a.7.7 0 10-1.4 0M7.3 8a.7.7 0 101.4 0a.7.7 0 10-1.4 0M11.6 8a.7.7 0 101.4 0a.7.7 0 10-1.4 0',
 });
 /** @param {string} name @param {number} [size] */
 export function icon(name, size = 16) {
@@ -118,8 +119,31 @@ export function modelName(model) {
 }
 export const effortName = (/** @type {string} */ e) => (e === 'xhigh' ? 'Extra high' : e ? e[0].toUpperCase() + e.slice(1) : 'Default');
 
-const PERMISSION = /** @type {Record<string, string>} */ ({ bypass: 'Bypass permissions', edit_run: 'Edit and run commands', edit: 'Edit files, ask before commands', read_only: 'Read only' });
-export const permissionName = (/** @type {string} */ p) => PERMISSION[p] ?? p;
+/** `n` tokens, said properly for one. @param {number} n */
+export const tokens = (n) => `${count(n)} ${n === 1 ? 'token' : 'tokens'}`;
+
+// What each permission level is called, and what it means in one line. The names say what happens, since the
+// levels' own names (bypass, edit_run, edit, read_only) do not. Codex cannot ask before a step, so its middle level
+// is a different thing from Claude's and is named differently.
+const PERMISSION = /** @type {Record<string, string>} */ ({ bypass: 'Bypass permissions', edit_run: 'Ask before commands', edit: 'Edit files, no commands', read_only: 'Read only' });
+const PERMISSION_CODEX = /** @type {Record<string, string>} */ ({ edit: 'Work inside its folders' });
+const PERMISSION_NOTE = /** @type {Record<string, Record<string, string>>} */ ({
+  claude: {
+    bypass: 'Never asks. Edits files anywhere, runs commands and uses every tool your Claude Code has.',
+    edit_run: 'Edits files in its own folders. Asks you before a command or any other step.',
+    edit: 'Edits files in its own folders. Commands and other tools are refused.',
+    read_only: 'Reads its folders. Changes nothing and runs nothing.',
+  },
+  codex: {
+    bypass: 'Never asks. Edits files anywhere and runs commands, outside Codex’s sandbox.',
+    edit: 'Edits files and runs commands inside its own folders, kept there by Codex’s sandbox. It cannot ask you first.',
+    read_only: 'Reads, and runs commands that change nothing, inside Codex’s sandbox.',
+  },
+});
+/** @param {string} p @param {string} [vendor] */
+export const permissionName = (p, vendor) => (vendor === 'codex' && PERMISSION_CODEX[p]) || PERMISSION[p] || p;
+/** @param {string} p @param {string} [vendor] */
+export const permissionNote = (p, vendor) => PERMISSION_NOTE[vendor === 'codex' ? 'codex' : 'claude'][p] ?? '';
 
 /**
  * What to call the state an employee is in. `word` is what the team panel shows beside the name: nothing at all when

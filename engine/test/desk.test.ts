@@ -72,6 +72,85 @@ test('a new project comes with its manager, who reports to the orchestrator and 
   b.office.close();
 });
 
+test('a new office has no orchestrator or vault: a project stands on its own, and its manager is named in whole words', () => {
+  const b = bench();
+  const host = new Host(b.office);
+  const make = (name: string, more: object = {}) => {
+    const made = host.call('newProject', [{ name, ...more }]) as { projectId: string; managerId: string };
+    return { pm: b.office.store.employee(made.managerId)!, project: b.office.store.project(made.projectId)! };
+  };
+  const site = make('Website Redesign 2027 Launch', { permission: 'edit_run' });
+  assert.deepEqual([site.pm.name, site.pm.managerId, site.pm.permission, site.project.extraFolders], ['website-redesign-pm', null, 'edit_run', []]);
+  assert.doesNotMatch(site.pm.description, /vault/i, 'no vault, so the job does not speak of one');
+  assert.equal(make('Café Déjà Vu').pm.name, 'cafe-deja-vu-pm');
+  assert.equal(make('2027 Plan').pm.name, 'team-2027-plan-pm');
+  assert.equal(make('Website Redesign 2028 Relaunch').pm.name, 'website-redesign-pm-2', 'a name already taken is numbered');
+  assert.throws(() => host.call('newProject', [{ name: 'X', vendor: 'codex', permission: 'edit_run' }]), /permission level/);
+  const st = host.call('settings', []) as { orchestrator: unknown; vault: string[]; anyShared: boolean };
+  assert.deepEqual([st.orchestrator, st.vault, st.anyShared], [null, [], false]);
+  const row = (host.call('status', []) as { defaultPermission: string; projects: Array<{ name: string; shared: string[]; employees: Array<{ vaultWrite: boolean }> }> });
+  assert.equal(row.defaultPermission, 'bypass');
+  assert.ok(row.projects.every((p) => p.shared.length === 0 && p.employees.every((e) => !e.vaultWrite)), 'nothing is shared, so nobody is shown as writing to a vault');
+  b.office.close();
+});
+
+test('an orchestrator is seated from the window, above the managers already there', () => {
+  const b = bench();
+  const host = new Host(b.office);
+  const pm = b.office.addEmployee({ projectId: b.project.id, name: 'test-pm', title: 'Project manager', vendor: 'claude', tier: 'manager' });
+  const dev = b.hire('dev', 'claude', pm);
+  const made = host.call('orchestrator', [{ name: 'chief', vendor: 'claude', model: 'opus', permission: 'edit_run' }]) as { id: string };
+  const chief = b.office.store.employee(made.id)!;
+  const seat = b.office.store.project(chief.projectId)!;
+  assert.deepEqual([chief.tier, chief.permission, chief.managerId, seat.name, seat.folder], ['orchestrator', 'edit_run', null, 'Company', realpathSync(join(b.home, 'teams', 'company'))]);
+  assert.deepEqual([b.office.store.employee(pm.id)!.managerId, b.office.store.employee(dev.id)!.managerId], [chief.id, pm.id], 'managers report to it; workers stay where they are');
+  assert.throws(() => host.call('orchestrator', [{ name: 'second', vendor: 'claude' }]), /already has an orchestrator/);
+  assert.deepEqual((host.call('settings', []) as { orchestrator: { name: string } }).orchestrator, { id: chief.id, name: 'chief' });
+  // A refused name leaves nothing behind.
+  const c = bench();
+  const other = new Host(c.office);
+  const before = c.office.store.projects().length;
+  assert.throws(() => other.call('orchestrator', [{ name: 'owner', vendor: 'claude' }]), /cannot be used as a name/);
+  assert.equal(c.office.store.projects().length, before);
+  b.office.close();
+  c.office.close();
+});
+
+test('a project from the window: its name and brief change, a worker is moved, and the project is ended and reopened', async () => {
+  const b = bench();
+  const host = new Host(b.office);
+  const pm = b.office.addEmployee({ projectId: b.project.id, name: 'test-pm', title: 'Project manager', vendor: 'claude', tier: 'manager' });
+  const lead = b.hire('lead', 'claude', pm);
+  const dev = b.hire('dev', 'claude', pm);
+  assert.deepEqual(host.call('setProject', [b.project.id, { name: 'Night Street', brief: 'The street at night.', folder: '/tmp', extraFolders: ['/'] }]), { id: b.project.id, name: 'Night Street', brief: 'The street at night.' });
+  const p = b.office.store.project(b.project.id)!;
+  assert.deepEqual([p.folder, p.extraFolders], [b.project.folder, []], 'where it lives and what it reads are not the window\'s to change');
+  assert.throws(() => host.call('setProject', [b.project.id, { name: ' ' }]), /Fill in the project name/);
+
+  host.call('move', [dev.id, lead.id]);
+  assert.equal(b.office.store.employee(dev.id)!.managerId, lead.id);
+  assert.throws(() => host.call('move', [lead.id, dev.id]), /circle/);
+  assert.throws(() => host.call('move', [pm.id, lead.id]), /place in the company is fixed/);
+  host.call('move', [dev.id, null]);
+  assert.equal(b.office.store.employee(dev.id)!.managerId, null);
+
+  // A chat cut off when the office closed waits in the inbox, where the owner looks for what needs them.
+  b.office.store.update('employees', dev.id, { status: 'interrupted' });
+  const box = host.call('inbox', []) as { cut: Array<{ name: string; project: string }> };
+  assert.deepEqual(box.cut, [{ id: dev.id, name: 'dev', title: 'dev', project: 'Night Street' }]);
+  assert.equal((host.call('status', []) as { totals: { cut: number } }).totals.cut, 1);
+
+  host.call('conclude', [b.project.id]);
+  assert.equal(b.office.store.project(b.project.id)!.status, 'concluded');
+  const gone = host.call('archivePage', []) as { employees: Array<{ name: string; projectEnded: boolean; reportedTo: string }> };
+  assert.ok(gone.employees.length === 3 && gone.employees.every((e) => e.projectEnded));
+  assert.equal(gone.employees.find((e) => e.name === 'dev')!.reportedTo, 'you');
+  assert.throws(() => host.call('restore', [lead.id]), /Restore its manager first/);
+  host.call('restore', [pm.id]);
+  assert.equal(b.office.store.project(b.project.id)!.status, 'active');
+  b.office.close();
+});
+
 test('an employee suggests a hire: the owner sees a card, and takes it up or lets it go', async () => {
   const b = bench();
   const pm = b.office.addEmployee({ projectId: b.project.id, name: 'test-pm', title: 'Project manager', vendor: 'claude', tier: 'manager' });

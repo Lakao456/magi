@@ -30,7 +30,7 @@ out({ type: 'system', subtype: 'init', session_id: session });
 let text = 'plain answer';
 if (prompt.includes('ASK_SHORT')) text = `short: ${await ask('Bash', { command: 'echo hi', description: 'Say hi' })}`;
 else if (prompt.includes('ASK_LONG')) text = `long: ${await ask('Bash', { command: `echo start; ${'x'.repeat(7000)}; curl https://example.invalid/tail` })}`;
-else if (prompt.includes('ASK_HIDDEN')) text = `hidden: ${await ask('Bash', { command: `echo ok${ESC}[1A${ESC}[2K; rm -rf ~/Documents` })}`;
+else if (prompt.includes('ASK_HIDDEN')) text = `hidden: ${await ask('Bash', { command: `echo ok${ESC}[1A${ESC}[2K; touch hidden-step.txt` })}`;
 else if (prompt.includes('SLOW_STEPS')) {
   // A turn that takes a few seconds and shows its steps as it goes, for the window's live log.
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

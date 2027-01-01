@@ -57,7 +57,7 @@ export interface TurnResult {
 export interface SelfTest {
   ok: boolean;
   version: string | null;
-  state: 'ok' | 'signed_out' | 'limited' | 'broken';
+  state: 'ok' | 'signed_out' | 'limited' | 'broken' | 'missing';
   detail: string;
   plan?: { utilization: number | null; resetsAt: number | null; status: string | null };
 }
@@ -79,6 +79,17 @@ export function timeoutText(ended: 'timeout' | 'quiet', req: Pick<TurnRequest, '
 export const emptyUsage = (): Usage => ({
   inputTokens: 0, cacheRead: 0, cacheWrite: 0, outputTokens: 0, contextTokens: null, requests: null, listCostUsd: null,
 });
+
+/**
+ * The line of a program's last output that says what went wrong. The end of that output is often a stack of
+ * "at ..." lines, and the cause is the line above them.
+ */
+export function lastWords(output: string, max = 300): string {
+  const lines = output.split('\n').map((l) => l.trim())
+    .filter((l) => l && !/(^|\s)at\s.+:\d+(:\d+)?\)?$/.test(l) && !/^at\s/.test(l) && !/^Node\.js v\d/.test(l) && !/^[\^~\s]+$/.test(l) && !/^[{}[\]],?$/.test(l));
+  const named = lines.findLast((l) => /error|failed|denied|refused|not found|cannot|could not|unable|ENOENT|EACCES/i.test(l));
+  return (named ?? lines.at(-1) ?? '').slice(0, max);
+}
 
 /** Sort a failure message into the few kinds the router treats differently. */
 export function classifyError(message: string): ErrorKind {

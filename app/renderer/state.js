@@ -99,6 +99,8 @@ export const person = (id) => everyone().find((e) => e.id === id) ?? S.chats.get
 export function toast(text, kind = 'info') {
   let box = document.querySelector('.toasts');
   if (!box) { box = h('div', { class: 'toasts' }); document.body.append(box); }
+  // The same words twice are still one note: it stays a little longer instead of piling up.
+  for (const old of box.children) if (old.textContent === text) old.remove();
   const el = h('div', { class: `toast ${kind}` }, text);
   box.append(el);
   setTimeout(() => el.remove(), kind === 'bad' ? 9000 : 4000);

@@ -3,7 +3,7 @@
 // ChatGPT app, so the self-test below runs at every launch.
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { classifyError, emptyUsage, timeoutText } from './adapter.ts';
+import { classifyError, emptyUsage, lastWords, timeoutText } from './adapter.ts';
 import type { Adapter, SelfTest, TurnRequest, TurnResult } from './adapter.ts';
 import { fromEnv } from '../config.ts';
 import { capture, runProc } from './proc.ts';
@@ -91,15 +91,19 @@ export class CodexAdapter implements Adapter {
     const f = failure as string | null;
     if (!f && text) return { ...base, ok: true, text };
 
-    const message = f ?? (proc.stderr.trim().slice(-600) || `codex returned nothing (exit ${proc.code})`);
-    const kind = f || proc.code !== 0 ? classifyError(message) : 'format';
+    const tail = proc.stderr.trim().slice(-600);
+    const message = f ?? (lastWords(tail) || `codex returned nothing (exit ${proc.code})`);
+    const kind = f || proc.code !== 0 ? classifyError(f ?? (tail || message)) : 'format';
     const sessionLost = !!req.sessionId && !started && /no (such )?(session|thread|rollout|conversation)|not found/i.test(message);
     return { ...base, ok: false, text: '', sessionLost, error: { kind, message } };
   }
 
   async selfTest(): Promise<SelfTest> {
     const v = await capture(BIN, ['--version']);
-    if (v.code !== 0) return { ok: false, version: null, state: 'broken', detail: `codex not found or not runnable: ${v.out.slice(0, 200)}` };
+    if (v.code !== 0) {
+      return /ENOENT/.test(v.out) ? { ok: false, version: null, state: 'missing', detail: 'The codex program was not found on this Mac.' }
+        : { ok: false, version: null, state: 'broken', detail: `codex could not be run: ${lastWords(v.out, 200)}` };
+    }
     const version = v.out.split('\n')[0].trim();
     const model = fromEnv('CODEX_TEST_MODEL') || 'gpt-6-luna';
     let thread = false;
@@ -123,8 +127,9 @@ export class CodexAdapter implements Adapter {
     if (thread && done && text && !f) {
       return { ok: true, version, state: 'ok', detail: `answered "${text.trim().slice(0, 20)}" in ${Math.round(proc.durationMs / 1000)} s (model ${model})` };
     }
-    const message = f ?? (proc.stderr.trim().slice(-300) || `no usable answer (exit ${proc.code})`);
-    const kind = classifyError(message);
+    const tail = proc.stderr.trim().slice(-300);
+    const message = f ?? (lastWords(tail) || `no usable answer (exit ${proc.code})`);
+    const kind = classifyError(f ?? (tail || message));
     const state = kind === 'auth' ? 'signed_out' : kind === 'limit' ? 'limited' : 'broken';
     return { ok: false, version, state, detail: f ? message : `output not as expected: ${message}` };
   }

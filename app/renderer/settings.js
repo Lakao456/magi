@@ -1,8 +1,9 @@
 // @ts-check
 // Settings, as a page of plain rows: the programs the employees run on and their sign-ins, what those programs bring
 // with them, what a new employee starts with, the office's limits, and this Mac.
-import { btn, effortName, fill, h, modelName, permissionName, pickWrap, vendorName } from './dom.js';
-import { S, act, attempt, call, desk, settings, toast } from './state.js';
+import { btn, clip, clock, effortName, fill, h, modelName, permissionName, permissionNote, pickWrap, vendorName } from './dom.js';
+import { orchestratorForm } from './forms.js';
+import { S, act, attempt, call, desk, everyone, settings, toast } from './state.js';
 
 export function settingsView() {
   const body = h('div');
@@ -12,7 +13,7 @@ export function settingsView() {
   /** @type {any} */ let caps = null;
   /** @type {any} */ let mac = null;
   /** @type {any} */ let about = null;
-  let started = false, testing = false, reading = false, asking = false;
+  let started = false, testing = false, reading = false, asking = false, again = false;
 
   const group = (/** @type {string} */ title, /** @type {any[]} */ ...right) => h('div', { class: 'group' }, h('span', null, title), h('span', null, right));
   /** @param {string} name @param {string | [string, string] | null} note @param {any[]} right */
@@ -54,10 +55,15 @@ export function settingsView() {
     await askPrograms();
   }
 
+  /** One small real call to each program. What came of it is said at once, and stays on each row. */
   async function test() {
     testing = true; draw();
-    await attempt(() => call('selfTest'));
+    const r = await attempt(() => call('selfTest'));
     testing = false;
+    if (r) {
+      const said = Object.entries(r).map(([v, t]) => `${vendorName(v)} ${/** @type {any} */ (t).ok ? 'answered' : /** @type {any} */ (t).state === 'missing' ? 'is not installed' : 'did not answer'}`);
+      toast(`${said.join('. ')}.`, Object.values(r).some((t) => !/** @type {any} */ (t).ok && /** @type {any} */ (t).state !== 'missing') ? 'bad' : 'info');
+    }
     act.refresh();
     await askPrograms();
   }
@@ -72,9 +78,13 @@ export function settingsView() {
   function connection(c) {
     const o = c.office;
     const until = o?.until ? ` until ${new Date(o.until).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}` : '';
-    const extra = o?.state === 'limited' ? ` At its plan limit${until}.` : o?.state === 'broken' ? ` Not working${o.detail ? `: ${o.detail}` : ''}.` : '';
-    const text = `${c.detail}.${c.version ? ` ${c.version}.` : ''}${extra}${c.hireable ? '' : ' Not used by employees yet.'}`.replace(/\.\./g, '.');
-    const bad = !c.found || c.signedIn === false || o?.state === 'limited' || o?.state === 'broken' || o?.state === 'signed_out';
+    const extra = !c.found ? '' : o?.state === 'limited' ? ` At its plan limit${until}.` : o?.state === 'broken' ? ` Not working${o.detail ? `: ${clip(o.detail, 200)}` : ''}.`
+      : o?.state === 'ok' && o.checkedAt ? ` Answered a test at ${clock(o.checkedAt)}.` : '';
+    // A program that is not on this Mac is only a problem when someone is meant to run on it.
+    const used = everyone().some((e) => e.vendor === c.key);
+    const absent = !c.found ? (used ? ' Its employees wait until it is installed.' : c.hireable ? ' Nobody runs on it, so nothing is missing. Install it if you want employees on it.' : '') : '';
+    const text = `${c.detail}.${c.version ? ` ${c.version}.` : ''}${extra}${absent}${c.hireable ? '' : ' Not used by employees yet.'}`.replace(/\.\./g, '.');
+    const bad = c.found ? c.signedIn === false || o?.state === 'limited' || o?.state === 'broken' || o?.state === 'signed_out' : used;
     return row(c.name, [text, bad && c.hireable ? 'c-waiting' : ''],
       c.found && btn(c.signedIn ? 'Sign in again…' : 'Sign in…', () => attempt(async () => {
         await desk('connect', c.key);
@@ -109,9 +119,18 @@ export function settingsView() {
     const each = (/** @type {Record<string, number>} */ now, /** @type {string} */ key) => names.flatMap((v) => [
       h('span', { class: 'who-for' }, vendorName(v)), num(now[v], (n) => ({ [key]: { [v]: n } }))]);
     fill(body,
-      group('Connections', btn(testing ? 'Testing…' : 'Test all', test, 'quiet small', { disabled: testing, title: 'One small real call to each, to see that the sign-in still works.' }),
-        btn(asking ? 'Checking…' : 'Check again', askPrograms, 'quiet small', { disabled: asking })),
+      group('Connections', btn(testing ? 'Testing…' : 'Test all', test, 'quiet small', { disabled: testing, title: 'One small real call to each program, to see that it answers. Each call uses a little of that plan.' }),
+        btn(asking ? 'Checking…' : 'Check again', askPrograms, 'quiet small', { disabled: asking, title: 'Ask each program again whether it is installed and signed in. Uses nothing.' })),
       conns ? conns.map(connection) : row('Asking the programs…', null),
+      h('div', { class: 'list-note flat' }, 'Magi uses the programs already on this Mac, with the sign-in each of them keeps itself. "Check again" only asks them. "Test all" sends each one a one-word message, which counts against that plan like any other.'),
+
+      group('Company'),
+      st.orchestrator
+        ? row('Orchestrator', `${st.orchestrator.name}. It sits above the project managers and passes your requests to the right one.`, btn('Open chat', () => act.openChat(st.orchestrator.id), 'quiet'))
+        : row('Orchestrator', 'None. You write to each project manager yourself. An orchestrator is one employee above them who passes your requests on.', btn('Add…', (ev) => orchestratorForm(/** @type {Element} */ (ev.currentTarget)), 'quiet')),
+      row('Shared notes (the vault)', st.anyShared ? 'Folders of notes that projects may read, beside their own folder.' : 'None. A vault is a folder of notes, an Obsidian vault for example, that a project may read beside its own folder.'),
+      h('div', { class: 'list-note' }, (S.status?.projects ?? []).filter((/** @type {any} */ p) => (p.shared ?? []).length > 0).map((/** @type {any} */ p) => h('div', null, `${p.name}: ${p.shared.join(', ')}`)),
+        h('div', null, 'Sharing is set from a terminal, so nothing in this window can widen what employees read: ', h('code', null, 'office share <project> <folder>'), '.')),
 
       group('What your employees can use'),
       capabilities(),
@@ -124,15 +143,18 @@ export function settingsView() {
           row(`${vendorName(v.vendor)} effort`, null, choice(st.efforts.map((/** @type {string} */ x) => [x, effortName(x)]), d.effort, (x) => save({ defaultModels: { [v.vendor]: { effort: x } } }))),
         ];
       }),
-      row('Permission', st.defaultPermission === 'bypass' ? 'Never asks before acting.' : '',
-        choice(st.permissions.map((/** @type {string} */ p) => [p, permissionName(p)]), st.defaultPermission, (p) => save({ defaultPermission: p }))),
+      row('Permission', 'What a new employee may do without asking you.',
+        choice([...st.permissions].reverse().map((/** @type {string} */ p) => [p, permissionName(p)]), st.defaultPermission, (p) => save({ defaultPermission: p }))),
+      h('div', { class: 'list-note' }, [...st.permissions].reverse().map((/** @type {string} */ p) => h('div', { class: p === st.defaultPermission ? 'chosen' : '' }, `${permissionName(p)}: ${permissionNote(p, 'claude')}`)),
+        h('div', null, 'Codex cannot ask you first. Its levels are Bypass permissions, Work inside its folders and Read only, and a new Codex employee starts on Read only when the choice above is Ask before commands.'),
+        h('div', null, 'Each employee can be changed afterwards, from the bottom of its chat.')),
 
       group('Limits'),
       row('Working at once', null, each(st.maxConcurrent, 'maxConcurrent')),
       row('Turns a day', '0 for no limit', each(st.vendorDailyCalls, 'vendorDailyCalls')),
       row('Longest turn', 'minutes', num(st.turnMinutes, (n) => ({ turnMinutes: n }))),
       row('Silence before a turn is cut', 'minutes, 0 for never', num(st.quietMinutes, (n) => ({ quietMinutes: n }))),
-      row('Vault tidy-up', 'every so many days, 0 for never', num(st.vaultRoundDays, (n) => ({ vaultRoundDays: n }))),
+      st.anyShared && row('Vault tidy-up', 'every so many days, 0 for never', num(st.vaultRoundDays, (n) => ({ vaultRoundDays: n }))),
 
       group('This Mac'),
       mac?.can ? row('Open when I log in', 'It waits in the menu bar.', (() => {
@@ -140,7 +162,7 @@ export function settingsView() {
         box.addEventListener('change', async () => { await attempt(() => desk('setLoginItem', box.checked)); mac = await desk('loginItem').catch(() => mac); draw(); });
         return h('label', { class: 'check' }, box);
       })()) : row('Open when I log in', 'Offered by the installed app.'),
-      row('Data folder', st.home, btn('Show in Finder', () => attempt(() => desk('openHome')), 'quiet')),
+      row('Data folder', `${st.home}. Everything Magi keeps is here: the chats, and the folders of projects made without one of their own.`, btn('Show in Finder', () => attempt(() => desk('openHome')), 'quiet')),
       row('Version', about ? `${about.version}${about.commit ? ` (${String(about.commit).slice(0, 7)})` : ''}${about.built ? '' : ', run from its source folder'}` : ''),
 
       group('Chats'),
@@ -157,7 +179,11 @@ export function settingsView() {
 
   return {
     el,
-    update: () => { if (!started) { started = true; draw(); load(); } },
+    // Read once, and again when something else in the window changed what is shown here (a new orchestrator, say).
+    update: () => {
+      if (!started) { started = true; draw(); load(); }
+      else if (!S.settings && !again) { again = true; settings(true).then((next) => { st = next; }, () => {}).then(() => { again = false; draw(); }); }
+    },
     tick: () => {},
     focus: () => {},
   };

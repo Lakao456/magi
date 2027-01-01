@@ -5,7 +5,7 @@
 // The app's main process starts this file with the system's Node and the two talk over the channel they were started
 // with. No port is opened, so nothing else on the machine can reach the office through here. Every call is checked
 // again on this side, and every piece of text that leaves for the screen goes through the same filter the terminal uses.
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { extname, isAbsolute, join } from 'node:path';
 import type { StreamEvent } from './adapters/adapter.ts';
@@ -72,8 +72,21 @@ export function clean<T>(v: T): T {
 
 const dayStart = (now: number) => { const d = new Date(now); d.setHours(0, 0, 0, 0); return d.getTime(); };
 const str = (v: unknown, what: string, max = 400): string => {
-  if (typeof v !== 'string' || !v || v.length > max) throw new Error(`The window sent a ${what} the office cannot use.`);
+  if (typeof v !== 'string') throw new Error(`The window sent a ${what} the office cannot use.`);
+  if (!v.trim()) throw new Error(`Fill in the ${what} first.`);
+  if (v.length > max) throw new Error(`That ${what} is too long: ${max} characters at most.`);
   return v;
+};
+/** The owner is "you" on their own screen. No employee can be called "owner", so the name is theirs alone. */
+const you = (name: string) => (name === USER_NAME ? 'you' : name);
+/** Kinds of file whose first lines the side panel shows as they are. */
+const TEXT = new Set(['.txt', '.md', '.json', '.csv', '.tsv', '.log', '.srt', '.vtt']);
+const PEEK = 6000;
+/** A short name made of whole words of a longer one: "website-redesign-2027" within 20 is "website-redesign". */
+const whole_words = (slug: string, max: number) => {
+  let out = '';
+  for (const w of slug.split('-')) { const next = out ? `${out}-${w}` : w; if (next.length > max) break; out = next; }
+  return out || slug.slice(0, max).replace(/-+$/, '');
 };
 const obj = (v: unknown) => (typeof v === 'object' && v !== null && !Array.isArray(v) ? v : {}) as Record<string, unknown>;
 const whole = (v: unknown, what: string, min: number, max: number): number => {
@@ -90,6 +103,7 @@ export class Host {
   private now: () => number;
   private live = new Map<string, LiveRun>();
   private shown = new Map<string, number>();   // approval id -> when it first went to the window
+  private found: { at: number; value: Record<Vendor, boolean> } | null = null;
   private methods: Record<string, (...args: unknown[]) => unknown>;
 
   constructor(office: Engine, now: () => number = Date.now) {
@@ -101,7 +115,7 @@ export class Host {
       status: () => this.status(),
       chat: (e) => this.chat(id(e)),
       inbox: () => this.inbox(),
-      archivePage: () => this.office.archivePage(),
+      archivePage: () => { const a = this.office.archivePage(); return { ...a, employees: a.employees.map((e) => ({ ...e, reportedTo: you(e.reportedTo) })) }; },
       steps: (run) => this.steps(id(run)),
       markRead: (e) => { this.office.markRead(id(e)); return true; },
       send: (e, text, files) => this.send(id(e), text, files),
@@ -132,6 +146,13 @@ export class Host {
       proposal: (p, action, over) => this.proposal(id(p), action, over),
       remoteEnd: (e) => { this.office.endRemote(id(e)); return true; },
       capabilities: () => this.capabilities(),
+      programs: () => this.programs(),
+      setProject: (p, patch) => this.setProject(id(p), patch),
+      conclude: (p) => { this.office.concludeProject(id(p)); return true; },
+      move: (e, boss) => { this.office.reparent(id(e), boss === null || boss === '' ? null : id(boss)); return true; },
+      orchestrator: (spec) => this.orchestrator(spec),
+      // For the app's main process only: the Finder is opened on a folder the office names, never one the page does.
+      projectFolder: (p) => { const x = this.office.store.project(id(p)); if (!x) throw new Error('No such project.'); return x.folder; },
       // For the app's main process only: it opens the terminal, with the file the office wrote for it.
       remoteStart: (e, mode) => this.office.startRemote(id(e), mode === 'terminal' ? 'terminal' : 'remote').script,
       // For the app's main process only: the window never gets a path to act on, it names an item.
@@ -230,13 +251,14 @@ export class Host {
     const store = this.office.store;
     const last = store.runsOf(e.id, 1)[0] as Run | undefined;
     const out = this.office.remoteOf(e.id);
+    const shared = store.project(e.projectId)?.extraFolders.length ?? 0;
     return {
       /** Its chat is open in a terminal (and, for 'remote', on Remote Control): the office sends it nothing meanwhile. */
       remote: out ? { mode: out.mode, since: out.startedAt, ending: out.askedEnd !== null } : null,
       id: e.id, projectId: e.projectId, name: e.name, title: e.title, description: e.description, vendor: e.vendor, model: e.model,
       effort: e.effort, managerId: e.managerId, manager: e.managerId ? this.office.nameOf(e.managerId) : USER_NAME, tier: e.tier,
       status: e.status, statusNote: e.statusNote, permission: e.permission, profile: e.profile, officeCode: e.officeCode,
-      vaultWrite: e.vaultWrite, archivedAt: e.archivedAt, sessionTurns: e.sessionTurns,
+      vaultWrite: e.vaultWrite && shared > 0 && e.permission !== 'read_only', archivedAt: e.archivedAt, sessionTurns: e.sessionTurns,
       /** A chat carried over from outside that has not had a turn here yet. */
       notOpened: !!e.forkFrom && !e.sessionId && e.status === 'idle',
       queued: store.queuedFor(e.id).filter((m) => !m.passive).length,
@@ -258,6 +280,7 @@ export class Host {
     return {
       home: this.office.home,
       stopped: this.office.stopped(),
+      defaultPermission: this.office.config.defaultPermission,
       vendors: (['claude', 'codex'] as Vendor[]).map((v) => ({ ...store.vendorState(v), callsToday: store.callsSince(since, { vendor: v }),
         dailyCap: this.office.config.vendorDailyCalls[v] })),
       totals: {
@@ -270,7 +293,7 @@ export class Host {
         archived: store.archived().length,
       },
       projects: store.projects().filter((p) => p.status === 'active').map((p) => ({
-        id: p.id, name: p.name, folder: p.folder, brief: p.brief,
+        id: p.id, name: p.name, folder: p.folder, brief: p.brief, shared: p.extraFolders,
         employees: store.employees(p.id).filter((e) => e.status !== 'archived').map((e) => this.row(e, w, since)),
       })),
     };
@@ -334,6 +357,9 @@ export class Host {
       reviews: w.reviews.map((r) => this.reviewView(r)),
       proposals: w.proposals.map((p) => this.proposalView(p)),
       unread: w.unread.map((m) => ({ id: m.id, fromId: m.fromId, from: this.office.nameOf(m.fromId), kind: m.kind, body: m.body.slice(0, 600), createdAt: m.createdAt })),
+      /** Cut off when the office last closed: nothing is wrong with them, and nothing runs until the owner says so. */
+      cut: this.office.store.active().filter((e) => e.status === 'interrupted')
+        .map((e) => ({ id: e.id, name: e.name, title: e.title, project: this.office.store.project(e.projectId)?.name ?? '' })),
     };
   }
 
@@ -349,8 +375,26 @@ export class Host {
       try { const real = realpathSync.native(i.ref); if (statSync(real).isFile()) file = real; } catch { /* not there */ }
     }
     const ext = file ? extname(file).toLowerCase() : '';
+    // A plain text file shows its first lines in the side panel. Read from where the name really leads, like the rest.
+    let peek: string | null = null;
+    if (file && !i.text && TEXT.has(ext)) {
+      try {
+        // Opened without following a link and without waiting, then looked at again: what is read is a plain file,
+        // even if the name was pointed somewhere else (a pipe that never answers, say) since it was checked.
+        const fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+        try {
+          const st = fstatSync(fd);
+          if (st.isFile()) {
+            const buf = Buffer.alloc(Math.min(st.size, PEEK));
+            const n = readSync(fd, buf, 0, buf.length, 0);
+            peek = buf.subarray(0, n).toString('utf8') + (st.size > PEEK ? '\n…' : '');
+          }
+        } finally { closeSync(fd); }
+        if (peek?.includes('\u0000')) peek = null;   // not text after all
+      } catch { /* shown as a file without its text */ }
+    }
     const view = {
-      id: i.id, runId: i.runId, kind: i.kind, title: i.title, ref: i.ref, text: i.text, createdAt: i.createdAt, isFile,
+      id: i.id, runId: i.runId, kind: i.kind, title: i.title, ref: i.ref, text: i.text, peek, createdAt: i.createdAt, isFile,
       present: isFile ? file !== null : true,
       media: file ? (IMAGE.has(ext) ? 'image' : VIDEO.has(ext) ? 'video' : null) : null,
       openable: file !== null && OPENABLE.has(ext),
@@ -399,9 +443,9 @@ export class Host {
     const live = this.live.get(e.id);
     return {
       employee: this.row(e, w, since),
-      project: project ? { id: project.id, name: project.name, folder: project.folder } : null,
+      project: project ? { id: project.id, name: project.name, folder: project.folder, brief: project.brief, shared: project.extraFolders } : null,
       chain,
-      entries: this.moods(e, this.office.chat(id, 200)),
+      entries: this.moods(e, this.office.chat(id, 200)).map((en) => (en.type === 'turn' ? { ...en, sentTo: en.sentTo.map(you) } : { ...en, from: you(en.from), to: you(en.to) })),
       /** Names for the ids that appear in the mail, so the window can say who is above, below or beside. */
       below: e.status === 'archived' ? [] : store.reports(e.id).map((x) => x.id),
       items: store.itemsOf(id).map((i) => this.itemView(i)),
@@ -409,7 +453,7 @@ export class Host {
       guards: w.guards.filter((g) => g.employeeId === id).map((g) => this.guardView(g)),
       reviews: w.reviews.filter((r) => r.requesterId === id).map((r) => this.reviewView(r)),
       proposals: w.proposals.filter((p) => p.employeeId === id).map((p) => this.proposalView(p)),
-      permissions: [...new Set([e.permission, ...LEVELS[e.vendor]])],
+      permissions: [...new Set([...LEVELS[e.vendor], e.permission])].sort((a, b) => PERMISSIONS.indexOf(b) - PERMISSIONS.indexOf(a)),
       live: live ? { runId: live.runId, startedAt: live.startedAt, log: live.log.slice(0, LIVE_MAX) } : null,
       stats: this.stats(e, since),
       models: [...new Set([e.model, ...MODELS[e.vendor], current.model])],
@@ -527,15 +571,25 @@ export class Host {
     const store = this.office.store;
     const name = oneLine(str(s.name, 'project name', 80), 60);
     if (!name) throw new Error('A project needs a name.');
-    const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'project';
+    // "Café Launch" is "cafe-launch": letters keep their base, and the rest becomes a dash.
+    const slug = name.normalize('NFKD').replace(/\p{M}+/gu, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'project';
     const vendor = this.vendor(s.vendor ?? 'claude');
-    const manager = typeof s.manager === 'string' && s.manager.trim() ? s.manager.trim() : `${slug.slice(0, 20).replace(/-+$/, '')}-pm`;
+    const taken = (n: string) => store.active().some((x) => x.name.toLowerCase() === n.toLowerCase());
+    let manager = typeof s.manager === 'string' ? s.manager.trim() : '';
+    if (!manager) {
+      // Made from whole words of the project's name, and numbered if someone already has it.
+      const stem = whole_words(slug, 20);
+      const made = `${/^[a-z]/.test(stem) ? stem : `team-${stem}`.slice(0, 20).replace(/-+$/, '')}-pm`;
+      manager = made;
+      for (let i = 2; taken(manager) && i < 50; i++) manager = `${made.slice(0, 21)}-${i}`;
+    }
     // Checked before anything is made, so a refused name does not leave a project behind with nobody to run it.
     if (store.projects().some((x) => x.name.toLowerCase() === name.toLowerCase())) throw new Error(`There is already a project called ${name}.`);
     if (!EMPLOYEE_NAME.test(manager)) throw new Error(`"${manager}" cannot be used as the manager's name: up to 24 letters, digits, - or _, starting with a letter.`);
-    if (store.active().some((x) => x.name.toLowerCase() === manager.toLowerCase())) throw new Error(`The name ${manager} is taken. Give the manager another.`);
+    if (taken(manager)) throw new Error(`The name ${manager} is taken. Give the manager another.`);
     const model = this.model(s.model);
     const effort = this.effort(s.effort);
+    const permission = this.permission(s.permission, vendor);
     let folder: string;
     if (typeof s.folder === 'string' && s.folder) folder = this.filePath(s.folder);
     else { folder = join(this.office.home, 'teams', slug); mkdirSync(folder, { recursive: true }); }
@@ -544,8 +598,34 @@ export class Host {
     const shared = s.shareVault === false || !chief ? [] : store.project(chief.projectId)?.extraFolders ?? [];
     const project = this.office.createProject({ name, folder, extraFolders: shared, brief: typeof s.brief === 'string' ? s.brief.trim().slice(0, 4000) : '' });
     const t = TEMPLATES.manager;
-    const m = this.office.addEmployee({ projectId: project.id, tier: 'manager', name: manager, title: t.title, description: t.description, vendor, model, effort });
+    // The line about the vault is only for a project that has one.
+    const job = shared.length ? t.description : t.description.replace(/ You also keep this project's knowledge in the owner's vault\.$/, '');
+    const m = this.office.addEmployee({ projectId: project.id, tier: 'manager', name: manager, title: t.title, description: job, vendor, model, effort, permission });
     return { projectId: project.id, managerId: m.id, folder: project.folder };
+  }
+
+  /** A project's name and brief, from the window. Its folder and what it shares are not changed from here. */
+  private setProject(id: string, patch: unknown) {
+    const p = obj(patch);
+    const next: { name?: string; brief?: string } = {};
+    if (p.name !== undefined) next.name = oneLine(str(p.name, 'project name', 80), 60);
+    if (p.brief !== undefined) next.brief = typeof p.brief === 'string' ? p.brief.trim().slice(0, 4000) : '';
+    const done = this.office.updateProject(id, next);
+    return { id: done.id, name: done.name, brief: done.brief };
+  }
+
+  /** An orchestrator, seated above the project managers. Its own small project folder is made inside the office. */
+  private orchestrator(spec: unknown) {
+    const s = obj(spec);
+    const vendor = this.vendor(s.vendor ?? 'claude');
+    const folder = join(this.office.home, 'teams', 'company');
+    mkdirSync(folder, { recursive: true });
+    const t = TEMPLATES.orchestrator;
+    const e = this.office.addOrchestrator({
+      name: str(s.name, 'name', 40), title: t.title, description: t.description.replace(/ You also keep the owner's vault in order across projects\.$/, ''),
+      vendor, model: this.model(s.model), effort: this.effort(s.effort), permission: this.permission(s.permission, vendor),
+    }, folder);
+    return { id: e.id, name: e.name };
   }
 
   /** The owner's answer to a suggestion to hire: take it up (as suggested, or with changes), or let it go. */
@@ -591,6 +671,11 @@ export class Host {
         .map(([key, t]) => ({ key, title: t.title, job: t.description, model: t.model ?? null, permission: t.permission ?? null, vaultWrite: t.vaultWrite === true })),
       projects: store.projects().filter((p) => p.status === 'active').map((p) => ({ id: p.id, name: p.name })),
       hasOrchestrator: store.active().some((e) => e.tier === 'orchestrator'),
+      orchestrator: (() => { const c = store.active().find((e) => e.tier === 'orchestrator'); return c ? { id: c.id, name: c.name } : null; })(),
+      /** The folders a new project is given to read: those of the orchestrator's own project. */
+      vault: (() => { const c = store.active().find((e) => e.tier === 'orchestrator'); return c ? store.project(c.projectId)?.extraFolders ?? [] : []; })(),
+      /** Whether any project shares a folder at all: the vault settings mean nothing without one. */
+      anyShared: store.projects().some((p) => p.status === 'active' && p.extraFolders.length > 0),
     };
   }
 
@@ -619,7 +704,7 @@ export class Host {
       for (const k of VENDORS) if (m[k] !== undefined) out[k] = whole(m[k], what, min, max);
       return out;
     };
-    if (p.maxConcurrent !== undefined) next.maxConcurrent = perVendor(p.maxConcurrent, 'Turns at the same time', 1, 8, c.maxConcurrent);
+    if (p.maxConcurrent !== undefined) next.maxConcurrent = perVendor(p.maxConcurrent, 'Working at once', 1, 8, c.maxConcurrent);
     if (p.vendorDailyCalls !== undefined) next.vendorDailyCalls = perVendor(p.vendorDailyCalls, 'Turns a day', 0, 100_000, c.vendorDailyCalls);
     if (p.turnMinutes !== undefined) next.callTimeoutMs = whole(p.turnMinutes, 'The longest a turn may run, in minutes,', 5, 1440) * 60_000;
     if (p.quietMinutes !== undefined) next.quietTimeoutMs = whole(p.quietMinutes, 'Minutes of silence before a turn is cut', 0, 720) * 60_000;
@@ -643,7 +728,7 @@ export class Host {
       try {
         const j = JSON.parse(s.out.slice(s.out.indexOf('{'), s.out.lastIndexOf('}') + 1)) as Record<string, unknown>;
         const plan = typeof j.subscriptionType === 'string' && /^[a-z0-9 _-]{1,20}$/i.test(j.subscriptionType) ? `${j.subscriptionType[0].toUpperCase()}${j.subscriptionType.slice(1)} plan` : '';
-        return { found: true, version: v, signedIn: j.loggedIn === true, detail: j.loggedIn === true ? (plan || 'Signed in') : 'Not signed in' };
+        return { found: true, version: v, signedIn: j.loggedIn === true, detail: j.loggedIn === true ? (plan ? `Signed in, ${plan}` : 'Signed in') : 'Not signed in' };
       } catch { return { found: true, version: v, signedIn: null, detail: 'Its sign-in could not be read. Use Test.' }; }
     };
     const codex = async () => {
@@ -666,6 +751,22 @@ export class Host {
       { key: 'codex', name: 'Codex', maker: 'OpenAI (ChatGPT)', program: 'codex', hireable: true, ...b, office: officeView('codex') },
       { key: 'antigravity', name: 'Antigravity', maker: 'Google (Gemini)', program: 'agy', hireable: false, ...g, office: null },
     ];
+  }
+
+  /**
+   * Whether each program is on this machine at all, for the forms that hire. Asked of the program (its version), and
+   * kept for a minute. A program that was missing and is there now is tested again, so its employees stop waiting.
+   */
+  private async programs() {
+    if (!this.found || this.now() - this.found.at > 60_000) {
+      const has = async (bin: string) => (await capture(bin, ['--version']).catch(() => ({ code: 1 }))).code === 0;
+      const [claude, codex] = await Promise.all([has(PROGRAM.claude), has(PROGRAM.codex)]);
+      this.found = { at: this.now(), value: { claude, codex } };
+      for (const v of VENDORS) {
+        if (this.found.value[v] && this.office.store.vendorState(v).state === 'missing') void this.office.selfTest(v).catch(() => {});
+      }
+    }
+    return this.found.value;
   }
 
   /**

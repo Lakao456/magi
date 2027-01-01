@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Employee, Permission } from '../types.ts';
-import { classifyError, emptyUsage, timeoutText } from './adapter.ts';
+import { classifyError, emptyUsage, lastWords, timeoutText } from './adapter.ts';
 import { fromEnv } from '../config.ts';
 import type { Adapter, SelfTest, TurnRequest, TurnResult } from './adapter.ts';
 import { capture, runProc } from './proc.ts';
@@ -198,9 +198,11 @@ export class ClaudeAdapter implements Adapter {
     if (r && !r.is_error && r.subtype === 'success') {
       return { ...base, ok: true, text: String(r.result ?? '') };
     }
-    const message = String(r?.result || r?.subtype || proc.stderr.trim().slice(-600) || `claude ended with no result (exit ${proc.code})`);
+    // What went wrong is sorted by everything the program said last; what the owner is shown is the line that names it.
+    const tail = proc.stderr.trim().slice(-600);
+    const message = String(r?.result || r?.subtype || lastWords(tail) || `claude ended with no result (exit ${proc.code})`);
     const limited = plan?.status && plan.status !== 'allowed' && plan.status !== 'allowed_warning';
-    const kind = limited ? 'limit' : r ? classifyError(message) : proc.code === 0 ? 'format' : classifyError(message);
+    const kind = limited ? 'limit' : r ? classifyError(message) : proc.code === 0 ? 'format' : classifyError(tail || message);
     const sessionLost = !!req.sessionId && /no conversation found|session.*(not found|does not exist)/i.test(message + proc.stderr);
     return {
       ...base, ok: false, text: '', sessionLost,
@@ -210,7 +212,10 @@ export class ClaudeAdapter implements Adapter {
 
   async selfTest(): Promise<SelfTest> {
     const v = await capture(BIN, ['--version']);
-    if (v.code !== 0) return { ok: false, version: null, state: 'broken', detail: `claude not found or not runnable: ${v.out.slice(0, 200)}` };
+    if (v.code !== 0) {
+      return /ENOENT/.test(v.out) ? { ok: false, version: null, state: 'missing', detail: 'The claude program was not found on this Mac.' }
+        : { ok: false, version: null, state: 'broken', detail: `claude could not be run: ${lastWords(v.out, 200)}` };
+    }
     const version = v.out.split('\n')[0].trim();
     let init = false;
     let result: Json | null = null;
@@ -235,8 +240,9 @@ export class ClaudeAdapter implements Adapter {
     if (r && !r.is_error && init && typeof r.result === 'string' && r.usage && typeof r.session_id === 'string') {
       return { ok: true, version, state: 'ok', detail: `answered "${r.result.trim().slice(0, 20)}" in ${Math.round(proc.durationMs / 1000)} s`, plan };
     }
-    const message = String(r?.result || proc.stderr.trim().slice(-300) || `no usable answer (exit ${proc.code})`);
-    const kind = classifyError(message);
+    const tail = proc.stderr.trim().slice(-300);
+    const message = String(r?.result || lastWords(tail) || `no usable answer (exit ${proc.code})`);
+    const kind = classifyError(r?.result ? message : tail || message);
     const state = kind === 'auth' ? 'signed_out' : kind === 'limit' ? 'limited' : 'broken';
     return { ok: false, version, state, detail: r && init ? message : `output not as expected: ${message}`, plan };
   }

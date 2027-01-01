@@ -1,7 +1,7 @@
 // @ts-check
 // One employee's chat: who it is, the mail in and out, each turn with what it did, what waits for your answer,
 // and the box you write in. Rows are flat: a name, a time, the words. Only what needs your answer is a card.
-import { btn, clip, clock, count, effortName, fill, h, ibtn, icon, modelName, permissionName, pickWrap, rich, span, vendorName, when } from './dom.js';
+import { btn, clip, clock, count, effortName, fill, h, ibtn, icon, modelName, permissionName, permissionNote, pickWrap, rich, span, tokens, vendorName, when } from './dom.js';
 import { hireForm, menu, renameForm } from './forms.js';
 import { S, act, attempt, call, desk, person, toast } from './state.js';
 
@@ -303,6 +303,7 @@ export function chatView(id) {
       btn('Take back', () => attempt(() => call('remoteEnd', id)), '', { disabled: e.remote.ending }));
     }
     note.textContent = e.remote ? '' : e.statusNote ?? '';
+    note.title = e.remote ? '' : e.statusNote ?? '';
     note.hidden = !!e.remote || !e.statusNote;
     input.placeholder = `Message ${e.name}`;
     composer.hidden = gone;
@@ -321,8 +322,9 @@ export function chatView(id) {
         chat.efforts.map((/** @type {string} */ x) => h('option', { value: x, selected: x === e.effort }, `${effortName(x)} effort`)));
     }
     if (document.activeElement !== permission) {
-      fill(permission, chat.permissions.map((/** @type {string} */ p) => h('option', { value: p, selected: p === e.permission }, permissionName(p))));
+      fill(permission, chat.permissions.map((/** @type {string} */ p) => h('option', { value: p, selected: p === e.permission, title: permissionNote(p, e.vendor) }, permissionName(p, e.vendor))));
     }
+    permission.title = `What it may do without asking. Now: ${permissionNote(e.permission, e.vendor)}`;
   }
 
   /** Why a queued message has not started, when the reason is known. */
@@ -335,6 +337,7 @@ export function chatView(id) {
     if (e?.status === 'blocked' || e?.status === 'interrupted') return 'waiting: it needs a Resume first';
     if (v?.state === 'signed_out') return 'waiting: the sign-in needs fixing first';
     if (v?.state === 'limited') return 'waiting: the plan limit has been reached';
+    if (v?.state === 'missing') return `waiting: ${vendorName(v.vendor)} is not installed on this Mac`;
     if (v?.state === 'broken') return 'waiting: the program behind this employee is not working';
     return 'waiting its turn';
   }
@@ -342,7 +345,7 @@ export function chatView(id) {
   function fate(m) {
     const bad = m.state === 'failed' || m.state === 'dropped';
     const text = m.state === 'queued' ? queuedWhy() : m.state === 'held' ? 'on hold: it waits for your decision' : m.state === 'failed' ? 'could not be delivered'
-      : m.state === 'dropped' ? `not delivered${m.note ? `: ${m.note}` : ''}` : m.note ?? '';
+      : m.state === 'dropped' ? `not delivered${m.note ? `: ${String(m.note).replace(/^not delivered:\s*/i, '')}` : ''}` : m.note ?? '';
     return { text, bad };
   }
   /** @param {any} m */
@@ -399,12 +402,12 @@ export function chatView(id) {
     const log = logs.get(r.id);
     const line = h('button', { class: `line ${open ? 'open' : ''} ${tone}`, type: 'button', title: open ? 'Hide the steps' : 'Show the steps', onclick: () => toggleLog(r.id) }, icon('right', 12), h('span', null, words));
     const rows = (log ?? []).filter((x) => x.kind === 'step');
-    const nums = u ? `Read ${count(u.inputTokens + u.cacheWrite)}${u.cacheRead ? `, reused ${count(u.cacheRead)}` : ''}, wrote ${count(u.outputTokens)} tokens.` : '';
+    const nums = u ? `Read ${count(u.inputTokens + u.cacheWrite)}${u.cacheRead ? `, reused ${count(u.cacheRead)}` : ''}, wrote ${tokens(u.outputTokens)}.` : '';
     const steps = open && h('div', { class: 'steps' },
       !ok && r.error && h('div', { class: 'sum' }, r.error),
       log === null ? 'Reading…' : rows.length ? rows.map(stepRow)
         : h('div', { class: 'sum' }, log && log.length ? 'It used no tools in this turn: it read the message and answered.' : 'No steps were recorded for this turn.'),
-      nums && h('div', { class: 'sum' }, nums));
+      nums && h('div', { class: 'sum', title: 'Tokens are the pieces of text the model reads and writes: about four letters each. Reused ones were read again from this chat’s memory, which counts for far less of your plan.' }, nums));
     // The one card: only for the latest turn, and only when nothing else on screen already asks the same question.
     const waits = e.status === 'blocked' || e.status === 'interrupted' || e.status === 'paused';
     const card = latest && !ok && (en.mood === 'stopped' || en.mood === 'resume') && !chat.guards.some((/** @type {any} */ g) => g.kind === 'blocked') && (waits || r.errorKind === 'auth')

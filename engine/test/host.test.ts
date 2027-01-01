@@ -182,7 +182,8 @@ test('the window may ask only for what is on its list, and never hand out the ri
   assert.throws(() => host.call('set', [dev.id, { model: 'opus --dangerously-skip-permissions' }]), /not a model name/);
   assert.throws(() => host.call('set', [dev.id, { effort: 'maximum' }]), /not an effort level/);
   assert.throws(() => host.call('send', [dev.id, 'Look at this.', ['/nowhere/at/all.png']]), /not there/);
-  assert.throws(() => host.call('send', [dev.id, '', []]), /cannot use/);
+  assert.throws(() => host.call('send', [dev.id, '', []]), /Fill in the message first/);
+  assert.throws(() => host.call('send', [dev.id, 7, []]), /cannot use/);
   assert.throws(() => host.call('chat', [{ id: dev.id }]), /cannot use/);
   assert.throws(() => host.call('guard', ['grd_x', 'delete']), /allow or stop/);
 

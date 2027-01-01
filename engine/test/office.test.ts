@@ -1,6 +1,6 @@
 // The office, end to end, with stand-in employees. No model is called and nothing costs anything.
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { Engine } from '../src/engine.ts';
@@ -461,4 +461,71 @@ test('Codex-style running totals are turned into per-turn numbers', async () => 
   assert.deepEqual([first.inputTokens, first.cacheRead, first.outputTokens], [100, 50, 10]);
   assert.deepEqual([second.inputTokens, second.cacheRead, second.outputTokens], [80, 70, 15]);
   assert.equal(second.sessionTotal!.inputTokens, 180);
+});
+
+test('someone restored gets back whoever worked under them, unless they were moved since', () => {
+  const b = bench();
+  const lead = b.hire('lead', 'claude');
+  const mid = b.hire('mid', 'claude', lead);
+  const other = b.hire('other', 'claude', lead);
+  const low = b.hire('low', 'codex', mid);
+  const kept = b.hire('kept', 'codex', mid);
+  const under = () => [low, kept].map((x) => b.office.store.employee(x.id)!.managerId);
+  b.office.archive(mid.id);
+  assert.deepEqual(under(), [lead.id, lead.id]);
+  b.office.reparent(kept.id, other.id);   // moved on purpose while mid was away: that stands
+  assert.throws(() => b.office.reparent(mid.id, other.id), /has left/);
+  b.office.restore(mid.id);
+  assert.deepEqual(under(), [mid.id, other.id]);
+  // Nothing is remembered past the restore: letting mid go again and bringing it back seats only who is under it now.
+  b.office.archive(mid.id);
+  b.office.restore(mid.id);
+  assert.deepEqual(under(), [mid.id, other.id]);
+  b.office.close();
+});
+
+test('a program that is not on this machine: its employees wait, and the others carry on', async () => {
+  const b = bench();
+  const a = b.hire('a', 'claude');
+  const x = b.hire('x', 'codex');
+  b.codex.health = { ok: false, version: null, state: 'missing', detail: 'The codex program was not found on this Mac.' };
+  await b.office.selfTest();
+  assert.equal(b.office.store.vendorState('codex').state, 'missing');
+  b.office.send(a.id, 'go');
+  const m = b.office.send(x.id, 'go');
+  await b.office.idle();
+  assert.deepEqual([b.turns.a, b.turns.x ?? 0, b.office.store.message(m.id)!.state], [1, 0, 'queued']);
+  b.codex.health = { ok: true, version: 'fake 1.0', state: 'ok', detail: 'fake' };
+  await b.office.selfTest('codex');
+  await b.office.idle();
+  assert.deepEqual([b.turns.x, b.office.store.message(m.id)!.state], [1, 'handled']);
+  b.office.close();
+});
+
+test('a project is given one more folder to read, and it is taken away again', () => {
+  const b = bench();
+  const notes = join(b.home, 'notes');
+  mkdirSync(notes);
+  assert.deepEqual(b.office.shareFolder(b.project.id, notes).extraFolders, [realpathSync(notes)]);
+  assert.equal(b.office.shareFolder(b.project.id, notes).extraFolders.length, 1, 'the same folder twice is one folder');
+  assert.throws(() => b.office.shareFolder(b.project.id, join(b.home, 'nowhere')), /existing folder/);
+  assert.deepEqual(b.office.shareFolder(b.project.id, notes, false).extraFolders, []);
+  assert.throws(() => b.office.shareFolder(b.project.id, notes, false), /does not share/);
+  b.office.close();
+});
+
+test('a change made from a terminal is noticed by the window that runs the office', () => {
+  const b = bench();
+  const a = b.hire('a', 'claude');
+  const seen: string[] = [];
+  b.office.on('event', (ev: { type: string }) => seen.push(ev.type));
+  b.office.tick();
+  b.office.tick();
+  assert.ok(!seen.includes('outside'), 'its own changes are not news to it');
+  const other = b.client();
+  other.send(a.id, 'queued from a terminal');
+  other.close();
+  b.office.tick();
+  assert.ok(seen.includes('outside'));
+  b.office.close();
 });

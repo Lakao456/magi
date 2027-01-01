@@ -191,7 +191,8 @@ export interface Proposal {
 
 export interface VendorState {
   vendor: Vendor;
-  state: 'unknown' | 'ok' | 'signed_out' | 'limited' | 'broken';
+  /** 'missing': the program is not installed on this machine. 'broken': it is there and does not work. */
+  state: 'unknown' | 'ok' | 'signed_out' | 'limited' | 'broken' | 'missing';
   detail: string | null;
   until: number | null;       // for 'limited': when the plan resets
   version: string | null;

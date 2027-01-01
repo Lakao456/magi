@@ -109,7 +109,7 @@ office.close();
 // ------------------------------------------------------------------ the window, walked through its screens
 
 const bin = join(root, 'claude-stand-in');
-writeFileSync(bin, `#!/bin/sh\nexec "${process.execPath}" "${here('../../engine/test/fake-claude.mjs')}" "$@"\n`);
+writeFileSync(bin, `#!/bin/sh\nexec "${process.execPath}" "${here('./stand-in-claude.mjs')}" "$@"\n`);
 chmodSync(bin, 0o755);
 const open = (id: string) => `__office.act.openChat(${JSON.stringify(id)}); 0`;
 /** What the buttons of the permission cards say, and whether each can be pressed. */

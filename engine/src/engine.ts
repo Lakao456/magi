@@ -105,8 +105,9 @@ export function approvalSummary(a: Pick<Approval, 'tool' | 'input'>): string {
   const i = a.input as Record<string, unknown>;
   const main = i.command ?? i.file_path ?? i.path ?? i.url ?? i.pattern;
   const s = visible(oneLine(typeof main === 'string' ? main : JSON.stringify(i), 100_000));
-  const more = s.length > 160 || (typeof main === 'string' && Object.keys(i).length > 1);
-  return `${visible(oneLine(a.tool, 120))}: ${s.slice(0, 160)}${more ? ' … (not all of it: see the full request)' : ''}`;
+  const rest = typeof main === 'string' ? Object.keys(i).length - 1 : 0;
+  const more = s.length > 160 ? ' … (cut here: the request itself has all of it)' : rest > 0 ? ` (and ${rest} more ${rest === 1 ? 'field' : 'fields'} in the request)` : '';
+  return `${visible(oneLine(a.tool, 120))}: ${s.slice(0, 160)}${more}`;
 }
 
 const inside = (child: string, parent: string) => child === parent || child.startsWith(parent.endsWith(sep) ? parent : parent + sep);
@@ -138,6 +139,7 @@ export class Engine extends EventEmitter {
   readonly store: Store;
   readonly config: Config;
   readonly role: 'owner' | 'client';
+  private dataVersion = -1;
   private adapters: Partial<Record<Vendor, Adapter>>;
   private now: () => number;
   private toolServer: string;
@@ -478,6 +480,80 @@ export class Engine extends EventEmitter {
     return project;
   }
 
+  /** A project's name and brief. Its folder never changes: conversations and fences are tied to it. */
+  updateProject(id: string, patch: { name?: string; brief?: string }): Project {
+    const p = this.need(this.store.project(id), 'project');
+    const next: Partial<Project> = {};
+    const name = patch.name?.trim();
+    if (name !== undefined && name !== p.name) {
+      if (!name) throw new Error('A project needs a name.');
+      if (this.store.projects().some((x) => x.id !== id && x.name.toLowerCase() === name.toLowerCase())) throw new Error(`There is already a project called ${name}.`);
+      next.name = name;
+    }
+    if (patch.brief !== undefined && patch.brief !== p.brief) next.brief = patch.brief;
+    if (!Object.keys(next).length) return p;
+    this.store.update('projects', id, next);
+    if (next.name) for (const e of this.store.employees(id)) this.tellIfInSession(e.id, `Office update: this project is now called ${next.name} (it was ${p.name}). Nothing else has changed.`);
+    this.emitEvent({ type: 'project', project: this.store.project(id) });
+    return this.store.project(id)!;
+  }
+
+  /**
+   * Let a project read one more folder (a vault of notes, say), or stop sharing one. Reading is for everyone on the
+   * project; writing there is each employee's own vault right.
+   */
+  shareFolder(projectId: string, folder: string, on = true): Project {
+    const p = this.need(this.store.project(projectId), 'project');
+    if (p.status === 'concluded') throw new Error(`${p.name} has concluded.`);
+    let real = folder;
+    let list: string[];
+    if (on) {
+      real = this.realFolder(folder, 'A shared folder', true);
+      this.checkFolder(real, 'A shared folder');
+      if (p.extraFolders.includes(real)) return p;
+      list = [...p.extraFolders, real];
+    } else {
+      try { real = realpathSync.native(folder); } catch { /* gone from disk: the name as it was given */ }
+      list = p.extraFolders.filter((d) => d !== real && d !== folder);
+      if (list.length === p.extraFolders.length) throw new Error(`${p.name} does not share ${folder}.`);
+    }
+    this.store.update('projects', p.id, { extraFolders: list });
+    for (const e of this.store.employees(p.id)) {
+      this.tellIfInSession(e.id, on ? `Office update: this project may now read ${real} (${e.vaultWrite ? 'you may edit there' : 'read only for you'}).`
+        : `Office update: ${real} is no longer shared with this project. Do not use it.`);
+    }
+    this.emitEvent({ type: 'project', project: this.store.project(p.id) });
+    return this.store.project(p.id)!;
+  }
+
+  /**
+   * Seat an orchestrator above the project managers. It sits in a small project of its own (`folder` holds its
+   * notes), and every manager who reported straight to the owner reports to it from now on.
+   */
+  addOrchestrator(n: Omit<NewEmployee, 'projectId' | 'tier' | 'managerId'>, folder: string): Employee {
+    const everyone = this.store.active();
+    const chief = everyone.find((x) => x.tier === 'orchestrator');
+    if (chief) throw new Error(`The company already has an orchestrator: ${chief.name}.`);
+    // Checked before anything is made, so a refused name does not leave an empty project behind.
+    if (!NAME.test(n.name) || RESERVED.has(n.name.toLowerCase())) throw new Error(`"${n.name}" cannot be used as a name: up to 24 letters, digits, - or _, starting with a letter.`);
+    if (everyone.some((x) => x.name.toLowerCase() === n.name.toLowerCase())) throw new Error(`The name ${n.name} is taken. Give the orchestrator another.`);
+    const all = this.store.projects();
+    let seat = all.find((p) => p.status === 'active' && p.name.toLowerCase() === 'company' && this.store.employees(p.id).every((e) => e.status === 'archived'));
+    if (!seat) {
+      let name = 'Company';
+      for (let i = 2; all.some((p) => p.name.toLowerCase() === name.toLowerCase()); i++) name = `Company ${i}`;
+      seat = this.createProject({ name, folder, brief: 'Where the orchestrator sits. Its notes on the whole company live here.' });
+    }
+    const e = this.addEmployee({ ...n, projectId: seat.id, tier: 'orchestrator' });
+    for (const m of this.store.active()) {
+      if (m.tier !== 'manager' || m.managerId) continue;
+      this.setEmployee(m.id, { managerId: e.id });
+      const now = this.store.employee(m.id)!;
+      this.tellIfInSession(m.id, `Office update: the company now has an orchestrator, ${e.name} (${e.title}), and you report to it. The owner may still write to you directly. You may message only: ${this.allowedFor(now).map((a) => a.name).join(', ')}.`);
+    }
+    return e;
+  }
+
   /** The one true spelling of a folder: absolute, existing, links resolved, no trailing slash. */
   private realFolder(path: string, what: string, fenced = false): string {
     if (!isAbsolute(path) || !existsSync(path) || !statSync(path).isDirectory()) throw new Error(`${what} must be an existing folder, given as an absolute path: ${path}`);
@@ -713,6 +789,8 @@ export class Engine extends EventEmitter {
   reparent(id: string, managerId: string | null) {
     const e = this.need(this.store.employee(id), 'employee');
     if (e.tier !== 'worker') throw new Error(`${e.name} is ${e.tier === 'manager' ? 'a project manager' : 'the orchestrator'}; its place in the company is fixed.`);
+    if (e.status === 'archived') throw new Error(`${e.name} has left. Restore them first.`);
+    if ((e.managerId ?? null) === (managerId ?? null)) return e;
     if (managerId) {
       const boss = this.need(this.store.employee(managerId), 'manager');
       if (boss.projectId !== e.projectId || boss.status === 'archived') throw new Error('The manager must be a current employee of the same project.');
@@ -740,7 +818,12 @@ export class Engine extends EventEmitter {
     if (e.tier === 'orchestrator') throw new Error(`${e.name} is the orchestrator and stays for the life of the company.`);
     if (e.tier === 'manager' && !concluding) throw new Error(`${e.name} manages ${this.store.project(e.projectId)?.name} and stays until that project concludes. Conclude the project to let them go.`);
     if (this.remoteOf(id)) throw new Error(`${e.name}'s chat is open in a terminal. Take it back first.`);
-    if (!concluding) for (const r of this.store.reports(id)) this.reparent(r.id, e.managerId);
+    if (!concluding) {
+      // Whoever works under them moves up one level. Who they were is kept, so a restore can seat them back.
+      const under = this.store.reports(id);
+      this.store.setMeta(`reports:${id}`, JSON.stringify(under.map((r) => r.id)));
+      for (const r of under) this.reparent(r.id, e.managerId);
+    }
     const l = this.live.get(id);
     if (l) { l.reason = 'archive'; l.abort.abort(); }
     for (const m of this.store.queuedFor(id)) this.store.setMessage(m.id, { state: 'dropped', note: `Not delivered: ${e.name} has left.` });
@@ -781,6 +864,15 @@ export class Engine extends EventEmitter {
     this.setEmployee(id, { status: 'idle', statusNote: null, archivedAt: null, name, managerId, failStreak: 0 });
     const back = this.store.employee(id)!;
     this.tellNeighbours(back, `Office update: ${back.name} (${back.title}) is back and reports to ${managerId ? this.nameOf(managerId) : USER_NAME}. You may message them.`);
+    // Whoever worked under them when they left comes back under them, unless they were moved somewhere else since.
+    let were: unknown = [];
+    try { were = JSON.parse(this.store.meta(`reports:${id}`) || '[]'); } catch { /* nobody on record */ }
+    for (const rid of Array.isArray(were) ? were : []) {
+      const r = typeof rid === 'string' ? this.store.employee(rid) : undefined;
+      if (!r || r.status === 'archived' || r.projectId !== back.projectId || (r.managerId ?? null) !== (e.managerId ?? null)) continue;
+      try { this.reparent(r.id, back.id); } catch { /* it stays where it is */ }
+    }
+    this.store.setMeta(`reports:${id}`, '[]');
     return back;
   }
 
@@ -793,6 +885,8 @@ export class Engine extends EventEmitter {
         return {
           ...e, project: this.store.project(e.projectId)?.name ?? '?', reportedTo: e.managerId ? this.nameOf(e.managerId) : USER_NAME,
           turns: runs.length, lastActiveAt: runs.at(-1)?.startedAt ?? null, lastWords: last?.text ?? null,
+          /** Its project is over: only the manager's return opens it again. */
+          projectEnded: this.store.project(e.projectId)?.status === 'concluded',
         };
       }),
       projects: this.store.projects().filter((p) => p.status === 'concluded'),
@@ -967,7 +1061,7 @@ export class Engine extends EventEmitter {
       }
     } else if (g.kind === 'budget') {
       if (action === 'allow') this.store.addAllowance(`budget:${g.pairKey}`, 10);
-      else if (g.employeeId) this.setEmployee(g.employeeId, { status: 'paused', statusNote: 'Paused by the owner at its daily limit.' });
+      else if (g.employeeId) this.setEmployee(g.employeeId, { status: 'paused', statusNote: 'Paused by you at its daily limit.' });
       else keepOpen = true;   // a project or vendor limit simply holds until tomorrow
     } else if (g.kind === 'failed_delivery') {
       const failed = this.store.rows<Message>("SELECT * FROM messages WHERE guard_id = ? AND state = 'failed' ORDER BY seq", g.id);
@@ -978,7 +1072,7 @@ export class Engine extends EventEmitter {
       if (action === 'allow' && g.employeeId) this.retryAt.delete(g.employeeId);   // the fail streak stands: one more failure may block it
     } else if (g.kind === 'blocked' && g.employeeId) {
       if (action === 'allow') this.resumeEmployee(g.employeeId);
-      else this.setEmployee(g.employeeId, { status: 'paused', statusNote: 'Left paused by the owner.' });
+      else this.setEmployee(g.employeeId, { status: 'paused', statusNote: 'Left paused by you.' });
     }
 
     if (!keepOpen) this.store.update('guards', g.id, { state: 'resolved', resolution: action });
@@ -996,7 +1090,7 @@ export class Engine extends EventEmitter {
     const l = this.live.get(id);
     if (l) { l.reason = 'owner'; l.abort.abort(); }
     // A client cannot reach the process; the owner sees the status on its next tick and cuts the turn.
-    if (e.status !== 'archived') this.setEmployee(id, { status: 'paused', statusNote: 'Stopped by the owner. Its mail is back in the queue.' });
+    if (e.status !== 'archived') this.setEmployee(id, { status: 'paused', statusNote: 'Stopped by you. Its mail is back in the queue.' });
   }
 
   /** Let the running turn finish, then take no more mail until resumed. */
@@ -1004,7 +1098,7 @@ export class Engine extends EventEmitter {
     const e = this.need(this.store.employee(id), 'employee');
     if (this.remoteOf(id)) return;
     if (this.live.has(id)) this.pauseAfter.add(id);
-    else if (e.status !== 'archived') this.setEmployee(id, { status: 'paused', statusNote: 'Paused by the owner.' });
+    else if (e.status !== 'archived') this.setEmployee(id, { status: 'paused', statusNote: 'Paused by you.' });
   }
 
   resumeEmployee(id: string) {
@@ -1183,10 +1277,21 @@ export class Engine extends EventEmitter {
 
   private kick() { if (this.timer && !this.dead) setImmediate(() => { if (!this.dead) this.tick(); }); }
 
+  /** Whether another program (a terminal command) has changed the office's records since the last look. */
+  private outside() {
+    try {
+      const v = Number((this.store.db.prepare('PRAGMA data_version').get() as { data_version?: number } | undefined)?.data_version ?? -1);
+      const changed = this.dataVersion !== -1 && v !== this.dataVersion;
+      this.dataVersion = v;
+      if (changed) this.emitEvent({ type: 'outside' });
+    } catch { /* a convenience only: the window also asks again by itself */ }
+  }
+
   /** Start every turn that may start now. Safe to call as often as you like. */
   tick(): { started: number; waitMs: number | null } {
     if (this.dead || this.role !== 'owner') return { started: 0, waitMs: null };
     const now = this.now();
+    this.outside();
     this.sweep(now);
     this.sweepApprovals(now);
     this.sweepRemote(now);
@@ -1212,7 +1317,7 @@ export class Engine extends EventEmitter {
       if (!this.adapters[e.vendor]) continue;
       if (!this.store.queuedFor(id).some((m) => !m.passive)) continue;
       const vs = this.store.vendorState(e.vendor).state;
-      if (vs === 'signed_out' || vs === 'limited' || vs === 'broken') continue;
+      if (vs === 'signed_out' || vs === 'limited' || vs === 'broken' || vs === 'missing') continue;
       if ((busy[e.vendor] ?? 0) >= this.config.maxConcurrent[e.vendor]) continue;
       const at = this.retryAt.get(id);
       if (at && at > now) { waitMs = Math.min(waitMs ?? Infinity, at - now); continue; }
@@ -1413,7 +1518,7 @@ export class Engine extends EventEmitter {
       const paused = pausedMeanwhile && patch.status !== 'blocked';
       this.setEmployee(e.id, {
         status: 'idle', statusNote: null, ...patch,
-        ...(paused ? { status: 'paused' as EmployeeStatus, statusNote: e.status === 'paused' ? e.statusNote : 'Paused by the owner.' } : {}),
+        ...(paused ? { status: 'paused' as EmployeeStatus, statusNote: e.status === 'paused' ? e.statusNote : 'Paused by you.' } : {}),
       });
     };
 
@@ -1443,7 +1548,7 @@ export class Engine extends EventEmitter {
     if (err?.kind === 'stopped') {
       uncounted();
       if (reason === 'all') rest({ sessionId: session });
-      else if (!gone) this.setEmployee(e.id, { status: 'paused', statusNote: 'Stopped by the owner. Its mail is back in the queue.', sessionId: session });
+      else if (!gone) this.setEmployee(e.id, { status: 'paused', statusNote: 'Stopped by you. Its mail is back in the queue.', sessionId: session });
     } else if (err?.kind === 'auth') {
       uncounted();
       this.setVendor(e.vendor, { state: 'signed_out', detail: message.slice(0, 300), checkedAt: now });

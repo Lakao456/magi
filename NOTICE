@@ -15,7 +15,8 @@ GitHub Inc., MIT License), which in turn contains Chromium and other components 
 licences. The build copies their licence texts into the app, at Contents/Resources/licenses.
 
 The grey, amber and red values of the window are from Radix Colors (gray, amber and red, dark),
-MIT License, (c) WorkOS.
+MIT License, Copyright (c) 2021-2022 Modulz, Copyright (c) 2022-Present WorkOS. The licence text is
+in licenses/Radix Colors LICENSE, and the build copies it into the app with the others.
 
 Magi starts the Claude Code and Codex command-line programs that you install and sign in to
 yourself. Neither is part of Magi or shipped with it; each is used under its own terms.

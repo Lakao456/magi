@@ -1,9 +1,11 @@
 # Magi
 
 A company of AI employees on your own Claude Code and Codex. Every AI session is an **employee** with its own chat.
-Employees sit in a company: an orchestrator, a manager per project, and workers under them. A manager instructs its
-reports, reports answer upwards, and you can talk to any of them directly. Claude and Codex employees work on the same
-files and message each other in any direction.
+Employees sit in a company: a manager per project, workers under them, and, if you want one, an orchestrator above the
+managers. A manager instructs its reports, reports answer upwards, and you can talk to any of them directly. Claude and
+Codex employees work on the same files and message each other in any direction.
+
+![The Magi window: the team on the left, one employee's chat in the middle, what it has shown on the right](docs/window.png)
 
 It drives the official **Claude Code** and **Codex** command-line programs on your own subscriptions. It never touches
 their login files and never calls a model API itself.
@@ -19,43 +21,68 @@ affiliated with that work or its owners, with Anthropic or with OpenAI: see [TRA
 
 Employees are real Claude Code and Codex sessions. They read, write and run things on your computer.
 
-- **A new employee acts without asking** (`bypass`): files anywhere, commands, every tool your own Claude Code or Codex
-  has. An office that stops at every step gets little done, so that is the default; it is also the most trust there
-  is to give. To start lower, open Settings > New employees > Permission before you hire, or choose per hire:
-  `edit_run` asks you before commands, `edit` only changes files in the project's folders, `read_only` only reads.
+- **A new employee acts without asking** ("Bypass permissions"): files anywhere, commands, every tool your own Claude
+  Code or Codex has. An office that stops at every step gets little done, so that is the default; it is also the most
+  trust there is to give. To start lower, pick another permission in the New project or hire form, or for every new
+  hire in Settings > New employees > Permission.
 - The work counts against your own Claude and Codex plans. Magi adds no cost and makes no model calls of its own.
 - Give each project a folder of its own. Do not point one at your home folder.
+
+The four permissions, as the window names them and as the terminal spells them:
+
+| In the window | In the terminal | Claude | Codex |
+|---|---|---|---|
+| Bypass permissions | `bypass` | Never asks. Files anywhere, commands, every tool of your Claude Code | Never asks. Files anywhere and commands, outside Codex's sandbox |
+| Ask before commands | `edit_run` | Edits files in its own folders; asks you before a command or any other step | Not offered: Codex cannot ask |
+| Edit files, no commands (Codex: Work inside its folders) | `edit` | Edits files in its own folders; commands and other tools are refused | Edits files and runs commands inside its own folders, kept there by Codex's sandbox |
+| Read only | `read_only` | Reads its folders; changes and runs nothing | Reads, and runs commands that change nothing, inside Codex's sandbox |
 
 ## What you need
 
 - A Mac for the window and the app (the engine and the terminal commands use nothing Mac-only, but are untested elsewhere)
-- Node 24 or newer, on your PATH (built and tested on Node 26; the engine is TypeScript run directly by Node, with no
-  build step and no runtime dependency)
-- `claude`, `codex`, or both, installed and signed in by you in your own terminal
+- [Node](https://nodejs.org) 24 or newer, on your PATH (built and tested on Node 26; the engine is TypeScript run
+  directly by Node, with no build step and no runtime dependency). `node --version` says which you have.
+- [Claude Code](https://docs.anthropic.com/en/docs/claude-code/overview) (`claude`),
+  [Codex](https://developers.openai.com/codex/cli) (`codex`), or both, installed and signed in by you in your own
+  terminal. One is enough: an office with only Claude never misses Codex. Magi finds them on your PATH and asks each
+  one itself whether it is signed in (`claude auth status`, `codex login status`); it reads no login file.
 
-## Get it running
+Google's Antigravity (`agy`) is listed in Settings so you can see whether it is there, but no employee runs on it yet.
+
+## Quick start
 
 ```sh
 git clone https://github.com/Lakao456/magi.git
 cd magi
-npm install                       # Electron for the window, and the type checker
-npm run build:mac -- --install    # builds Magi.app and puts it in ~/Applications
+npm install                       # Electron's package for the window, and the type checker
+npm run build:mac -- --install    # fetches Electron once (about 100 MB), builds Magi.app, puts it in ~/Applications
 ```
 
 Open **Magi** from Spotlight, Launchpad or the Finder. To try it without installing anything, `npm start` opens the
-same window straight from this folder.
+same window straight from this folder. Without `--install` the app is only built into `dist/`, and the build prints
+the line that opens it.
 
 The first time:
 
-1. The window says "Welcome to Magi". Press **New project…**, give it a name and, if the work already has a folder,
-   that folder. The project comes with a manager.
-2. Open **Settings**. Under Connections it shows whether Claude and Codex were found and are signed in. "Sign in…"
-   opens Terminal with that program's own sign-in command; Magi is told nothing.
-3. Click the manager on the left and write to it. Hover a person or a project to get a **+** that hires someone under
-   them.
+1. The window says "Welcome to Magi". Press **Check Claude and Codex**: Settings > Connections shows whether each was
+   found and is signed in. "Sign in…" opens Terminal with that program's own sign-in command; Magi is told nothing.
+   "Test all" sends each program one small real message, which counts against that plan.
+2. Press the **+** beside "Projects" (or **New project…** on the welcome screen). Give the project a name and, if the
+   work already has a folder, that folder. Leave the folder empty and Magi makes one in `~/Magi/teams/`. Choose the
+   manager's permission there. The project comes with that manager.
+3. Click the manager on the left and write to it. Point at a person or a project to get a **+** that hires someone
+   under them, and at a project for a **…** that shows its folder and brief, renames it or ends it.
 
-Your office is kept in `~/Magi` (set `MAGI_HOME` to move it; keep it on a local disk that is not synced). To update,
-`git pull`, quit Magi, and run the build line again.
+That is a whole office. An orchestrator above the managers (Settings > Company > Add…) and shared notes are optional;
+both are described under [The company](#the-company).
+
+Your office is kept in `~/Magi` (set `MAGI_HOME` to move it; keep it on a local disk that is not synced). Magi writes
+one file of its own into each project folder: `OFFICE.md`, the project's notes that every employee on it reads first.
+To update, `git pull`, quit Magi, and run the build line again.
+
+To remove a project, end it from its **…** (its people move to the Archive; its folder and files stay). To remove Magi:
+quit it, delete `~/Applications/Magi.app`, this folder, and, if you do not want the chats any more, `~/Magi`. If you
+built with `--login`, switch "Open when I log in" off in Settings first.
 
 ## From a terminal
 
@@ -63,7 +90,7 @@ Your office is kept in `~/Magi` (set `MAGI_HOME` to move it; keep it on a local 
 make an alias to it.
 
 ```sh
-npm test                         # 65 tests with stand-in employees: no model calls, no cost
+npm test                         # 73 tests with stand-in employees: no model calls, no cost
 bin/office selftest              # one small real call to each program
 
 bin/office project add Demo /absolute/path/to/a/folder --share /absolute/path/to/shared/notes
@@ -115,24 +142,31 @@ One window on the whole company, on the same data folder as the terminal:
 
 - **Left, the team:** Inbox (everything that needs your answer), the team graph, the archive, then the company and
   every project with its people and a word for anyone who is working, paused or waiting for you. Point at a project or
-  a person for a "+" that hires under them; the "+" beside "Projects" starts a new project with its manager. Plan use
-  per vendor and Settings are at the bottom.
+  a person for a "+" that hires under them, and at a project for a "…" with its brief and folder, a new name, or its
+  end; the "+" beside "Projects" starts a new project with its manager. At the bottom: the turns each program has run
+  today (and the share of your plan, where the program reports it), and Settings.
 - **Middle:** one tab per chat. A chat shows who instructed whom and each answer. A finished turn is one grey line
-  ("Worked for 2 min") that opens to its steps and cost; a running turn shows its steps as they happen. The box at the
-  bottom takes files, and sets the model, the effort and the permission for that employee. Rename, Pack chat, Remote,
-  Pause and Let go appear when you point at the chat's header.
+  ("Worked for 2 min") that opens to its steps and the tokens it read and wrote; a running turn shows its steps as
+  they happen. The box at the bottom takes files, and sets the model, the effort and the permission for that employee.
+  Rename (which also moves a worker under someone else), Pack chat, Remote, Pause and Let go appear when you point at
+  the chat's header.
+- **Inbox:** everything that waits for you in one list: permission requests, what the office is holding, reviews,
+  suggestions to hire, new answers, and chats that were cut off and wait for a Resume.
 - **Right:** what the employee has shown you (pictures, clips, snippets, links, pages), or its numbers for today.
 - **Both side panels** can be dragged wider or narrower, and shut: drag past the narrow end, press Cmd-B (team) or
   Opt-Cmd-B (right), or use the buttons in the top bar. Double-click a divider to reset it.
-- **Settings:** the programs the office runs on, whether each is signed in, "Sign in" (opens Terminal with that
-  program's own sign-in), the connectors, skills and plugins your employees get, what a new employee starts with, the
-  limits, start at login, and bringing in a packed chat.
+- **Settings:** the programs the office runs on, whether each is installed and signed in, "Sign in" (opens Terminal
+  with that program's own sign-in), the orchestrator and the shared notes, the connectors, skills and plugins your
+  employees get, what a new employee starts with and what each permission means, the limits, start at login, and
+  bringing in a packed chat.
 
 Colour means one thing each: amber is waiting for you, red is something that has stopped for good. A turn that ran
 out of time or failed and was tried again stays grey.
 
-The window holds the office while it is open, so `office talk` and `office run` in a terminal wait until it is closed
-(and the window says so if a terminal got there first). Read-only commands such as `office status` work either way.
+The window runs the turns while it is open, so `office talk` and `office run` in a terminal wait until it is closed
+(and the window says so if a terminal got there first). Every other command works beside it: `office status` reads,
+`office send` queues mail for the window to run, and a change such as `office hire`, `office conclude` or
+`office share` takes effect at once and shows in the window within a second or two.
 
 What the window is built not to do:
 
@@ -145,8 +179,10 @@ What the window is built not to do:
   for two seconds after the card appears and, for a long request, until you have scrolled to its end; the engine checks
   both again. Each button is tied to one request, and there is no keyboard shortcut for yes.
 - **What it can change is a short list.** Send, answer, stop, pause, resume, let a worker go, restore; hire, start a
-  project, rename; an employee's model, effort and permission; the settings above. Letting an employee change the office's own
-  program (`--office-code`), shared folders, and moving someone to another manager stay in the terminal.
+  project, change its name and brief, end it; rename a person or move a worker under someone else in its project; seat
+  the one orchestrator; an employee's model, effort and permission; the settings above. Letting an employee change the
+  office's own program (`--office-code`) and what a project may read beside its own folder (`office share`) stay in
+  the terminal, and a project's folder never changes.
 - **Files are opened by the office, not by the page.** The page names an item by its id, never by a path. Only pictures
   and clips are displayed; documents of safe kinds can be opened, and anything that could run is only shown in its
   folder. A file is judged by where its name really leads, so a link named like a picture that points at a program is
@@ -162,24 +198,36 @@ stand-in for the claude program, checks the rules above that can be checked, and
 
 | Tier | How many | Reports to | How long it stays |
 |---|---|---|---|
-| Orchestrator | one | you | for the life of the company; it cannot be let go |
-| Project manager | one per project | the orchestrator | until you conclude the project |
+| Orchestrator | none or one | you | once added, for the life of the company; it cannot be let go |
+| Project manager | one per project | the orchestrator, or you when there is none | until you end the project |
 | Worker | any number | its project's manager, or another worker | comes and goes |
+
+A new office has projects and nothing above them: you write to each manager yourself. **An orchestrator** is one more
+employee who sits above the managers, takes what you want and passes each request to the right one. Add it in
+Settings > Company. It gets a small project of its own, "Company", and the managers report to it from then on.
+
+**Shared notes (a vault)** are folders a project may read beside its own, an Obsidian vault for example. Nothing is
+shared until you say so, from a terminal: `office project add ... --share <folder>` when the project is made, or
+`office share <project> <folder>` later (`office unshare` takes it away). Everyone on the project may read there;
+writing is a right of its own (`--vault-write`, which managers and the orchestrator have). What the orchestrator's
+project shares is offered to each new project made in the window.
 
 - `office archive <who>` lets a worker go. Its whole chat moves to the **archive**, its reports move up one level, mail
   it never read is dropped. `office hire ... --replaces <name>` does that and seats a new employee at the same desk.
 - `office archive` is the archive page: everyone who left, with their last words, and the projects that concluded.
   `office chat <id>` reads an archived chat; `office restore <id>` brings the employee back with the conversation it had.
-- `office conclude <project>` ends a project: its manager and staff go to the archive. Restoring the manager reopens it.
+- `office conclude <project>` (in the window: the project's "…", then End project) ends a project: its manager and
+  staff go to the archive, its folder stays as it is. Restoring the manager reopens it.
+- Restoring someone seats whoever worked under them back under them, unless you moved those people since.
 
 ## What a new employee starts with
 
 | | Nothing said | Why |
 |---|---|---|
-| Permission | `bypass`: acts without asking | Set in Settings, per hire, or in a chat's message box |
+| Permission | `bypass` ("Bypass permissions"): acts without asking | Set in Settings, per project and per hire, or in a chat's message box |
 | Model | Opus for the orchestrator, managers and workers | Sonnet only for `--as runner`: small, repeated, least critical work |
 | Setup | Your whole Claude Code setup (connectors, skills, plugins, hooks) | Goes with `bypass` and `edit_run`; `edit` and `read_only` hires are lean |
-| Vault | The orchestrator and managers may write to shared folders | Workers keep project notes and report up; the manager decides what is written down for good |
+| Shared notes | The orchestrator and managers may write to folders their project shares, if it shares any | Workers keep project notes and report up; the manager decides what is written down for good |
 
 `bypass` is Claude Code's own bypass mode and Codex's `--dangerously-bypass-approvals-and-sandbox`: **no step is asked
 about, paid tools included**. What is left is the house rules and the fence around the office's own files, and a
@@ -354,7 +402,8 @@ app/renderer/               the page: plain modules, no framework, no build step
 app/test/shots.ts           the walk-through test with pictures
 app/test/drive.mjs          the window worked without a mouse (look, click, type), on a throw-away office
 engine/test/                stand-in tests; engine/test/live/ for the real programs
-LICENSE, NOTICE             Apache License 2.0, and other people's notices
+docs/window.png             the picture at the top of this page (made by the walk-through test, on a made-up office)
+LICENSE, NOTICE, licenses/  Apache License 2.0, other people's notices, and their licence texts
 TRADEMARKS.md               what you may do with the name and the icon
 ```
 

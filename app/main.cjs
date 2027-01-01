@@ -25,7 +25,7 @@ const PAGES = path.join(__dirname, 'renderer');
  * Goes up whenever the pages start to need something new from this program. The pages ask for it first: a window
  * opened again after an update, while the program from before the update is still running, says so instead of breaking.
  */
-const PAGES_VERSION = 2;
+const PAGES_VERSION = 3;
 const HOST = path.join(ROOT, 'engine', 'src', 'host.ts');
 const ORIGIN = 'office://app';
 const SHOTS = process.env.MAGI_SHOTS || '';
@@ -36,7 +36,7 @@ const SHOTS = process.env.MAGI_SHOTS || '';
  * is there to answer one.
  */
 const DRIVE = SHOTS ? '' : process.env.MAGI_DRIVE || '';
-const NEEDS_A_PERSON = new Set(['pickFiles', 'revealItem', 'openItem', 'packChat', 'unpackChat', 'pickFolder', 'connect', 'remote', 'setLoginItem', 'openHome']);
+const NEEDS_A_PERSON = new Set(['pickFiles', 'revealItem', 'openItem', 'packChat', 'unpackChat', 'pickFolder', 'connect', 'remote', 'setLoginItem', 'openHome', 'openFolder']);
 const MAC = process.platform === 'darwin';
 /** Started with the Mac, or by anything else that wants the office without its window. */
 const QUIET = process.argv.includes(login.BACKGROUND);
@@ -59,7 +59,10 @@ function readBuilt() {
 /** Everything the page may ask the office. Anything else is refused here, before it gets there. */
 const PAGE_MAY = new Set(['status', 'chat', 'inbox', 'archivePage', 'steps', 'markRead', 'send', 'decide', 'guard', 'verdict',
   'stop', 'pause', 'resume', 'stopAll', 'resumeAll', 'set', 'archive', 'restore', 'selfTest',
-  'rename', 'hire', 'newProject', 'proposal', 'settings', 'setSettings', 'connections', 'capabilities', 'remoteEnd']);
+  'rename', 'hire', 'newProject', 'proposal', 'settings', 'setSettings', 'connections', 'capabilities', 'remoteEnd',
+  // A project's name and brief, its end, a worker's place in it, and the one orchestrator. What a project may read
+  // beside its own folder is not among them: that is set from a terminal.
+  'programs', 'setProject', 'conclude', 'move', 'orchestrator']);
 
 /** Signing in is done by each program itself, in a terminal. These are the only commands the app ever starts for it. */
 const SIGN_IN = /** @type {Record<string, { name: string, run: string }>} */ ({
@@ -321,6 +324,13 @@ const DESK = {
     if (!office.home) throw new Error('The office is not running.');
     const trouble = await shell.openPath(office.home);
     if (trouble) throw new Error(trouble);
+    return true;
+  },
+  // A project's folder, shown in the Finder. Shown, never opened: a folder can be an app, and opening one would start it.
+  openFolder: async (projectId) => {
+    const folder = String(await ask('projectFolder', [String(projectId)]));
+    if (!fs.existsSync(folder)) throw new Error('That folder is not on disk any more.');
+    shell.showItemInFolder(folder);
     return true;
   },
 };

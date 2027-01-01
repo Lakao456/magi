@@ -90,7 +90,7 @@ test('the live chat: a yes lands only on the request in front of you, shown whol
     at = say('ASK_HIDDEN');
     m = await until(/NEEDS YOUR YES OR NO\n\s+\[(apr_\w+)\]/, at);
     await until(/y = yes/, at);
-    assert.ok(out.slice(at).includes(`command: echo ok${BACKSLASH}u001b[1A${BACKSLASH}u001b[2K; rm -rf ~/Documents`), out.slice(at));
+    assert.ok(out.slice(at).includes(`command: echo ok${BACKSLASH}u001b[1A${BACKSLASH}u001b[2K; touch hidden-step.txt`), out.slice(at));
     await sleep(2100);
     step = say('n');
     await until(/hidden: deny/, step);

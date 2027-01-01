@@ -4,8 +4,8 @@
 // own: it asks the office, and redraws when told.
 import { chatView } from './chat.js';
 import { dockFor, renderDock } from './dock.js';
-import { btn, effortName, fill, h, ibtn, icon, modelName, stateOf, vendorName } from './dom.js';
-import { hireForm, projectForm } from './forms.js';
+import { btn, clip, effortName, fill, h, ibtn, icon, modelName, stateOf, vendorName } from './dom.js';
+import { hireForm, projectEditForm, projectForm } from './forms.js';
 import { graphView } from './graph.js';
 import { archiveView, inboxView } from './pages.js';
 import { settingsView } from './settings.js';
@@ -202,7 +202,7 @@ function resizer(split, which) {
 }
 resizer(splitL, 'left');
 resizer(splitR, 'dock');
-window.addEventListener('resize', layout);
+window.addEventListener('resize', () => { layout(); tabIntoView(); });
 
 // ------------------------------------------------------------------ the team panel
 
@@ -255,12 +255,17 @@ function personRow(e, depth, kids) {
     ibtn('plus', `Hire someone under ${e.name}`, (ev) => hireForm(rowOf(ev), { under: e }), 'small add'));
 }
 
+/** Whether anyone runs on this program. One that is not installed matters only then. @param {string} vendor */
+const usedBy = (vendor) => everyone().some((e) => e.vendor === vendor);
+
 function renderLeft() {
   const s = S.status;
   if (!s) { fill(nav); fill(treeBox); fill(leftFoot); return; }
   const t = s.totals;
+  // A chat that was cut off and waits for a Resume is waiting for you like anything else.
+  const asks = t.waiting + (t.cut ?? 0);
   fill(nav,
-    pageRow('Inbox', 'inbox', t.waiting ? `${t.waiting} ${t.waiting === 1 ? 'needs' : 'need'} you` : '', 'c-waiting'),
+    pageRow('Inbox', 'inbox', asks ? `${asks} ${asks === 1 ? 'needs' : 'need'} you` : '', 'c-waiting'),
     pageRow('Team graph', 'graph'),
     pageRow('Archive', 'archive', t.archived ? String(t.archived) : '', 'muted'));
   /** @type {any[]} */
@@ -284,6 +289,7 @@ function renderLeft() {
             h('button', { class: 'twist', type: 'button', 'aria-label': `${open ? 'Fold' : 'Unfold'} ${p.name}`, onclick: () => fold(p.id) }, icon(open ? 'down' : 'right', 12)),
             h('button', { class: 'row-main', type: 'button', onclick: () => fold(p.id), title: p.brief || p.name },
               h('span', { class: 'row-name' }, p.name), state && h('span', { class: `row-state c-${state.key}` }, state.word)),
+            ibtn('more', `${p.name}: its brief and folder, rename it, or end it`, (ev) => projectEditForm(rowOf(ev), p), 'small add second'),
             ibtn('plus', `Hire someone into ${p.name}`, (ev) => hireForm(rowOf(ev), { projectId: p.id, projectName: p.name }), 'small add')),
           open && tree(staff).map(({ e, depth, kids }) => personRow(e, depth + 1, kids)),
         ];
@@ -295,10 +301,13 @@ function renderLeft() {
   treeBox.scrollTop = keep;
   fill(leftFoot,
     s.vendors.map((/** @type {any} */ v) => {
-      const bad = v.state === 'signed_out' || v.state === 'limited' || v.state === 'broken';
-      const word = v.state === 'signed_out' ? 'signed out' : v.state === 'limited' ? 'at its plan limit' : v.state === 'broken' ? 'not working'
-        : v.planUse !== null ? `${Math.round(v.planUse * 100)}% of the plan` : `${v.callsToday} ${v.callsToday === 1 ? 'turn' : 'turns'} today`;
-      return h('div', { class: 'use', title: v.planUse !== null ? 'Share of the plan used, as the program reports it.' : `Turns today, out of the ${v.dailyCap || 'unlimited'} the office allows.` },
+      // Always the same thing first: turns today. The share of the plan follows when the program reports one.
+      const used = usedBy(v.vendor);
+      const bad = v.state === 'signed_out' || v.state === 'limited' || v.state === 'broken' || (v.state === 'missing' && used);
+      const turns = `${v.callsToday} ${v.callsToday === 1 ? 'turn' : 'turns'} today`;
+      const word = v.state === 'signed_out' ? 'signed out' : v.state === 'limited' ? 'at its plan limit' : v.state === 'broken' ? 'not working' : v.state === 'missing' ? 'not installed'
+        : v.planUse !== null ? `${turns}, ${Math.round(v.planUse * 100)}% of plan` : turns;
+      return h('div', { class: 'use', title: `Turns ${vendorName(v.vendor)} has run today, out of the ${v.dailyCap || 'unlimited'} the office allows.${v.planUse !== null ? ' Then the share of your plan used, as the program itself reports it.' : ''}` },
         h('span', null, vendorName(v.vendor)), h('span', { class: bad ? 'c-waiting' : '' }, word));
     }),
     pageRow('Settings', 'settings'));
@@ -306,13 +315,25 @@ function renderLeft() {
 
 // ------------------------------------------------------------------ tabs and the middle
 
+/** Where the strip of tabs is scrolled to, and the tab it was last brought into view for. */
+let stripAt = 0, stripFor = '';
+/** Scroll the strip of tabs just far enough to show the open one. */
+function tabIntoView() {
+  const strip = /** @type {HTMLElement | null} */ (tabsBar.querySelector('.tab-strip'));
+  const on = /** @type {HTMLElement | null} */ (strip?.querySelector('.tab.on') ?? null);
+  if (!strip || !on) return;
+  const box = strip.getBoundingClientRect(), r = on.getBoundingClientRect();
+  if (r.left < box.left + 24) strip.scrollLeft -= box.left + 24 - r.left;
+  else if (r.right > box.right - 24) strip.scrollLeft += r.right - (box.right - 24);
+}
+
 function renderTabs() {
   const s = S.status;
   const lead = !S.left.open;
   tabsBar.classList.toggle('lead', lead);
   const tabs = S.tabs.map((key) => {
     let label = PAGES[key] ?? 'Chat';
-    let cls = key === 'inbox' && s?.totals.waiting ? 'c-waiting' : '';
+    let cls = key === 'inbox' && s && s.totals.waiting + (s.totals.cut ?? 0) ? 'c-waiting' : '';
     if (key.startsWith('chat:')) {
       const e = person(key.slice(5));
       label = e ? e.name : 'Chat';
@@ -330,7 +351,20 @@ function renderTabs() {
     s && (s.stopped ? btn('Resume all', () => attempt(() => call('resumeAll')), 'go small')
       : btn('Stop all', () => attempt(() => call('stopAll')), 'quiet small', { title: 'Cut every running turn now. Nothing new starts until you resume.' })),
     ibtn('panel-right', `${S.dock.open ? 'Hide' : 'Show'} the side panel (Opt-Cmd-B)`, () => togglePanel('dock')));
-  tabsBar.querySelector('.tab.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  // With more tabs than fit, the strip scrolls sideways and fades at the edge where more are. It stays where you
+  // scrolled it; a tab that has just been opened is brought into view.
+  const strip = /** @type {HTMLElement} */ (tabsBar.querySelector('.tab-strip'));
+  const edges = () => {
+    stripAt = strip.scrollLeft;
+    strip.classList.toggle('more-left', strip.scrollLeft > 2);
+    strip.classList.toggle('more-right', strip.scrollLeft + strip.clientWidth < strip.scrollWidth - 2);
+  };
+  strip.scrollLeft = stripAt;
+  if (stripFor !== S.active) tabIntoView();
+  stripFor = S.active;
+  strip.addEventListener('scroll', edges, { passive: true });
+  strip.addEventListener('wheel', (/** @type {WheelEvent} */ e) => { if (!e.deltaX && e.deltaY && strip.scrollWidth > strip.clientWidth) { strip.scrollLeft += e.deltaY; e.preventDefault(); } }, { passive: false });
+  edges();
 }
 
 /** One line under the tabs, only when the whole office needs you: stopped, a sign-in gone, or chats cut off. */
@@ -343,15 +377,16 @@ function renderBanner() {
     banner.className = 'banner stopped';
     return;
   }
-  const down = (s?.vendors ?? []).find((/** @type {any} */ v) => v.state === 'signed_out' || v.state === 'limited' || v.state === 'broken');
+  const down = (s?.vendors ?? []).find((/** @type {any} */ v) => v.state === 'signed_out' || v.state === 'limited' || v.state === 'broken' || (v.state === 'missing' && usedBy(v.vendor)));
   const again = () => btn(S.checking ? 'Checking…' : 'Check again', async () => { S.checking = true; render(); await attempt(() => call('selfTest')); S.checking = false; refresh(); }, 'small', { disabled: S.checking });
   if (o.state === 'ready' && down) {
     const name = vendorName(down.vendor);
     const until = down.until ? ` until ${new Date(down.until).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}` : '';
     const text = down.state === 'signed_out' ? `${name} is signed out, so its employees wait.`
       : down.state === 'limited' ? `${name} has reached its plan limit${until}. Its employees carry on when it is back.`
-        : `${name} is not working, so its employees wait.`;
-    fill(banner, h('span', null, `${text}${down.detail ? ` It said: ${down.detail}` : ''}`),
+        : down.state === 'missing' ? `${name} is not installed on this Mac, so its employees wait. Install it, then check again.`
+          : `${name} is not working, so its employees wait.`;
+    fill(banner, h('span', { title: down.detail ?? '' }, `${text}${down.detail && down.state !== 'missing' ? ` It said: ${clip(down.detail, 160)}` : ''}`),
       down.state === 'signed_out' && btn('Sign in…', () => attempt(async () => { await desk('connect', down.vendor); toast('A Terminal window opened with the sign-in. When it is done, press Check again.'); }), 'small'),
       again());
     return;
@@ -393,6 +428,7 @@ function renderView() {
     // A new office has nobody in it yet. Say what the app is and where to start.
     fill(welcome, h('h1', { class: 'title' }, 'Welcome to Magi'),
       h('div', { class: 'welcome-text' }, 'Magi runs a company of AI employees on the Claude Code and Codex programs you already use, with your own sign-in. Start with a project: it comes with a manager you can talk to, and you add more people under it as the work grows.'),
+      S.status.defaultPermission === 'bypass' && h('div', { class: 'welcome-text' }, 'As set now, a new employee works on “Bypass permissions”: it acts without asking you, with everything your Claude Code can do on this Mac. You can pick something stricter in the New project form, or for everyone in Settings.'),
       h('div', { class: 'actions' }, btn('New project…', (ev) => projectForm(/** @type {Element} */ (ev.currentTarget)), 'go'), btn('Check Claude and Codex', () => openTab('settings'), 'quiet')));
     for (const v of views.values()) v.el.hidden = true;
     if (!welcome.isConnected) viewBox.append(welcome);
@@ -402,7 +438,7 @@ function renderView() {
   if (!S.active || !S.tabs.includes(S.active)) {
     fill(welcome, h('h1', { class: 'title' }, 'Pick someone to talk to'),
       h('div', { class: 'welcome-text' }, 'Every employee on the left has its own chat. Open one to write to it, see what it is doing, and answer what it asks.'),
-      (S.status?.totals.waiting ?? 0) > 0 && h('div', { class: 'actions' }, btn(`Inbox: ${S.status.totals.waiting}`, () => openTab('inbox'))));
+      (S.status?.totals.waiting ?? 0) + (S.status?.totals.cut ?? 0) > 0 && h('div', { class: 'actions' }, btn(`Inbox: ${S.status.totals.waiting + (S.status.totals.cut ?? 0)}`, () => openTab('inbox'))));
     for (const v of views.values()) v.el.hidden = true;
     if (!welcome.isConnected) viewBox.append(welcome);
     welcome.hidden = false;
@@ -444,7 +480,14 @@ listen((ev) => {
     if (S.active === `chat:${ev.employeeId}`) views.get(S.active)?.update();
   } else if (ev.type === 'changed') {
     refresh();
-    for (const id of new Set(ev.ids)) if (S.tabs.includes(`chat:${id}`) || dockFor() === id) loadChat(id);
+    // Something changed the office from outside this window (a terminal): what is open is read again.
+    const ids = new Set(ev.ids);
+    if (ev.what === 'outside' || ev.what === 'project') {
+      S.settings = null;
+      if (S.active.startsWith('chat:')) ids.add(S.active.slice(5));
+      if (dockFor()) ids.add(dockFor());
+    }
+    for (const id of ids) if (S.tabs.includes(`chat:${id}`) || dockFor() === id) loadChat(id);
     if (S.tabs.includes('inbox') || S.tabs.includes('archive')) loadPage();
   } else if (ev.type === 'trouble') {
     toast(ev.text, 'bad');
@@ -472,7 +515,7 @@ async function boot() {
  * These pages and the program behind them are updated together. A window opened again after an update, while the
  * program from before it is still running, would be asking for things that program has never heard of.
  */
-const PAGES_VERSION = 2;
+const PAGES_VERSION = 3;
 
 function start() {
   recall();

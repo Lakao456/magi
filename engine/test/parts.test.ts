@@ -258,9 +258,9 @@ test('a permission request is shown whole: every field, and nothing in it can hi
   assert.equal(screenSafe(`ls${TAG}${JOINER}${SOFT} -la`), 'ls -la');
   assert.equal(oneLine(`a${TAG}b`), 'a b');
   // The one-line form is for a status column, and admits what it leaves out.
-  assert.match(approvalSummary(long), /not all of it: see the full request/);
-  assert.match(approvalSummary({ tool: 'Bash', input: { command: 'ls', run_in_background: true } }), /not all of it/);
-  assert.doesNotMatch(approvalSummary({ tool: 'Bash', input: { command: 'ls' } }), /not all of it/);
+  assert.match(approvalSummary(long), /cut here: the request itself has all of it/);
+  assert.match(approvalSummary({ tool: 'Bash', input: { command: 'ls', run_in_background: true } }), /and 1 more field in the request/);
+  assert.equal(approvalSummary({ tool: 'Bash', input: { command: 'ls' } }), 'Bash: ls');
 });
 
 test('text bound for the screen loses what could redraw it; a header line loses its line breaks too', () => {

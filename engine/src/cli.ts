@@ -49,6 +49,7 @@ Waiting for you
 
 The company
   office project add <name> <folder> [--share <folder>]... [--brief "..."] [--budget N]
+  office share <project> <folder>               let a project read one more folder (a vault of notes); "unshare" takes it away
   office hire <project> <name> --vendor claude|codex [--tier orchestrator|manager|worker]
               [--as orchestrator|manager|lead|writer|builder|critic|researcher|keeper|runner] [--title "..."]
               [--job "..." (replaces the ready-made job)] [--focus "..." (added to it)]
@@ -423,6 +424,12 @@ async function main() {
     } else if (cmd === 'project' && pos[0] === 'add') {
       const p = office.createProject({ name: pos[1], folder: pos[2], extraFolders: flags.share ?? [], brief: flag('brief') ?? '', dailyCallBudget: Number(flag('budget') ?? 0) });
       console.log(`Project ${p.name} created. Work folder: ${p.folder}${p.extraFolders.length ? `; shared: ${p.extraFolders.join(', ')}` : ''}`);
+
+    } else if (cmd === 'share' || cmd === 'unshare') {
+      if (!pos[0] || !pos[1]) throw new Error(`Say which project and which folder: office ${cmd} <project> <folder>`);
+      const p = office.shareFolder(projectNamed(office, pos[0]).id, resolve(pos[1]), cmd === 'share');
+      console.log(cmd === 'share' ? `${p.name} may now read ${p.extraFolders.at(-1)}. Employees with the vault right may also write there.`
+        : `${p.name} no longer shares that folder.${p.extraFolders.length ? ` It still shares: ${p.extraFolders.join(', ')}` : ''}`);
 
     } else if (cmd === 'conclude') {
       const p = projectNamed(office, pos[0]);
