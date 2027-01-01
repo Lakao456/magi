@@ -1,0 +1,245 @@
+// The database. One SQLite file, plus an append-only journal of every message so the
+// queue can be rebuilt by hand if the file is ever damaged.
+import { DatabaseSync } from 'node:sqlite';
+import { appendFileSync, mkdirSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { join } from 'node:path';
+import type {
+  Employee, Guard, Item, Message, MessageState, Project, Review, Run, Vendor, VendorState,
+} from './types.ts';
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, folder TEXT NOT NULL, extra_folders TEXT NOT NULL,
+  brief TEXT NOT NULL, daily_call_budget INTEGER NOT NULL, headcount_cap INTEGER NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS employees (
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL,
+  vendor TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL, manager_id TEXT, profile TEXT NOT NULL,
+  permission TEXT NOT NULL, vault_write INTEGER NOT NULL, status TEXT NOT NULL, status_note TEXT, session_id TEXT,
+  session_turns INTEGER NOT NULL, daily_call_budget INTEGER NOT NULL, fail_streak INTEGER NOT NULL,
+  direct_lines TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS messages (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, from_id TEXT NOT NULL, to_id TEXT NOT NULL,
+  kind TEXT NOT NULL, body TEXT NOT NULL, files TEXT NOT NULL, thread_id TEXT NOT NULL, reply_to TEXT,
+  depth INTEGER NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL, run_id TEXT, origin_run_id TEXT, guard_id TEXT, note TEXT, auto INTEGER NOT NULL, passive INTEGER NOT NULL,
+  created_at INTEGER NOT NULL, delivered_at INTEGER, handled_at INTEGER, nudged_at INTEGER, escalated_at INTEGER);
+CREATE INDEX IF NOT EXISTS messages_to_state ON messages (to_id, state);
+CREATE INDEX IF NOT EXISTS messages_thread ON messages (thread_id);
+CREATE TABLE IF NOT EXISTS runs (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, employee_id TEXT NOT NULL, vendor TEXT NOT NULL,
+  status TEXT NOT NULL, error_kind TEXT, error TEXT, text TEXT NOT NULL, session_id TEXT, usage TEXT,
+  started_at INTEGER NOT NULL, ended_at INTEGER);
+CREATE INDEX IF NOT EXISTS runs_employee ON runs (employee_id, started_at);
+CREATE TABLE IF NOT EXISTS guards (
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, employee_id TEXT, thread_id TEXT, pair_key TEXT, detail TEXT NOT NULL,
+  state TEXT NOT NULL, resolution TEXT, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS allowances (key TEXT PRIMARY KEY, extra INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS stopped_threads (thread_id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS items (
+  id TEXT PRIMARY KEY, employee_id TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL, title TEXT NOT NULL,
+  ref TEXT NOT NULL, text TEXT, present INTEGER NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS reviews (
+  id TEXT PRIMARY KEY, requester_id TEXT NOT NULL, reviewer_id TEXT NOT NULL, title TEXT NOT NULL, files TEXT NOT NULL,
+  state TEXT NOT NULL, comment TEXT, thread_id TEXT NOT NULL, created_at INTEGER NOT NULL, decided_at INTEGER);
+CREATE TABLE IF NOT EXISTS vendor_state (
+  vendor TEXT PRIMARY KEY, state TEXT NOT NULL, detail TEXT, until INTEGER, version TEXT, plan_use REAL,
+  plan_resets_at INTEGER, checked_at INTEGER);
+`;
+
+const JSON_FIELDS = new Set(['extraFolders', 'files', 'directLines', 'usage']);
+const BOOL_FIELDS = new Set(['vaultWrite', 'present', 'auto', 'passive']);
+const snake = (s: string) => s.replace(/[A-Z]/g, (c) => '_' + c.toLowerCase());
+const camel = (s: string) => s.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
+
+type Row = Record<string, unknown>;
+type SqlValue = null | number | bigint | string;
+
+function encode(obj: object): Record<string, SqlValue> {
+  const out: Record<string, SqlValue> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v === undefined) continue;
+    if (JSON_FIELDS.has(k)) out[snake(k)] = v === null ? null : JSON.stringify(v);
+    else if (BOOL_FIELDS.has(k)) out[snake(k)] = v ? 1 : 0;
+    else out[snake(k)] = v as SqlValue;
+  }
+  return out;
+}
+
+function decode<T>(row: Row | undefined): T | undefined {
+  if (!row) return undefined;
+  const out: Row = {};
+  for (const [k, v] of Object.entries(row)) {
+    if (k === 'seq') continue;
+    const key = camel(k);
+    if (JSON_FIELDS.has(key)) out[key] = v === null ? null : JSON.parse(v as string);
+    else if (BOOL_FIELDS.has(key)) out[key] = v === 1;
+    else out[key] = v;
+  }
+  return out as T;
+}
+
+export const newId = (prefix: string) => `${prefix}_${randomBytes(4).toString('hex')}`;
+
+export class Store {
+  readonly db: DatabaseSync;
+  readonly dir: string;
+  private journalPath: string;
+
+  constructor(dir: string) {
+    this.dir = dir;
+    mkdirSync(dir, { recursive: true });
+    this.db = new DatabaseSync(join(dir, 'office.db'));
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 3000;');
+    this.db.exec(SCHEMA);
+    this.journalPath = join(dir, 'journal.jsonl');
+  }
+
+  close() { this.db.close(); }
+
+  // ---- generic helpers
+  private run(sql: string, ...params: SqlValue[]) { return this.db.prepare(sql).run(...params); }
+  rows<T>(sql: string, ...params: SqlValue[]): T[] {
+    return (this.db.prepare(sql).all(...params) as Row[]).map((r) => decode<T>(r) as T);
+  }
+  row<T>(sql: string, ...params: SqlValue[]): T | undefined {
+    return decode<T>(this.db.prepare(sql).get(...params) as Row | undefined);
+  }
+  scalar(sql: string, ...params: SqlValue[]): number {
+    const r = this.db.prepare(sql).get(...params) as Row | undefined;
+    return r ? Number(Object.values(r)[0] ?? 0) : 0;
+  }
+  insert(table: string, obj: object) {
+    const e = encode(obj);
+    const cols = Object.keys(e);
+    this.run(`INSERT INTO ${table} (${cols.map((c) => `"${c}"`).join(',')}) VALUES (${cols.map(() => '?').join(',')})`,
+      ...Object.values(e));
+  }
+  update(table: string, id: string, patch: object, idCol = 'id') {
+    const e = encode(patch);
+    const cols = Object.keys(e);
+    if (!cols.length) return;
+    this.run(`UPDATE ${table} SET ${cols.map((c) => `"${c}" = ?`).join(', ')} WHERE ${idCol} = ?`, ...Object.values(e), id);
+  }
+  tx<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try { const r = fn(); this.db.exec('COMMIT'); return r; }
+    catch (err) { this.db.exec('ROLLBACK'); throw err; }
+  }
+
+  // ---- projects and employees
+  project(id: string) { return this.row<Project>('SELECT * FROM projects WHERE id = ?', id); }
+  projects() { return this.rows<Project>('SELECT * FROM projects ORDER BY created_at'); }
+  employee(id: string) { return this.row<Employee>('SELECT * FROM employees WHERE id = ?', id); }
+  employees(projectId?: string) {
+    return projectId
+      ? this.rows<Employee>("SELECT * FROM employees WHERE project_id = ? AND status != 'archived' ORDER BY created_at, rowid", projectId)
+      : this.rows<Employee>("SELECT * FROM employees WHERE status != 'archived' ORDER BY created_at, rowid");
+  }
+  reports(managerId: string) {
+    return this.rows<Employee>("SELECT * FROM employees WHERE manager_id = ? AND status != 'archived' ORDER BY created_at, rowid", managerId);
+  }
+
+  // ---- messages
+  addMessage(m: Message) {
+    this.insert('messages', m);
+    this.journal({ op: 'message', ...m });
+  }
+  setMessage(id: string, patch: Partial<Message>) {
+    this.update('messages', id, patch);
+    this.journal({ op: 'message.update', id, ...patch });
+  }
+  message(id: string) { return this.row<Message>('SELECT * FROM messages WHERE id = ?', id); }
+  queuedFor(employeeId: string) {
+    return this.rows<Message>("SELECT * FROM messages WHERE to_id = ? AND state = 'queued' ORDER BY seq", employeeId);
+  }
+  recipientsWithQueuedMail(): string[] {
+    return (this.db.prepare("SELECT to_id, MIN(seq) s FROM messages WHERE state = 'queued' AND to_id != 'user' GROUP BY to_id ORDER BY s")
+      .all() as Row[]).map((r) => r.to_id as string);
+  }
+  messagesByState(state: MessageState) {
+    return this.rows<Message>('SELECT * FROM messages WHERE state = ? ORDER BY seq', state);
+  }
+  messagesFromRun(runId: string) { return this.rows<Message>('SELECT * FROM messages WHERE origin_run_id = ? ORDER BY seq', runId); }
+  messagesOfRun(runId: string) { return this.rows<Message>('SELECT * FROM messages WHERE run_id = ? ORDER BY seq', runId); }
+  /** Everything to or from one employee, oldest first: its chat. */
+  mailOf(employeeId: string, limit = 500) {
+    return this.rows<Message>('SELECT * FROM (SELECT * FROM messages WHERE to_id = ? OR from_id = ? ORDER BY seq DESC LIMIT ?) ORDER BY seq',
+      employeeId, employeeId, limit);
+  }
+  /** Live messages between two parties inside one thread (held and dropped ones do not count). */
+  pairCountInThread(threadId: string, a: string, b: string) {
+    return this.scalar(`SELECT COUNT(*) FROM messages WHERE thread_id = ? AND state NOT IN ('held','dropped')
+      AND ((from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?))`, threadId, a, b, b, a);
+  }
+  pairCountSince(a: string, b: string, since: number) {
+    return this.scalar(`SELECT COUNT(*) FROM messages WHERE created_at >= ? AND state NOT IN ('held','dropped')
+      AND ((from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?))`, since, a, b, b, a);
+  }
+  lastBetween(fromId: string, toId: string) {
+    return this.row<Message>('SELECT * FROM messages WHERE from_id = ? AND to_id = ? ORDER BY seq DESC LIMIT 1', fromId, toId);
+  }
+  repliedSince(fromId: string, toId: string, threadId: string, afterCreatedAt: number) {
+    return this.scalar(`SELECT COUNT(*) FROM messages WHERE from_id = ? AND to_id = ? AND thread_id = ? AND created_at >= ?
+      AND state != 'dropped'`, fromId, toId, threadId, afterCreatedAt) > 0;
+  }
+  heldBy(guardId: string) { return this.rows<Message>("SELECT * FROM messages WHERE guard_id = ? AND state = 'held' ORDER BY seq", guardId); }
+
+  // ---- runs
+  run_(id: string) { return this.row<Run>('SELECT * FROM runs WHERE id = ?', id); }
+  runsOf(employeeId: string, limit = 200) {
+    return this.rows<Run>('SELECT * FROM (SELECT * FROM runs WHERE employee_id = ? ORDER BY seq DESC LIMIT ?) ORDER BY seq', employeeId, limit);
+  }
+  runsByStatus(status: string) { return this.rows<Run>('SELECT * FROM runs WHERE status = ? ORDER BY seq', status); }
+  callsSince(since: number, by: { employeeId?: string; projectId?: string; vendor?: Vendor }) {
+    if (by.employeeId) return this.scalar('SELECT COUNT(*) FROM runs WHERE started_at >= ? AND employee_id = ?', since, by.employeeId);
+    if (by.vendor) return this.scalar('SELECT COUNT(*) FROM runs WHERE started_at >= ? AND vendor = ?', since, by.vendor);
+    if (by.projectId) return this.scalar(`SELECT COUNT(*) FROM runs r JOIN employees e ON e.id = r.employee_id
+      WHERE r.started_at >= ? AND e.project_id = ?`, since, by.projectId);
+    return this.scalar('SELECT COUNT(*) FROM runs WHERE started_at >= ?', since);
+  }
+
+  // ---- guards
+  guard(id: string) { return this.row<Guard>('SELECT * FROM guards WHERE id = ?', id); }
+  openGuards() { return this.rows<Guard>("SELECT * FROM guards WHERE state = 'open' ORDER BY created_at, rowid"); }
+  openGuard(kind: string, key: { threadId?: string | null; pairKey?: string | null; employeeId?: string | null }) {
+    return this.rows<Guard>("SELECT * FROM guards WHERE state = 'open' AND kind = ?", kind).find((g) =>
+      (key.threadId === undefined || g.threadId === key.threadId) &&
+      (key.pairKey === undefined || g.pairKey === key.pairKey) &&
+      (key.employeeId === undefined || g.employeeId === key.employeeId));
+  }
+  allowance(key: string) { return this.scalar('SELECT extra FROM allowances WHERE key = ?', key); }
+  addAllowance(key: string, extra: number) {
+    this.run('INSERT INTO allowances (key, extra) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET extra = extra + excluded.extra', key, extra);
+  }
+  meta(key: string): string | null {
+    const r = this.db.prepare('SELECT value FROM meta WHERE key = ?').get(key) as Row | undefined;
+    return r ? (r.value as string) : null;
+  }
+  setMeta(key: string, value: string) { this.run('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', key, value); }
+  stopThread(threadId: string) { this.run('INSERT OR IGNORE INTO stopped_threads (thread_id) VALUES (?)', threadId); }
+  threadStopped(threadId: string) { return this.scalar('SELECT COUNT(*) FROM stopped_threads WHERE thread_id = ?', threadId) > 0; }
+
+  // ---- items, reviews, vendors
+  itemsOf(employeeId: string) { return this.rows<Item>('SELECT * FROM items WHERE employee_id = ? ORDER BY created_at DESC, rowid DESC', employeeId); }
+  review(id: string) { return this.row<Review>('SELECT * FROM reviews WHERE id = ?', id); }
+  openReviews(reviewerId?: string) {
+    return reviewerId
+      ? this.rows<Review>("SELECT * FROM reviews WHERE state = 'open' AND reviewer_id = ? ORDER BY created_at", reviewerId)
+      : this.rows<Review>("SELECT * FROM reviews WHERE state = 'open' ORDER BY created_at");
+  }
+  vendorState(vendor: Vendor): VendorState {
+    return this.row<VendorState>('SELECT * FROM vendor_state WHERE vendor = ?', vendor) ??
+      { vendor, state: 'unknown', detail: null, until: null, version: null, planUse: null, planResetsAt: null, checkedAt: null };
+  }
+  setVendorState(vendor: Vendor, patch: Partial<VendorState>) {
+    const next = { ...this.vendorState(vendor), ...patch, vendor };
+    const e = encode(next);
+    const cols = Object.keys(e);
+    this.run(`INSERT OR REPLACE INTO vendor_state (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`, ...Object.values(e));
+  }
+
+  private journal(entry: object) {
+    try { appendFileSync(this.journalPath, JSON.stringify({ t: Date.now(), ...entry }) + '\n'); } catch { /* the database is the source of truth */ }
+  }
+}
