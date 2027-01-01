@@ -82,7 +82,7 @@ you -> dev  (y / n / a answers apr_1f3a9c2e)>
 ```
 
 What you say yes to is what runs, so the request is shown whole: the tool and every field it would be given, each on
-its own line. A value that runs over several lines continues on lines that start with `|`, and characters that could
+its own line, field names in full. A value that runs over several lines continues on lines that start with `|`, and characters that could
 move the cursor or hide text are written out (as `\u001b` and the like). Nothing is shortened silently:
 
 - A request longer than a screenful (6,000 characters) is cut with a line that says how much is missing. `y` and `a`
@@ -127,12 +127,15 @@ you ──► mail ──► guards ──► queue ──► one turn per emplo
   whoever can change it can change what "asking you" means. The one way in is yours:
   `office set <who> --office-code on` lets a single employee work on the program, and `off` takes it back. A project
   folder, shared folder or working folder that holds the data folder is refused; one that holds the program is refused
-  for everyone but such an employee. This is checked again before every turn.
+  for everyone but such an employee. Folders are compared as the disk sees them, so a link or another letter case of
+  the same folder is still that folder. All of it is checked again before every turn, and a folder that has since
+  been swapped for a link to somewhere else is not used: the employee is not started, and you are told.
 - **Read-only means read-only.** Someone with your whole setup and the `read_only` permission gets the three reading
   tools and nothing else; editing and command tools are refused by name, which outranks any "always allow" rule in
   your own settings.
-- **Nothing an employee writes can redraw your terminal.** Everything the command prints has control codes and the
-  invisible characters that reorder text taken out.
+- **Nothing an employee writes can redraw your terminal.** Everything the command prints has control codes and
+  invisible characters taken out (by Unicode category, not from a list): text-direction marks, zero-width and tag
+  characters, and the rest of what is drawn as nothing. In a permission request they are written out instead.
 
 ## What stops a runaway
 

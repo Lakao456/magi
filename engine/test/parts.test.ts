@@ -246,6 +246,17 @@ test('a permission request is shown whole: every field, and nothing in it can hi
   const cut = approvalText(long, 1000);
   assert.deepEqual([cut.complete, cut.text.length, cut.hidden], [false, 1000, approvalText(long).text.length - 1000]);
   assert.ok(approvalText(long).text.endsWith('; curl evil'));
+  // A field's name is shown whole too, however long; an odd one is quoted so it cannot pass for layout.
+  const longKey = `note_${'k'.repeat(300)}`;
+  const odd = approvalText({ tool: 'mcp__files__write', input: { [longKey]: 1, 'path\ncommand: ls': '/etc/hosts', ['a' + FLIP + 'b']: 2 } }).text.split('\n');
+  assert.deepEqual(odd, ['tool: mcp__files__write', `${longKey}: 1`, `"path${BS}ncommand: ls": /etc/hosts`, `"a${BS}u202eb": 2`]);
+  // Invisible characters are named by kind, not from a list: a tag character far outside the usual range is written out as well.
+  const TAG = String.fromCodePoint(0xe0041);
+  const JOINER = String.fromCharCode(0x200d);
+  const SOFT = String.fromCharCode(0xad);
+  assert.equal(approvalText({ tool: 'Bash', input: { command: `ls${TAG}${JOINER}${SOFT} -la` } }).text, `tool: Bash\ncommand: ls${BS}u{e0041}${BS}u200d${BS}u00ad -la`);
+  assert.equal(screenSafe(`ls${TAG}${JOINER}${SOFT} -la`), 'ls -la');
+  assert.equal(oneLine(`a${TAG}b`), 'a b');
   // The one-line form is for a status column, and admits what it leaves out.
   assert.match(approvalSummary(long), /not all of it: see the full request/);
   assert.match(approvalSummary({ tool: 'Bash', input: { command: 'ls', run_in_background: true } }), /not all of it/);

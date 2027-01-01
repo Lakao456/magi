@@ -1,7 +1,7 @@
 // The company around the mail: tiers, teams, the archive, chats carried over from Claude Code, and asking the owner.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -322,6 +322,17 @@ test('the owner is shown all of a request or none of it: the whole input is kept
   assert.match(answers[1].message!, /too large to put in front of the owner/);
 });
 
+test('a tool whose name could not be shown as it is never reaches the owner', async () => {
+  const answers: Array<Awaited<ReturnType<typeof ask>>> = [];
+  const wants = ['Bash\nallowed by the owner', `mcp__x__${'t'.repeat(300)}`, 'Bash (safe)', ''];
+  const b = bench({ dev: (n) => ({ work: async (req) => { answers.push(await ask(req, wants[n - 1], { command: 'id' })); }, text: 'ok' }) });
+  const dev = b.hire('dev', 'claude', null, { profile: 'full', permission: 'edit_run' });
+  for (let i = 0; i < wants.length; i++) { b.office.send(dev.id, `Step ${i + 1}.`); await b.office.idle(); }
+  assert.deepEqual(answers.map((a) => a.behavior), ['deny', 'deny', 'deny', 'deny']);
+  assert.match(answers[0].message!, /cannot put in front of the owner as it is/);
+  assert.equal(b.office.store.rows('SELECT * FROM approvals').length, 0);
+});
+
 test("the office's own program and records are out of every employee's reach, unless the owner opens the program to one", async () => {
   const root = realpathSync(dirname(dirname(dirname(toolServerPath()))));
   const reqs: Record<string, TurnRequest> = {};
@@ -352,6 +363,34 @@ test("the office's own program and records are out of every employee's reach, un
     assert.ok(!reqs.fixer.protect!.includes(rule), `${rule} is lifted for the one let in`);
   }
   for (const r of [reqs.dev, reqs.fixer]) assert.ok(r.protect!.some((rule) => rule.endsWith('/office.db)')), 'the records stay closed to everyone');
+
+  // The same folder written in another letter case is the same folder, where the disk does not tell case apart.
+  if (existsSync(root.toUpperCase()) && existsSync(b.home.toUpperCase())) {
+    assert.throws(() => b.hire('shout', 'claude', null, { cwd: root.toUpperCase() }), /own program/);
+    assert.throws(() => b.hire('shout', 'claude', null, { cwd: join(root, 'ENGINE', 'SRC') }), /own program/);
+    assert.throws(() => b.office.createProject({ name: 'Loud', folder: b.home.toUpperCase() }), /data folder or a folder above it/);
+  }
+
+  // A working folder that is later swapped for a link to the program is not used: the employee is not started.
+  const desk = mkdtempSync(join(realpathSync(tmpdir()), 'office-desk-'));
+  b.plays.mover = () => ({ text: 'ok' });
+  const mover = b.hire('mover', 'claude', null, { cwd: desk });
+  b.office.send(mover.id, 'Go.');
+  await b.office.idle();
+  assert.equal(b.turns.mover, 1);
+  rmSync(desk, { recursive: true });
+  symlinkSync(root, desk);
+  b.office.send(mover.id, 'Again.');
+  await b.office.idle();
+  assert.equal(b.turns.mover, 1, 'no turn ran in the swapped folder');
+  assert.equal(b.office.store.employee(mover.id)!.status, 'blocked');
+  assert.ok(b.office.status().guards.some((g) => g.kind === 'blocked' && /now leads somewhere else/.test(g.detail)));
+  // Gone altogether is also a reason not to start.
+  rmSync(desk);
+  b.office.resumeEmployee(mover.id);
+  await b.office.idle();
+  assert.equal(b.turns.mover, 1);
+  assert.match(b.office.store.employee(mover.id)!.statusNote ?? '', /not there any more/);
 
   // Taken back, that employee is not started in that folder again.
   b.office.updateEmployee(fixer.id, { officeCode: false });

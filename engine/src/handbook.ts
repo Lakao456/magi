@@ -76,19 +76,27 @@ export interface WakeUp {
 const clock = (t: number) => new Date(t).toTimeString().slice(0, 5);
 
 /**
- * Control codes and invisible characters: the ones that move a terminal's cursor, recolour it, or hide and reorder text.
- * Line breaks and tabs are not among them.
+ * Characters that can redraw, hide or reorder what is read, named by what they are and not by a list that goes stale:
+ * control codes (both sets), format characters (text direction, zero width, tags), lone halves of a character,
+ * line and paragraph separators, and everything Unicode says is drawn as nothing.
  */
-export const UNSEEN = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g;
+const UNSEEN_CLASS = String.raw`[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]`;
+
+/** Those characters, except the two that lay text out: the line break and the tab. */
+export const UNSEEN = new RegExp(String.raw`(?![\t\n])` + UNSEEN_CLASS, 'gu');
+const UNSEEN_RUN = new RegExp(`${UNSEEN_CLASS}+`, 'gu');
 
 /** Text as it may go to the owner's screen: those characters taken out, so nothing an employee wrote can redraw what is read. */
 export const screenSafe = (s: string) => s.replace(UNSEEN, '');
 
 /**
- * One line, no control characters: for anything that sits outside a body's markers.
- * Also out: the second set of control codes, and the invisible characters that reorder or hide text.
+ * One line, none of those characters: for anything that sits outside a body's markers.
+ * Cut by whole characters, so the cut cannot leave half of one behind.
  */
-export const oneLine = (s: string, max = 400) => s.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]+/g, ' ').trim().slice(0, max);
+export const oneLine = (s: string, max = 400) => {
+  const flat = s.replace(UNSEEN_RUN, ' ').trim();
+  return flat.length <= max ? flat : Array.from(flat.slice(0, max * 2)).slice(0, max).join('');
+};
 
 export function buildWakeUp(w: WakeUp): string {
   const tag = w.tag ?? randomBytes(4).toString('hex');

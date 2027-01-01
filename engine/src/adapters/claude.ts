@@ -41,12 +41,14 @@ function summarize(input: Json | undefined): string {
 /** Characters that mean something inside a permission rule. A folder with one of these cannot be fenced off safely. */
 export const RULE_UNSAFE = /[*?[\]{}()!\\\n\r]/;
 
-/** Every spelling of a folder that the vendor might resolve it to: as given, without a trailing slash, and the real path behind links. */
+/** Every spelling of a folder that the vendor might resolve it to: as given, without a trailing slash, the real path behind links, and that path as the disk spells it. */
 export function spellings(dir: string): string[] {
   const out = new Set<string>();
   const trim = (p: string) => (p.length > 1 ? p.replace(/\/+$/, '') : p);
   out.add(trim(dir));
   try { out.add(trim(realpathSync(dir))); } catch { /* not on disk: the given spelling is all there is */ }
+  // The system's own answer also gives the letter case the disk uses, which matters where "Folder" and "folder" are one place.
+  try { out.add(trim(realpathSync.native(dir))); } catch { /* as above */ }
   return [...out];
 }
 

@@ -63,7 +63,18 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 export const REQUEST_LIMIT = 200_000;
 
 /** Characters that could hide text or move the cursor are written out, so they can be seen. Line breaks and tabs stay. */
-const visible = (s: string) => s.replace(UNSEEN, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+const ESCAPE = String.fromCharCode(92) + 'u';
+const visible = (s: string) => s.replace(UNSEEN, (c) => {
+  const n = c.codePointAt(0) ?? 0;
+  return n > 0xffff ? `${ESCAPE}{${n.toString(16)}}` : ESCAPE + n.toString(16).padStart(4, '0');
+});
+
+/** A field's name, whole. An everyday name as it is; anything else quoted, so a line break or a colon in it cannot pass for layout. */
+const PLAIN_KEY = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
+const keyText = (k: string) => visible(PLAIN_KEY.test(k) ? k : JSON.stringify(k));
+
+/** A tool name the owner can be shown as it is: nothing in it is cut, hidden or laid out. */
+export const ASKABLE_TOOL = /^[A-Za-z][A-Za-z0-9_.:-]{0,199}$/;
 
 /**
  * Everything an employee is asking to do: the tool, and every field of what it would be given, nothing left out.
@@ -71,11 +82,11 @@ const visible = (s: string) => s.replace(UNSEEN, (c) => `\\u${c.charCodeAt(0).to
  * pass for another field. With `max`, the text is cut there and `complete` says so.
  */
 export function approvalText(a: Pick<Approval, 'tool' | 'input'>, max = Infinity): { text: string; complete: boolean; hidden: number } {
-  const lines = [`tool: ${visible(oneLine(a.tool, 200))}`];
+  const lines = [`tool: ${visible(a.tool.replace(/[\t\n]/g, ' '))}`];
   for (const [k, v] of Object.entries(a.input)) {
     const value = visible(typeof v === 'string' ? v : JSON.stringify(v, null, 1) ?? String(v)).replace(/\t/g, '    ');
     const [first, ...rest] = value.split('\n');
-    lines.push(`${visible(oneLine(k, 80))}: ${first}`, ...rest.map((l) => `| ${l}`));
+    lines.push(`${keyText(k)}: ${first}`, ...rest.map((l) => `| ${l}`));
   }
   const text = lines.join('\n');
   return text.length <= max ? { text, complete: true, hidden: 0 } : { text: text.slice(0, max), complete: false, hidden: text.length - max };
@@ -91,6 +102,24 @@ export function approvalSummary(a: Pick<Approval, 'tool' | 'input'>): string {
 }
 
 const inside = (child: string, parent: string) => child === parent || child.startsWith(parent.endsWith(sep) ? parent : parent + sep);
+
+/**
+ * Is `child` the folder `parent`, or somewhere under it? Asked of the disk, not only of the names: the same folder
+ * reached by a link, or written in another letter case where the disk does not tell case apart, is still that folder.
+ * Names alone decide only for what is not on disk yet.
+ */
+export function within(child: string, parent: string): boolean {
+  for (const c of spellings(child)) for (const p of spellings(parent)) if (inside(c, p)) return true;
+  let target: { dev: bigint; ino: bigint };
+  try { target = statSync(parent, { bigint: true }); } catch { return false; }
+  for (let at = child; ; at = dirname(at)) {
+    try {
+      const here = statSync(at, { bigint: true });
+      if (here.dev === target.dev && here.ino === target.ino) return true;
+    } catch { /* not there: its parents may be */ }
+    if (dirname(at) === at) return false;
+  }
+}
 
 function pidAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch (err) { return (err as NodeJS.ErrnoException).code === 'EPERM'; }
@@ -173,26 +202,33 @@ export class Engine extends EventEmitter {
    * working folders an employee's other tools (commands, in a sandbox that allows those folders) could reach the same files.
    */
   private checkFolder(real: string, what: string, mayHoldCode = false) {
-    for (const home of spellings(this.home)) {
-      if (inside(home, real)) throw new Error(`${what} cannot be the office's data folder or a folder above it: ${real}`);
-      if (inside(real, join(home, 'runs'))) throw new Error(`${what} cannot be inside the office's own records: ${real}`);
-    }
-    for (const root of spellings(this.codeRoot)) {
-      if (!mayHoldCode && (inside(join(root, 'engine'), real) || inside(real, join(root, 'engine')) || inside(real, join(root, 'bin')))) {
-        throw new Error(`${what} holds the office's own program (${root}). Only an employee you have allowed to change the office's code may work there.`);
-      }
+    if (within(this.home, real)) throw new Error(`${what} cannot be the office's data folder or a folder above it: ${real}`);
+    if (within(real, join(this.home, 'runs'))) throw new Error(`${what} cannot be inside the office's own records: ${real}`);
+    const root = this.codeRoot;
+    if (!mayHoldCode && (within(join(root, 'engine'), real) || within(real, join(root, 'engine')) || within(real, join(root, 'bin')))) {
+      throw new Error(`${what} holds the office's own program (${root}). Only an employee you have allowed to change the office's code may work there.`);
     }
   }
 
-  /** Checked again before every turn: folders move, and an employee may have been hired before a rule existed. */
+  /**
+   * Checked again before every turn: folders move, a folder can be swapped for a link to somewhere else, and an
+   * employee may have been hired before a rule existed. Each folder must still be the place it was when it was set.
+   */
   private folderTrouble(e: Employee): string | null {
     const project = this.store.project(e.projectId);
+    const still = (stored: string, what: string): string => {
+      let now: string;
+      try { now = realpathSync.native(stored); } catch { throw new Error(`${what} is not there any more: ${stored}`); }
+      // Letter case apart (the disk's own spelling may differ from the one on record), the path must not have moved.
+      if (now.toLowerCase() !== stored.toLowerCase()) throw new Error(`${what} now leads somewhere else: ${stored} is ${now}. Put it back as it was.`);
+      return now;
+    };
     try {
       if (project) {
-        this.checkFolder(project.folder, 'The project folder');
-        for (const d of project.extraFolders) this.checkFolder(d, 'A shared folder');
+        this.checkFolder(still(project.folder, 'The project folder'), 'The project folder');
+        for (const d of project.extraFolders) this.checkFolder(still(d, 'A shared folder'), 'A shared folder');
       }
-      if (e.cwd) this.checkFolder(e.cwd, `${e.name}'s working folder`, e.officeCode);
+      if (e.cwd) this.checkFolder(still(e.cwd, `${e.name}'s working folder`), `${e.name}'s working folder`, e.officeCode);
       return null;
     } catch (err) {
       return err instanceof Error ? err.message : String(err);
@@ -232,7 +268,9 @@ export class Engine extends EventEmitter {
         const live = [...this.live].find(([, l]) => l.runId === q.run);
         const e = live ? this.store.employee(live[0]) : undefined;
         if (!e || !asksOwner(e)) return refuse('This is not something you can ask for here.');
-        const tool = oneLine(String(q.tool ?? ''), 120) || 'unknown';
+        const tool = String(q.tool ?? '');
+        // Shown to the owner exactly as it is, or not at all.
+        if (!ASKABLE_TOOL.test(tool)) return refuse('That tool has a name the office cannot put in front of the owner as it is, so it was not allowed.');
         if (this.stopped()) return refuse('The office is stopped.');
         if (e.allow.includes(tool) && !ALWAYS_ASK.has(tool)) { sock.end(JSON.stringify({ behavior: 'allow' }) + '\n'); return; }
         // The owner decides on exactly what would run. Anything too large to read in full is refused, never shown in part.
@@ -395,7 +433,7 @@ export class Engine extends EventEmitter {
   /** The one true spelling of a folder: absolute, existing, links resolved, no trailing slash. */
   private realFolder(path: string, what: string, fenced = false): string {
     if (!isAbsolute(path) || !existsSync(path) || !statSync(path).isDirectory()) throw new Error(`${what} must be an existing folder, given as an absolute path: ${path}`);
-    const real = realpathSync(path);
+    const real = realpathSync.native(path);   // the system's answer: links resolved, and spelled as the disk spells it
     if (fenced && RULE_UNSAFE.test(real)) throw new Error(`${what} cannot contain any of * ? [ ] { } ( ) ! or a backslash, because it has to be fenced off as read-only: ${real}`);
     return real;
   }
