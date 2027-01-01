@@ -198,7 +198,7 @@ test('a chat is packed into one file and unpacked as a new employee who remember
   mkdirSync(other);
   const second = b.office.createProject({ name: 'Second', folder: other });
   const lead = b.office.addEmployee({ projectId: second.id, name: 'second-pm', title: 'Project manager', vendor: 'claude', tier: 'manager' });
-  assert.deepEqual([seen.folder, seen.folderHere], [cwd, true], 'the folder the file names is shown before anything is done with it');
+  assert.equal(seen.folder, realpathSync.native(cwd), 'the folder the file names is shown as the disk resolves it, before anything is done with it');
   const back = await unpackChat(b.office, packed.file, { projectId: second.id });
   assert.equal(b.office.config.defaultPermission, 'bypass');
   assert.deepEqual([back.name, back.tier, back.managerId, back.permission, back.officeCode, back.sessionId], ['dev-2', 'worker', lead.id, 'edit_run', false, null],
@@ -220,8 +220,9 @@ test('a chat is packed into one file and unpacked as a new employee who remember
   assert.equal(b.claude.calls.at(-1)!.forkFrom, back.forkFrom);
 
   // A second copy gets a name of its own; a file that is not a packed chat changes nothing.
-  const third = await unpackChat(b.office, packed.file, { projectId: second.id, keepFolder: true });
-  assert.deepEqual([third.name, third.cwd, third.permission], ['dev-3', cwd, 'edit_run'], 'with the owner\'s yes they work where the file says');
+  await assert.rejects(unpackChat(b.office, packed.file, { projectId: second.id, keepFolder: other }), /not the one that was agreed to/, 'a yes to one folder is not a yes to another');
+  const third = await unpackChat(b.office, packed.file, { projectId: second.id, keepFolder: seen.folder });
+  assert.deepEqual([third.name, third.cwd, third.permission], ['dev-3', seen.folder, 'edit_run'], 'with the owner\'s yes to that very folder they work where the file says');
   const junk = join(b.home, 'junk.aochat');
   writeFileSync(junk, 'not a packed chat');
   const count = b.office.store.active().length;

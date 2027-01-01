@@ -13,7 +13,7 @@ import {
   closeSync, createReadStream, createWriteStream, existsSync, mkdirSync, openSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, sep } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { createGunzip, createGzip } from 'node:zlib';
 import type { Engine } from './engine.ts';
 import { oneLine } from './handbook.ts';
@@ -246,27 +246,41 @@ async function readPack(file: string, to?: (head: PackHead) => string | null): P
 /** What a packed chat holds, without unpacking it. */
 export async function describePack(file: string) {
   const h = await readPack(file);
-  // The folder the file says the conversation ran in, and whether this machine has such a folder. A claim, shown to the
-  // owner before anything is done with it.
-  const folder = h.record?.cwd ? oneLine(h.record.cwd, 300) : null;
-  let folderHere = false;
-  try { folderHere = folder !== null && statSync(h.record!.cwd!).isDirectory(); } catch { /* not on this machine */ }
-  return { employee: h.employee, project: h.project, packedAt: h.packedAt, turns: h.runs.length, mail: h.mail.length, record: h.record ? { vendor: h.record.vendor, bytes: h.record.bytes } : null, folder, folderHere };
+  return { employee: h.employee, project: h.project, packedAt: h.packedAt, turns: h.runs.length, mail: h.mail.length, record: h.record ? { vendor: h.record.vendor, bytes: h.record.bytes } : null, folder: packedFolder(h.record?.cwd) };
 }
 
-/** What someone brought in from a file may do, whatever this office gives its own hires: they ask before commands. */
-export const UNPACKED_PERMISSION = { claude: 'edit_run', codex: 'edit' } as const;
+/**
+ * The folder a packed chat says its conversation ran in, as this machine's disk resolves it. Null when there is no such
+ * folder here, and also when its path could not be put in front of the owner whole and exactly as it is (too long, or
+ * holding characters a screen does not show): a folder that cannot be shown truthfully is never offered.
+ * What the owner is shown, what they agree to and what is used are this one string.
+ */
+function packedFolder(cwd: string | null | undefined): string | null {
+  if (!cwd) return null;
+  try {
+    const there = realpathSync.native(cwd);
+    if (there.length > 300 || oneLine(there, 400) !== there) return null;
+    return statSync(there).isDirectory() ? there : null;
+  } catch { return null; }
+}
+
+/**
+ * What someone brought in from a file may do, whatever this office gives its own hires. A Claude employee asks before
+ * every command. Codex has no way to ask, so a Codex employee may only read until the owner says otherwise.
+ */
+export const UNPACKED_PERMISSION = { claude: 'edit_run', codex: 'read_only' } as const;
 
 /**
  * Bring a packed chat into a project as a new employee. They remember the packed conversation and carry on from it; the
  * mail between them and the owner, and each turn's last words, are shown in their chat as history.
  *
  * A packed chat is someone's words and someone's conversation record, and it may have come from anywhere. So nothing in
- * it sets what the new employee may do: they join as a worker under the project's manager and ask before commands,
- * even in an office whose own hires act without asking. The owner raises that once they trust what the file holds.
- * The folder it names is used only inside the chosen project, or when the owner has seen it and said so (keepFolder).
+ * it sets what the new employee may do: they join as a worker under the project's manager and ask before commands
+ * (Codex, which cannot ask: read only), even in an office whose own hires act without asking. The owner raises that
+ * once they trust what the file holds. They work in the project's own folder. The folder the file names is used only
+ * when the owner was shown it and agreed: keepFolder is that very path, as describePack gave it, and anything else stops.
  */
-export async function unpackChat(office: Engine, file: string, as: { projectId: string; name?: string; keepFolder?: boolean }): Promise<Employee> {
+export async function unpackChat(office: Engine, file: string, as: { projectId: string; name?: string; keepFolder?: string | null }): Promise<Employee> {
   const project = office.store.project(as.projectId);
   if (!project) throw new Error('No such project.');
   const seen = await readPack(file);
@@ -277,14 +291,14 @@ export async function unpackChat(office: Engine, file: string, as: { projectId: 
   let name = base;
   if (!as.name) for (let n = 2; taken.has(name.toLowerCase()) && n < 100; n++) name = `${base.slice(0, 21)}-${n}`;
 
-  // Where the file says the conversation ran. Inside the chosen project that is taken as said. Anywhere else on this
-  // machine it is a claim that would decide which folder the employee may edit freely, so the owner has to have said yes.
+  // Where the file says the conversation ran is a claim, and it would decide which folder the employee may edit freely
+  // and whose project settings load. So it counts only as the path the owner was shown and agreed to, resolved again now.
   let own: string | null = null;
-  try {
-    const there = seen.record?.cwd ? realpathSync.native(seen.record.cwd) : null;
-    const inside = there !== null && there.startsWith(project.folder + sep);
-    if (there !== null && there !== project.folder && (inside || as.keepFolder === true) && statSync(there).isDirectory()) own = there;
-  } catch { /* not on this machine */ }
+  if (as.keepFolder !== undefined && as.keepFolder !== null) {
+    const there = packedFolder(seen.record?.cwd);
+    if (there === null || there !== as.keepFolder) throw new Error('The folder this file names is not the one that was agreed to. Nothing was changed.');
+    if (there !== project.folder) own = there;
+  }
   const cwd = own ?? project.folder;
 
   let placed: string | null = null;

@@ -71,7 +71,7 @@ Carrying chats over from Claude Code
 Keeping a chat, or moving it to another machine
   office pack <who | archive id> [file${PACK_EXT}]   the whole chat in one file: what was said, and what the employee remembers
   office unpack <file> <project> [name] [--keep-folder]
-                                                a new employee that carries on from a packed chat, asking before commands;
+                                                a new employee that carries on from a packed chat, asking before commands (Codex: read only);
                                                 --keep-folder: work in the folder the file names, not the project's own
   office unpack <file>                          only say what the file holds
 
@@ -497,14 +497,20 @@ async function main() {
         const d = await describePack(file);
         console.log(`${d.employee.name} (${clip(d.employee.title, 60)}; ${d.employee.vendor} ${d.employee.model || 'default model'}), from the project ${d.project || 'unknown'}.`);
         console.log(`Packed ${day(d.packedAt)}: ${d.turns} turn${d.turns === 1 ? '' : 's'}, ${d.mail} message${d.mail === 1 ? '' : 's'}${d.record ? `, conversation record ${size(d.record.bytes)}` : ', no conversation record'}.`);
-        if (d.folder) console.log(`It says it worked in ${d.folder}${d.folderHere ? '' : ' (not on this machine)'}. That is used only inside the project you choose, or with --keep-folder.`);
+        if (d.folder) console.log(`It worked in ${d.folder}. That folder is used only with --keep-folder; otherwise the project's own.`);
         console.log('Bring it in: office unpack <file> <project> [name]. Only a file you packed yourself or trust.');
       } else {
         const project = projectNamed(office, pos[1]);
-        const e = await unpackChat(office, file, { projectId: project.id, name: pos[2], keepFolder: !!flag('keep-folder') });
+        let keepFolder: string | null = null;
+        if (flag('keep-folder')) {
+          keepFolder = (await describePack(file)).folder;
+          if (!keepFolder) throw new Error('The folder this file names is not on this machine (or cannot be shown whole), so there is nothing to keep. Leave out --keep-folder.');
+          console.log(`Working folder, as the file names it: ${keepFolder}`);
+        }
+        const e = await unpackChat(office, file, { projectId: project.id, name: pos[2], keepFolder });
         console.log(`${e.name} has joined ${project.name} (${e.vendor} ${e.model}; ${e.permission}), reporting to ${e.managerId ? office.nameOf(e.managerId) : 'you'}.`);
         console.log('They remember the packed conversation and carry on from it when you first write to them.');
-        console.log(`They ask before commands. To change that: office set ${e.name} --permission bypass`);
+        console.log(`${e.permission === 'read_only' ? 'They can read but change nothing: Codex cannot ask before a step.' : 'They ask before commands.'} To change that: office set ${e.name} --permission bypass`);
       }
 
     } else if (cmd === 'move') {

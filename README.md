@@ -185,10 +185,10 @@ the employee's name, job and model, and the vendor's own conversation record. No
 the chat itself: it holds everything that was said.
 
 Only bring in a file you packed yourself or trust: it decides what the new employee remembers and was told. For that
-reason someone brought in **asks before commands** (`edit_run`; `edit` on Codex) even when your own hires act without
-asking, and works in the project's own folder. Raise the permission in the chat's message box once you are happy with
-it. The folder the file names is used only inside the project you chose, or when you tick it in the dialog
-(`--keep-folder` in the terminal).
+reason someone brought in **asks before commands** even when your own hires act without asking (`edit_run`; a Codex
+employee, who cannot ask, joins `read_only`), and works in the project's own folder. Raise the permission in the
+chat's message box once you are happy with it. The folder the file names is used only when you tick it in the dialog
+(`--keep-folder` in the terminal); it is shown as the disk resolves it, and that exact path is what you agree to.
 
 ## Asking you first
 
