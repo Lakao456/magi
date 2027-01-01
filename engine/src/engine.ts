@@ -20,7 +20,7 @@ import type { Neighbours, Target } from './handbook.ts';
 import { alive, claudeRecord, commandFile, remoteCommand, remoteDone, remotePid } from './remote.ts';
 import type { RemoteMode, RemoteSpec, RemoteState } from './remote.ts';
 import { POLICIES, Store, newId } from './store.ts';
-import { OFFICE, USER, USER_NAME } from './types.ts';
+import { OFFICE, PERMISSIONS, USER, USER_NAME } from './types.ts';
 import type {
   Approval, Config, Employee, EmployeeStatus, Guard, GuardKind, Item, Message, MessageKind, Permission, Profile, Project,
   Proposal, Review, Run, Tier, Usage, Vendor, VendorState,
@@ -561,14 +561,34 @@ export class Engine extends EventEmitter {
    * The owner takes up an employee's suggestion: the new employee joins the suggester's project (under the suggester
    * when that is a manager or the orchestrator, beside it otherwise), and the hand-off brief is its first mail.
    */
-  hireProposal(id: string, over: Partial<Pick<NewEmployee, 'name' | 'title' | 'description' | 'vendor' | 'model' | 'effort' | 'permission' | 'managerId'>> & { brief?: string } = {}): Employee {
+  /**
+   * What a hire suggested by this employee may be given. The one who suggests it also writes its first message, so
+   * the new employee starts with no more than the suggester has: 'most' is that ceiling, 'start' what it gets when
+   * the owner picks nothing. On Codex every level above "reads only" runs commands in its folders without asking,
+   * which no Claude level short of bypass does: a Claude employee's in-between level comes to "reads only" there.
+   */
+  suggestedPermission(by: Employee, vendor: Vendor): { most: Permission; start: Permission } {
+    const on = (x: Permission): Permission => (vendor !== 'codex' || x === 'bypass' || x === 'read_only' ? x : by.vendor === 'codex' ? 'edit' : 'read_only');
+    const most = on(by.permission);
+    const usual = on(this.config.defaultPermission);
+    return { most, start: PERMISSIONS.indexOf(usual) < PERMISSIONS.indexOf(most) ? usual : most };
+  }
+
+  /** Take up a suggestion. More than the suggester has is given only when the owner says so on purpose (raise). */
+  hireProposal(id: string, over: Partial<Pick<NewEmployee, 'name' | 'title' | 'description' | 'vendor' | 'model' | 'effort' | 'permission' | 'managerId'>> & { brief?: string; raise?: boolean } = {}): Employee {
     const p = this.need(this.store.proposal(id), 'suggestion');
     if (p.state !== 'open') throw new Error('That suggestion has been answered already.');
     const by = this.need(this.store.employee(p.employeeId), 'employee');
     if (by.status === 'archived') throw new Error(`${by.name} has left; hire from the side panel instead.`);
+    const vendor = over.vendor ?? by.vendor;
+    const { most, start } = this.suggestedPermission(by, vendor);
+    const permission = over.permission ?? start;
+    if (PERMISSIONS.indexOf(permission) > PERMISSIONS.indexOf(most) && over.raise !== true) {
+      throw new Error(`${by.name} suggested this hire and wrote its first message, and may do less than that itself. Nothing was changed; confirm the higher permission to give it.`);
+    }
     const e = this.addEmployee({
       projectId: by.projectId, tier: 'worker', name: over.name ?? p.name, title: over.title ?? p.title, description: over.description ?? p.job,
-      vendor: over.vendor ?? by.vendor, model: over.model, effort: over.effort, permission: over.permission,
+      vendor, model: over.model, effort: over.effort, permission,
       managerId: over.managerId !== undefined ? over.managerId : by.tier === 'worker' ? by.managerId : by.id,
     });
     this.store.update('proposals', id, { state: 'hired', hiredId: e.id, decidedAt: this.now() });

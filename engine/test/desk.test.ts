@@ -106,6 +106,32 @@ test('an employee suggests a hire: the owner sees a card, and takes it up or let
   assert.equal(host.call('proposal', [two[1].id, 'dismiss']), true);
   assert.equal((host.call('inbox', []) as any).proposals.length, 0);
   assert.throws(() => host.call('proposal', [two[1].id, 'keep']), /hire or dismiss/);
+  assert.equal(b.office.store.employee(g.id)!.permission, 'bypass', 'a suggester on the office\'s usual permission changes nothing');
+
+  // The suggester writes the new employee's first message, so a hire it suggests starts with no more than it has.
+  const critic = b.hire('critic', 'claude', pm, { permission: 'read_only' });
+  const careful = b.hire('careful', 'claude', pm, { permission: 'edit_run' });
+  b.plays.critic = () => ({ text: 'Suggested.', out: [suggest('fixer'), suggest('runner'), suggest('shell')] });
+  b.plays.careful = () => ({ text: 'Suggested.', out: [suggest('helper'), suggest('porter')] });
+  b.office.send(critic.id, 'Review it.');
+  b.office.send(careful.id, 'Carry on.');
+  await b.office.idle();
+  const low = (host.call('chat', [critic.id]) as any).proposals;
+  assert.deepEqual(low[0].caps, { claude: { most: 'read_only', start: 'read_only' }, codex: { most: 'read_only', start: 'read_only' } });
+  const permissionOf = (r: unknown) => b.office.store.employee((r as { id: string }).id)!.permission;
+  assert.equal(permissionOf(host.call('proposal', [low[0].id, 'hire', {}])), 'read_only');
+  assert.throws(() => host.call('proposal', [low[1].id, 'hire', { permission: 'bypass' }]), /may do less than that itself/);
+  assert.throws(() => host.call('proposal', [low[1].id, 'hire', { permission: 'edit', raise: 'yes' }]), /may do less than that itself/);
+  assert.equal((host.call('chat', [critic.id]) as any).proposals.length, 2, 'a hire that was refused leaves the card open');
+  assert.equal(permissionOf(host.call('proposal', [low[1].id, 'hire', { permission: 'bypass', raise: true }])), 'bypass', 'more, when the owner says so on purpose');
+  assert.equal(permissionOf(host.call('proposal', [low[2].id, 'hire', { vendor: 'codex' }])), 'read_only');
+
+  // An employee that asks before commands: the same on Claude, read-only on Codex, which cannot ask.
+  const mid = (host.call('chat', [careful.id]) as any).proposals;
+  assert.deepEqual(mid[0].caps, { claude: { most: 'edit_run', start: 'edit_run' }, codex: { most: 'read_only', start: 'read_only' } });
+  assert.equal(permissionOf(host.call('proposal', [mid[0].id, 'hire', {}])), 'edit_run');
+  assert.throws(() => host.call('proposal', [mid[1].id, 'hire', { vendor: 'codex', permission: 'edit' }]), /may do less than that itself/);
+  assert.equal(permissionOf(host.call('proposal', [mid[1].id, 'hire', { vendor: 'codex' }])), 'read_only');
   b.office.close();
 });
 

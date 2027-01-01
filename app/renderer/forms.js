@@ -75,8 +75,12 @@ function form(anchor, title, body, goLabel, send) {
   /** @type {HTMLElement | null} */ (panel.querySelector('input.field, textarea.field'))?.focus();
 }
 
-/** The three choices every employee has: the program it runs on, its model, how hard it thinks. @param {any} st @param {string} vendorNow */
-function runsOn(st, vendorNow) {
+/**
+ * The choices every employee has: the program it runs on, its model, how hard it thinks, what it may do. A hire that
+ * an employee suggested starts from what that employee has (caps), not from the office's usual permission.
+ * @param {any} st @param {string} vendorNow @param {Record<string, { most: string, start: string }>} [caps]
+ */
+function runsOn(st, vendorNow, caps) {
   const vendor = select(), model = select(), effort = select(), permission = select();
   fill(vendor, st.vendors.map((/** @type {any} */ v) => h('option', { value: v.vendor, selected: v.vendor === vendorNow }, vendorName(v.vendor))));
   /** @param {{ model?: string | null, permission?: string | null }} [keep] */
@@ -86,7 +90,8 @@ function runsOn(st, vendorNow) {
     const m = keep.model && v.models.includes(keep.model) ? keep.model : d.model;
     fill(model, v.models.map((/** @type {string} */ x) => h('option', { value: x, selected: x === m }, modelName(x))));
     fill(effort, st.efforts.map((/** @type {string} */ x) => h('option', { value: x, selected: x === d.effort }, effortName(x))));
-    const p = keep.permission && v.levels.includes(keep.permission) ? keep.permission : v.levels.includes(st.defaultPermission) ? st.defaultPermission : v.levels[0];
+    const usual = caps?.[v.vendor]?.start ?? st.defaultPermission;
+    const p = keep.permission && v.levels.includes(keep.permission) ? keep.permission : v.levels.includes(usual) ? usual : v.levels[v.levels.length - 1];
     fill(permission, v.levels.map((/** @type {string} */ x) => h('option', { value: x, selected: x === p }, permissionName(x))));
   };
   vendor.addEventListener('change', () => lay());
@@ -106,7 +111,19 @@ export async function hireForm(anchor, o) {
   const title = h('input', { class: 'field', maxLength: 120, placeholder: 'What they are, in a few words', value: p?.title ?? '' });
   const job = h('textarea', { class: 'field', rows: 3, maxLength: 4000, placeholder: 'What this employee is for', value: p?.job ?? '' });
   const first = h('textarea', { class: 'field', rows: p ? 5 : 2, maxLength: 200000, placeholder: 'What should it start on? Optional.', value: p?.brief ?? '' });
-  const on = runsOn(st, p?.vendor ?? o.under?.vendor ?? 'claude');
+  const on = runsOn(st, p?.vendor ?? o.under?.vendor ?? 'claude', p?.caps);
+  // The one who suggests a hire also writes its first message. Giving the new employee more than that one has is the
+  // owner's call, made on purpose: said here before the hire, and sent as such.
+  const most = () => p?.caps?.[on.vendor.value]?.most;
+  const raised = () => !!most() && st.permissions.indexOf(on.permission.value) > st.permissions.indexOf(most());
+  const more = h('div', { class: 'f-note', hidden: true });
+  const tell = () => {
+    more.hidden = !raised();
+    if (raised()) more.textContent = `More than ${p.by} may do (${permissionName(most()).toLowerCase()}). ${p.by} wrote the hand-off below, so read it before you hire.`;
+  };
+  on.permission.addEventListener('change', tell);
+  on.vendor.addEventListener('change', tell);
+  tell();
   const vault = check('May write to the vault');
   const template = select();
   fill(template, h('option', { value: '' }, 'A blank employee'), st.templates.map((/** @type {any} */ t) => h('option', { value: t.key }, t.title)));
@@ -128,11 +145,12 @@ export async function hireForm(anchor, o) {
     row('Name', name), row('Title', title), rowTop('Job', job),
     row('Works with', pickWrap(on.vendor), pickWrap(on.model), pickWrap(on.effort)),
     row('Permission', pickWrap(on.permission)),
+    p && more,
     !p && row('', vault.el),
     rowTop(p ? 'Hand-off' : 'First message', first),
   ], 'Hire', async () => {
     const spec = { name: name.value.trim(), title: title.value.trim(), job: job.value.trim(), vendor: on.vendor.value, model: on.model.value, effort: on.effort.value, permission: on.permission.value };
-    const made = p ? await call('proposal', p.id, 'hire', { ...spec, brief: first.value })
+    const made = p ? await call('proposal', p.id, 'hire', { ...spec, brief: first.value, raise: raised() })
       : await call('hire', { ...spec, under: o.under?.id, projectId: o.projectId, vaultWrite: vault.box.checked, first: first.value });
     act.refresh();
     act.openChat(made.id);

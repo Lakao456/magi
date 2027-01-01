@@ -147,6 +147,11 @@ Any employee can **suggest a hire** when a conversation grows past its job, goes
 card appears in its chat and in the Inbox with a name, a job and a hand-off. You press Hire (and may change anything
 first) or Dismiss. Employees never hire by themselves.
 
+The employee who suggests a hire also writes its first message, so the new one starts with **no more permission than
+the suggester has** (and read-only on Codex when a Claude employee below bypass suggested it, because Codex cannot ask
+first). You can give more in the form: it says so beside the choice, and only that deliberate choice goes through.
+A suggester on bypass, the usual case, changes nothing.
+
 ## Remote Control and the program itself
 
 "Remote" in a chat's header puts that employee out in a Terminal window on this Mac:
