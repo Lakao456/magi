@@ -24,7 +24,13 @@ function itemCard(it) {
   const acts = [btn('Copy', () => attempt(async () => { await desk('copyItem', it.id); copied(); }))];
   if (it.isFile && it.present) acts.push(btn('Show in folder', () => attempt(() => desk('revealItem', it.id))));
   if (it.link) acts.push(btn('Open in browser', () => attempt(() => desk('openItem', it.id))));
-  else if (it.openable) acts.push(btn(it.kind === 'html' ? 'Open in browser' : 'Open', () => attempt(() => desk('openItem', it.id))));
+  else if (it.openable) {
+    acts.push(btn(it.kind === 'html' ? 'Open in browser' : 'Open', () => attempt(() => desk('openItem', it.id)), '', {
+      title: it.kind === 'html'
+        ? 'Opens a read-only copy of this one file in your browser. If the page needs the files beside it, use "Show in folder".'
+        : 'Opens a read-only copy. To work on the file itself, use "Show in folder".',
+    }));
+  }
   let body;
   if (it.text) body = h('pre', { class: 'snippet' }, it.text);
   else if (it.media === 'image') body = h('img', { class: 'preview', src: `office://item/${it.id}`, alt: it.title });

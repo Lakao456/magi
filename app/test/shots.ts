@@ -116,6 +116,8 @@ const cards = `[...document.querySelectorAll('.card.ask')].map((c) => (c.offsetP
 const plan = [
   { size: [1600, 1000], wait: 1500, shot: '01-start' },
   { js: open(writer.id), wait: 1200, shot: '02-chat' },
+  // The picture in the dock comes through the window's own file reader; a broken one has no size.
+  { js: `({ pictureShown: [...document.querySelectorAll('.dock img, img')].some((i) => i.complete && i.naturalWidth > 0) })` },
   { js: `document.querySelector('.msgs .linkish')?.click(); 0`, wait: 600, shot: '03-chat-log-open' },
   { js: `__office.S.dock.tab = 'stats'; __office.act.render(); 0`, wait: 500, shot: '04-statistics' },
   { js: open(orchestrator.id), wait: 1200, shot: '05-review' },
@@ -177,6 +179,7 @@ if (fact('windowBack') !== 'shown:on') problems.push(`yes did not come back once
 if (!fact('away').includes('hidden:off') || fact('away').includes('hidden:on')) problems.push(`yes was on for a card in a tab that was not showing (${fact('away')})`);
 if (!fact('justBack').includes('shown:off') || fact('justBack').includes(':on')) problems.push(`yes was on the moment its card came back into view (${fact('justBack')})`);
 if (!fact('afterReading').includes('shown:on') || fact('afterReading').includes('hidden:on')) problems.push(`yes was not on after the request had been in view (${fact('afterReading')})`);
+if (fact('pictureShown') !== 'true') problems.push(`the picture an employee showed did not load in the dock (${fact('pictureShown')})`);
 const looked = out.find((x): x is { unreadAfterLooking: number } => typeof x === 'object' && x !== null && 'unreadAfterLooking' in x);
 if (looked?.unreadAfterLooking !== 0) problems.push(`an answer stayed unread with its chat open (${JSON.stringify(looked)})`);
 for (const name of plan.map((step) => step.shot).filter(Boolean)) if (!existsSync(join(shots, `${name}.png`))) problems.push(`no picture for ${name}`);

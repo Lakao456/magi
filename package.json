@@ -10,7 +10,7 @@
   "scripts": {
     "office": "node engine/src/cli.ts",
     "app": "node app/launch.mjs",
-    "test": "node --disable-warning=ExperimentalWarning --test engine/test/*.test.ts",
+    "test": "node --disable-warning=ExperimentalWarning --test engine/test/*.test.ts app/test/*.test.ts",
     "test:live": "node --disable-warning=ExperimentalWarning engine/test/live/live.ts",
     "test:carry": "node --disable-warning=ExperimentalWarning engine/test/live/carry.ts",
     "test:window": "node --disable-warning=ExperimentalWarning app/test/shots.ts",

@@ -24,7 +24,7 @@ window, a packaged app you can double-click, Windows.
 
 ```sh
 npm install                      # the type checker and Electron for the window
-npm test                         # 53 tests with stand-in employees: no model calls, no cost
+npm test                         # 56 tests with stand-in employees: no model calls, no cost
 bin/office selftest              # one small real call to each program
 
 bin/office project add Demo /absolute/path/to/a/folder --share /absolute/path/to/shared/notes
@@ -74,8 +74,11 @@ What the window is built not to do:
 - **It changes very little.** From the window you can send, answer, stop, pause, resume, archive, restore, and set an
   employee's model and effort. Permissions, folders and hiring stay in the terminal.
 - **Files are opened by the office, not by the page.** The page names an item by its id, never by a path. Only pictures
-  and clips are displayed; documents of safe kinds can be opened, and anything that could run is only shown in its folder. A file is judged by where its name really leads, so a link
-  named like a picture that points at a program is neither displayed nor opened.
+  and clips are displayed; documents of safe kinds can be opened, and anything that could run is only shown in its
+  folder. A file is judged by where its name really leads, so a link named like a picture that points at a program is
+  neither displayed nor opened. "Open" hands the other app a read-only copy kept in the window's own folder (up to
+  1 GB), so nothing can be swapped in under the name between the check and the opening. To work on the file itself,
+  use "Show in folder".
 
 `npm run test:window` builds a made-up office in a temp folder, walks a hidden window through every screen with a
 stand-in for the claude program, checks the rules above that can be checked, and saves a picture of each screen
@@ -206,6 +209,7 @@ engine/office-tool/         the shared tool server (plain Node, no dependencies)
 engine/src/cli.ts           the terminal front end
 engine/src/host.ts          what the window may ask the office, and what it is told back
 app/main.cjs                the window's own process: the page's guard, files, menus (Electron)
+app/files.cjs               reading and opening a file an employee has shown, without trusting its name twice
 app/preload.cjs             the three functions the page is given
 app/renderer/               the page: plain modules, no framework, no build step
 app/test/shots.ts           the walk-through test with pictures

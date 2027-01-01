@@ -12,6 +12,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { Readable } = require('node:stream');
+const { MOVED, openPlain, privateCopy } = require('./files.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
 const PAGES = path.join(__dirname, 'renderer');
@@ -162,11 +163,16 @@ const DESK = {
     if (!it.isFile || !it.present) throw new Error('That file is not on disk any more.');
     // Opening hands the file to whatever app owns its type. That is only done for kinds that cannot run as a program.
     if (!it.openable) throw new Error('This kind of file is not opened from here. Use "Show in folder" and open it yourself.');
-    const trouble = await shell.openPath(sameFile(it));
+    // What is opened is a read-only copy in the window's own folder, never the name in the employee's folder: that
+    // name could be pointed at something else between the check and the opening.
+    const trouble = await shell.openPath(await privateCopy(opened(), String(id), sameFile(it)));
     if (trouble) throw new Error(trouble);
     return true;
   },
 };
+
+/** The window's own folder for copies of files being opened. No employee works in it or may write to it. */
+const opened = () => path.join(app.getPath('userData'), 'opened');
 
 /**
  * The file an item really leads to, checked again at the moment of use. The office decided what may be done with it
@@ -176,7 +182,7 @@ const DESK = {
 function sameFile(it) {
   let now = '';
   try { now = it.file ? fs.realpathSync.native(it.file) : ''; } catch { /* gone */ }
-  if (!it.file || now !== it.file) throw new Error('That file has moved or been replaced since it was shown. Use "Show in folder" and look for yourself.');
+  if (!it.file || now !== it.file) throw new Error(MOVED);
   return it.file;
 }
 
@@ -214,26 +220,35 @@ async function servePage(request) {
 
 /**
  * The bytes of one picture or clip, read here and handed to the page. The page itself never gets to name a file,
- * and nothing in the window loads file: addresses. A clip is sent in the pieces the player asks for.
+ * and nothing in the window loads file: addresses. The file is opened once, as a plain file and not through a link,
+ * and read from that; a clip is sent in the pieces the player asks for.
  * @param {string} file @param {Request} request
  */
 async function serveMedia(file, request) {
+  const gone = () => new Response('Not here.', { status: 404 });
   const type = MEDIA[/** @type {keyof typeof MEDIA} */ (path.extname(file).toLowerCase())];
-  const st = await fs.promises.stat(file).catch(() => null);
-  if (!type || !st || !st.isFile()) return new Response('Not here.', { status: 404 });
-  let start = 0, end = st.size - 1, status = 200;
-  const range = /^bytes=(\d*)-(\d*)$/.exec(request.headers.get('range') ?? '');
-  if (range && (range[1] || range[2])) {
-    if (range[1]) { start = Number(range[1]); if (range[2]) end = Math.min(end, Number(range[2])); }
-    else start = Math.max(0, st.size - Number(range[2]));
-    if (start > end) return new Response('', { status: 416, headers: { 'content-range': `bytes */${st.size}` } });
-    status = 206;
+  const plain = type ? await openPlain(file) : null;
+  if (!plain) return gone();
+  const { fh, st } = plain;
+  try {
+    let start = 0, end = st.size - 1, status = 200;
+    const range = /^bytes=(\d*)-(\d*)$/.exec(request.headers.get('range') ?? '');
+    if (range && (range[1] || range[2])) {
+      if (range[1]) { start = Number(range[1]); if (range[2]) end = Math.min(end, Number(range[2])); }
+      else start = Math.max(0, st.size - Number(range[2]));
+      if (start > end) { await fh.close(); return new Response('', { status: 416, headers: { 'content-range': `bytes */${st.size}` } }); }
+      status = 206;
+    }
+    /** @type {Record<string, string>} */
+    const headers = { 'content-type': type, 'content-length': String(Math.max(0, end - start + 1)), 'accept-ranges': 'bytes', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' };
+    if (status === 206) headers['content-range'] = `bytes ${start}-${end}/${st.size}`;
+    if (st.size === 0) { await fh.close(); return new Response(null, { status, headers }); }
+    // The stream closes the file when it ends or is dropped.
+    return new Response(/** @type {any} */ (Readable.toWeb(fh.createReadStream({ start, end }))), { status, headers });
+  } catch (err) {
+    await fh.close().catch(() => {});
+    throw err;
   }
-  /** @type {Record<string, string>} */
-  const headers = { 'content-type': type, 'content-length': String(Math.max(0, end - start + 1)), 'accept-ranges': 'bytes', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' };
-  if (status === 206) headers['content-range'] = `bytes ${start}-${end}/${st.size}`;
-  const body = st.size === 0 ? null : /** @type {any} */ (Readable.toWeb(fs.createReadStream(file, { start, end })));
-  return new Response(body, { status, headers });
 }
 
 // ------------------------------------------------------------------ the window
@@ -322,6 +337,8 @@ if (!app.requestSingleInstanceLock()) {
     session.defaultSession.webRequest.onBeforeRequest((details, cb) => {
       cb({ cancel: !/^(office|devtools|chrome-devtools|blob|data):/.test(details.url) });
     });
+    // Copies made for opening belong to one run of the window.
+    fs.rmSync(opened(), { recursive: true, force: true });
     menu();
     startOffice();
     openWindow();

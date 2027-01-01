@@ -11,5 +11,5 @@
     "lib": ["es2023", "dom", "dom.iterable"],
     "types": ["node"]
   },
-  "include": ["renderer/**/*.js", "main.cjs", "preload.cjs", "launch.mjs"]
+  "include": ["renderer/**/*.js", "main.cjs", "files.cjs", "preload.cjs", "launch.mjs"]
 }
