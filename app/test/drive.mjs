@@ -4,9 +4,13 @@
 // thing a person does: look, point, click, type.
 //
 // Nothing here reaches into the app: clicks and keys go in as real mouse and keyboard events over Chromium's
-// debugging port, and "look" reads only what is on the screen. The app knows it is being driven (MAGI_DRIVE): it
+// debugging channel, and "look" reads only what is on the screen. The app knows it is being driven (MAGI_DRIVE): it
 // opens without taking the keyboard, leaves the login item alone, and refuses whatever would open a system dialog,
 // the Finder or Terminal, because nobody is there to answer one.
+//
+// The debugging channel is a pipe, not a network port: a port on this machine could be used by any program on it,
+// and whoever drives the window can do what its employees can. A small go-between started with the app holds the
+// pipe and listens on a socket file in a folder only this user can open; the commands below talk to that.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -15,7 +19,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SELF = fileURLToPath(import.meta.url);
+const HERE = path.dirname(SELF);
 const ROOT = path.resolve(HERE, '..', '..');
 const USAGE = `Drive the Magi window without a mouse, on a throw-away office.
 
@@ -59,16 +64,10 @@ const alive = (/** @type {number} */ pid) => { try { process.kill(pid, 0); retur
 
 /** @param {string} run */
 const fileOf = (run) => path.join(run, 'run.json');
-/** @param {string} run @returns {{ pid: number, port: number, app: string, real: boolean }} */
+/** @param {string} run @returns {{ app: string, real: boolean, sock: string, pid?: number, broker?: number }} */
 function info(run) {
   try { return JSON.parse(fs.readFileSync(fileOf(run), 'utf8')); } catch { return fail(`${run} is not a run's folder. "drive start" makes one and prints it.`); }
 }
-
-const freePort = () => new Promise((resolve, reject) => {
-  const s = net.createServer();
-  s.once('error', reject);
-  s.listen(0, '127.0.0.1', () => { const { port } = /** @type {net.AddressInfo} */ (s.address()); s.close(() => resolve(port)); });
-});
 
 /** @param {string} app  a built app (…/Magi.app) or the program inside one */
 function programOf(app) {
@@ -79,33 +78,24 @@ function programOf(app) {
   return program;
 }
 
-/** @param {string} run @param {{ app: string, real: boolean }} o */
+/** @param {string} file @param {number} n */
+function tail(file, n) {
+  try { return fs.readFileSync(file, 'utf8').split('\n').slice(-n).join('\n').trim() || '(nothing)'; } catch { return '(nothing)'; }
+}
+
+/** Open the app of a run, through its go-between, and wait until the first screen is drawn. @param {string} run @param {{ app: string, real: boolean }} o */
 async function open(run, o) {
-  const home = path.join(run, 'home'), profile = path.join(run, 'profile');
-  for (const d of [home, profile, path.join(run, 'shots'), path.join(run, 'work')]) fs.mkdirSync(d, { recursive: true });
-  const port = await freePort();
-  /** @type {NodeJS.ProcessEnv} */
-  const env = { ...process.env, MAGI_HOME: home, MAGI_DRIVE: profile, MAGI_NODE: process.execPath };
-  for (const k of Object.keys(env)) if (k.startsWith('AGENT_OFFICE_') || k === 'MAGI_SHOTS' || k === 'ELECTRON_RUN_AS_NODE') delete env[k];
-  if (!o.real) {
-    const standIn = path.join(run, 'claude-stand-in');
-    fs.writeFileSync(standIn, `#!/bin/sh\nexec "${process.execPath}" "${path.join(HERE, 'stand-in-claude.mjs')}" "$@"\n`, { mode: 0o755 });
-    Object.assign(env, { MAGI_CLAUDE_BIN: standIn, MAGI_CODEX_BIN: path.join(run, 'no-codex-here'), MAGI_AGY_BIN: path.join(run, 'no-agy-here') });
-  }
-  let program, args;
-  if (o.app) { program = programOf(o.app); args = [`--remote-debugging-port=${port}`]; }
-  else {
-    try { program = createRequire(import.meta.url)('electron'); } catch { fail('The window needs Electron. Run "npm install" in this program\'s folder once, then try again.'); }
-    args = [`--remote-debugging-port=${port}`, path.join(ROOT, 'app', 'main.cjs')];
-  }
+  for (const d of ['home', 'profile', 'shots', 'work']) fs.mkdirSync(path.join(run, d), { recursive: true });
+  // The socket file lives in a folder of its own that only this user can open, with a path short enough for a socket.
+  const sock = path.join(fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'magi-s-')), 's');
+  if (Buffer.byteLength(sock) > 100) fail(`This Mac's temp folder has too long a path for a socket file: ${sock}`);
+  fs.writeFileSync(fileOf(run), JSON.stringify({ app: o.app, real: o.real, sock }, null, 1));
   const log = fs.openSync(path.join(run, 'app.log'), 'a');
-  const child = spawn(/** @type {string} */ (program), args, { env, detached: true, stdio: ['ignore', log, log] });
-  child.unref();
-  fs.writeFileSync(fileOf(run), JSON.stringify({ pid: child.pid, port, app: o.app, real: o.real }, null, 1));
-  // Ready when the page is up and has drawn its first screen.
+  const go = spawn(process.execPath, [SELF, '--broker', run], { detached: true, stdio: ['ignore', log, log] });
+  go.unref();
   for (let i = 0; i < 150; i++) {
     await sleep(200);
-    if (!alive(/** @type {number} */ (child.pid))) fail(`The app stopped as it started. What it said:\n${tail(path.join(run, 'app.log'), 30)}`);
+    if (!alive(/** @type {number} */ (go.pid))) fail(`The app stopped as it started. What it said:\n${tail(path.join(run, 'app.log'), 30)}`);
     const c = await connect(run, true);
     if (!c) continue;
     const drawn = await c.evaluate('!!document.querySelector(".welcome, .row")').catch(() => false);
@@ -117,53 +107,153 @@ async function open(run, o) {
 
 /** @param {string} run */
 async function quit(run) {
-  const { pid } = info(run);
-  if (!pid || !alive(pid)) return false;
-  process.kill(pid, 'SIGTERM');
-  for (let i = 0; i < 50 && alive(pid); i++) await sleep(100);
-  if (alive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone meanwhile */ } await sleep(300); }
-  return true;
+  const o = info(run);
+  const c = await connect(run, true);
+  if (c) {
+    await Promise.race([c.ask({ broker: 'stop' }).catch(() => {}), sleep(9000)]);
+    c.close();
+  }
+  for (const pid of [o.pid, o.broker]) {
+    if (!pid) continue;
+    for (let i = 0; i < 20 && alive(pid); i++) await sleep(100);
+    if (alive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone meanwhile */ } }
+  }
+  return !!c;
 }
 
-/** @param {string} file @param {number} n */
-function tail(file, n) {
-  try { return fs.readFileSync(file, 'utf8').split('\n').slice(-n).join('\n').trim() || '(nothing)'; } catch { return '(nothing)'; }
-}
+// ------------------------------------------------------------------ the go-between: holds the app and its pipe
 
-// ------------------------------------------------------------------ the debugging port
-
-/**
- * @param {string} run @param {boolean} [quiet]  null instead of stopping when the page is not there (yet)
- * @returns {Promise<any>}
- */
-async function connect(run, quiet = false) {
-  const { port } = info(run);
-  const no = (/** @type {string} */ why) => (quiet ? null : fail(why));
-  let list;
-  try { list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json(); }
-  catch { return no('The app of this run is not answering. "drive <run> log" shows what it last said; "drive <run> restart" opens it again.'); }
-  const page = list.find((/** @type {any} */ t) => t.type === 'page' && String(t.url).startsWith('office://'));
-  if (!page) return no('The app is running but its window is not open.');
-  const ws = new WebSocket(page.webSocketDebuggerUrl);
-  const opened = await new Promise((resolve) => { ws.addEventListener('open', () => resolve(true), { once: true }); ws.addEventListener('error', () => resolve(false), { once: true }); });
-  if (!opened) return no('The window would not let this program connect.');
+/** @param {string} run */
+async function broker(run) {
+  const o = info(run);
+  const home = path.join(run, 'home'), profile = path.join(run, 'profile');
+  /** @type {NodeJS.ProcessEnv} */
+  const env = { ...process.env, MAGI_HOME: home, MAGI_DRIVE: profile, MAGI_NODE: process.execPath };
+  for (const k of Object.keys(env)) if (k.startsWith('AGENT_OFFICE_') || k === 'MAGI_SHOTS' || k === 'ELECTRON_RUN_AS_NODE') delete env[k];
+  if (!o.real) {
+    const standIn = path.join(run, 'claude-stand-in');
+    fs.writeFileSync(standIn, `#!/bin/sh\nexec "${process.execPath}" "${path.join(HERE, 'stand-in-claude.mjs')}" "$@"\n`, { mode: 0o755 });
+    Object.assign(env, { MAGI_CLAUDE_BIN: standIn, MAGI_CODEX_BIN: path.join(run, 'no-codex-here'), MAGI_AGY_BIN: path.join(run, 'no-agy-here') });
+  }
+  let program, args;
+  if (o.app) { program = programOf(o.app); args = ['--remote-debugging-pipe']; }
+  else {
+    try { program = createRequire(import.meta.url)('electron'); } catch { fail('The window needs Electron. Run "npm install" in this program\'s folder once, then try again.'); }
+    args = ['--remote-debugging-pipe', path.join(ROOT, 'app', 'main.cjs')];
+  }
+  // Chromium reads commands on its file 3 and answers on its file 4, each message ended by a zero byte.
+  const child = spawn(/** @type {string} */ (program), args, { env, stdio: ['ignore', 'inherit', 'inherit', 'pipe', 'pipe'] });
+  const toApp = /** @type {import('node:stream').Writable} */ (child.stdio[3]), fromApp = /** @type {import('node:stream').Readable} */ (child.stdio[4]);
   let seq = 0;
   /** @type {Map<number, { resolve: (v: any) => void, reject: (e: Error) => void }>} */
   const waiting = new Map();
-  ws.addEventListener('message', (e) => {
-    const m = JSON.parse(String(e.data));
-    const w = waiting.get(m.id);
-    if (!w) return;
-    waiting.delete(m.id);
-    if (m.error) w.reject(new Error(m.error.message)); else w.resolve(m.result);
+  let held = Buffer.alloc(0);
+  fromApp.on('data', (d) => {
+    held = Buffer.concat([held, d]);
+    for (let i = held.indexOf(0); i >= 0; i = held.indexOf(0)) {
+      let m;
+      try { m = JSON.parse(held.subarray(0, i).toString('utf8')); } catch { m = null; }
+      held = held.subarray(i + 1);
+      const w = m && waiting.get(m.id);
+      if (!w) continue;
+      waiting.delete(m.id);
+      if (m.error) w.reject(new Error(m.error.message)); else w.resolve(m.result);
+    }
   });
-  const send = (/** @type {string} */ method, params = {}) => new Promise((resolve, reject) => { waiting.set(++seq, { resolve, reject }); ws.send(JSON.stringify({ id: seq, method, params })); });
+  toApp.on('error', () => {});
+  const call = (/** @type {string} */ method, params = {}, /** @type {string | undefined} */ sessionId = undefined) => new Promise((resolve, reject) => {
+    waiting.set(++seq, { resolve, reject });
+    toApp.write(`${JSON.stringify({ id: seq, method, params, ...(sessionId ? { sessionId } : {}) })}\0`);
+  });
+
+  // The window's page, found again each time: the window can be closed and opened while the app runs.
+  let target = '', session = '';
+  const page = async () => {
+    const { targetInfos } = await call('Target.getTargets');
+    const t = targetInfos.find((/** @type {any} */ x) => x.type === 'page' && String(x.url).startsWith('office://'));
+    if (!t) { target = ''; session = ''; return ''; }
+    if (t.targetId !== target || !session) { session = (await call('Target.attachToTarget', { targetId: t.targetId, flatten: true })).sessionId; target = t.targetId; }
+    return session;
+  };
+
+  /** @type {((o: object) => void) | null} */
+  let stopping = null;
+  const server = net.createServer((sock) => {
+    sock.setEncoding('utf8');
+    sock.on('error', () => {});
+    let buf = '';
+    sock.on('data', (d) => {
+      buf += d;
+      for (let i = buf.indexOf('\n'); i >= 0; i = buf.indexOf('\n')) {
+        const text = buf.slice(0, i);
+        buf = buf.slice(i + 1);
+        let m;
+        try { m = JSON.parse(text); } catch { continue; }
+        const reply = (/** @type {object} */ r) => { try { sock.write(`${JSON.stringify({ id: m.id, ...r })}\n`); } catch { /* the asker has gone */ } };
+        if (m.broker === 'stop') { stopping = reply; child.kill('SIGTERM'); setTimeout(() => child.kill('SIGKILL'), 6000).unref(); continue; }
+        (async () => {
+          let s = await page();
+          if (!s) return reply({ error: 'The app is running but its window is not open.' });
+          try { reply({ result: await call(String(m.method), m.params ?? {}, s) }); }
+          catch (err) {
+            if (!/session/i.test(String(err))) throw err;
+            session = '';
+            s = await page();
+            reply({ result: await call(String(m.method), m.params ?? {}, s) });
+          }
+        })().catch((err) => reply({ error: err instanceof Error ? err.message : String(err) }));
+      }
+    });
+  });
+  server.listen(o.sock, () => {
+    fs.chmodSync(o.sock, 0o600);
+    fs.writeFileSync(fileOf(run), JSON.stringify({ ...o, pid: child.pid, broker: process.pid }, null, 1));
+  });
+  child.on('exit', () => {
+    stopping?.({ result: true });
+    server.close();
+    fs.rmSync(path.dirname(o.sock), { recursive: true, force: true });
+    setTimeout(() => process.exit(0), 100);
+  });
+}
+
+// ------------------------------------------------------------------ talking to the go-between
+
+/**
+ * @param {string} run @param {boolean} [quiet]  null instead of stopping when the app is not there (yet)
+ * @returns {Promise<any>}
+ */
+async function connect(run, quiet = false) {
+  const { sock } = info(run);
+  const no = (/** @type {string} */ why) => (quiet ? null : fail(why));
+  const s = net.connect(sock);
+  const opened = await new Promise((resolve) => { s.once('connect', () => resolve(true)); s.once('error', () => resolve(false)); });
+  if (!opened) return no('The app of this run is not open. "drive <run> log" shows what it last said; "drive <run> restart" opens it again.');
+  s.setEncoding('utf8');
+  s.on('error', () => {});
+  let seq = 0, buf = '';
+  /** @type {Map<number, { resolve: (v: any) => void, reject: (e: Error) => void }>} */
+  const waiting = new Map();
+  s.on('data', (d) => {
+    buf += d;
+    for (let i = buf.indexOf('\n'); i >= 0; i = buf.indexOf('\n')) {
+      const m = JSON.parse(buf.slice(0, i));
+      buf = buf.slice(i + 1);
+      const w = waiting.get(m.id);
+      if (!w) continue;
+      waiting.delete(m.id);
+      if (m.error) w.reject(new Error(m.error)); else w.resolve(m.result);
+    }
+  });
+  s.on('close', () => { for (const w of waiting.values()) w.reject(new Error('The app closed.')); waiting.clear(); });
+  const ask = (/** @type {object} */ o) => new Promise((resolve, reject) => { waiting.set(++seq, { resolve, reject }); s.write(`${JSON.stringify({ id: seq, ...o })}\n`); });
+  const send = (/** @type {string} */ method, params = {}) => ask({ method, params });
   const evaluate = async (/** @type {string} */ expression) => {
     const r = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
     return r.result.value;
   };
-  return { send, evaluate, close: () => ws.close() };
+  return { ask, send, evaluate, close: () => s.destroy() };
 }
 
 // ------------------------------------------------------------------ what is on the screen
@@ -280,7 +370,6 @@ async function point(c, a) {
   return { x: pick[0].x, y: pick[0].y, what: `"${pick[0].label}" at ${pick[0].x},${pick[0].y}`, used: 1 };
 }
 
-let shotCount = 0;
 /** @param {string} run @param {any} c @param {string} cmd @param {string[]} a */
 async function act(run, c, cmd, a) {
   if (cmd === 'look') {
@@ -294,7 +383,7 @@ async function act(run, c, cmd, a) {
   if (cmd === 'shot') {
     const s = await c.evaluate('[innerWidth, innerHeight, devicePixelRatio]');
     const r = await c.send('Page.captureScreenshot', { format: 'png', clip: { x: 0, y: 0, width: s[0], height: s[1], scale: 1 / s[2] } });
-    const n = fs.readdirSync(path.join(run, 'shots')).length + 1 + shotCount++;
+    const n = fs.readdirSync(path.join(run, 'shots')).length + 1;
     const file = path.join(run, 'shots', `${String(n).padStart(3, '0')}${a[0] ? `-${a[0].replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 40)}` : ''}.png`);
     fs.writeFileSync(file, Buffer.from(r.data, 'base64'));
     console.log(file);
@@ -366,29 +455,31 @@ async function act(run, c, cmd, a) {
 const argv = process.argv.slice(2);
 if (!argv.length || ['help', '--help', '-h'].includes(argv[0])) { console.log(USAGE); process.exit(0); }
 
-if (argv[0] === 'start') {
+if (argv[0] === '--broker') {
+  await broker(path.resolve(argv[1] ?? ''));
+} else if (argv[0] === 'start') {
   const flag = (/** @type {string} */ name) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] ?? fail(`${name} needs a value.`) : ''; };
   const run = flag('--run') ? path.resolve(flag('--run')) : fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'magi-drive-'));
   fs.mkdirSync(run, { recursive: true });
-  if (fs.existsSync(fileOf(run)) && alive(info(run).pid)) fail(`That run is open already. "drive ${run} stop" closes it.`);
+  if (fs.existsSync(fileOf(run))) { const was = info(run); if (was.broker && alive(was.broker)) fail(`That run is open already. "drive ${run} stop" closes it.`); }
   const real = argv.includes('--real');
   await open(run, { app: flag('--app') ? path.resolve(flag('--app')) : '', real });
-  console.log(`${run}\n\nThe window is open on a new, empty office in that folder (${real ? 'the real claude and codex programs: turns use your plan' : 'Claude is a stand-in that costs nothing; Codex is "not found"'}).\nA folder for projects to work in: ${path.join(run, 'work')}\nNext: drive "${run}" look`);
+  console.log(`${run}\n\nThe window is open on ${fs.existsSync(path.join(run, 'home', 'office.db')) ? 'the office' : 'a new, empty office'} in that folder (${real ? 'the real claude and codex programs: turns use your plan' : 'Claude is a stand-in that costs nothing; Codex is "not found"'}).\nA folder for projects to work in: ${path.join(run, 'work')}\nNext: drive "${run}" look`);
+  process.exit(0);
+} else {
+  const run = fs.existsSync(path.join(argv[0], 'run.json')) ? path.resolve(argv.shift() ?? '') : process.env.MAGI_RUN ? path.resolve(process.env.MAGI_RUN) : fail(`Say which run: its folder first, or MAGI_RUN. "drive start" opens one.\n\n${USAGE}`);
+  /** @type {string[][]} */
+  const steps = [[]];
+  for (const x of argv) { if (x === '/') steps.push([]); else steps[steps.length - 1].push(x); }
+
+  for (const [i, [cmd, ...a]] of steps.entries()) {
+    if (!cmd) continue;
+    if (i > 0) await sleep(400);
+    if (cmd === 'stop') { console.log((await quit(run)) ? 'The app has quit.' : 'The app was not running.'); continue; }
+    if (cmd === 'restart') { await quit(run); const was = info(run); await open(run, { app: was.app, real: was.real }); console.log('Quit and opened again, on the same office.'); continue; }
+    if (cmd === 'log') { console.log(`--- the page\n${tail(path.join(run, 'profile', 'console.log'), 60)}\n\n--- the app\n${tail(path.join(run, 'app.log'), 40)}`); continue; }
+    const c = await connect(run);
+    try { await act(run, c, cmd, a); } finally { c.close(); }
+  }
   process.exit(0);
 }
-
-const run = fs.existsSync(path.join(argv[0], 'run.json')) ? path.resolve(argv.shift() ?? '') : process.env.MAGI_RUN ? path.resolve(process.env.MAGI_RUN) : fail(`Say which run: its folder first, or MAGI_RUN. "drive start" opens one.\n\n${USAGE}`);
-/** @type {string[][]} */
-const steps = [[]];
-for (const x of argv) { if (x === '/') steps.push([]); else steps[steps.length - 1].push(x); }
-
-for (const [i, [cmd, ...a]] of steps.entries()) {
-  if (!cmd) continue;
-  if (i > 0) await sleep(400);
-  if (cmd === 'stop') { console.log((await quit(run)) ? 'The app has quit.' : 'The app was not running.'); continue; }
-  if (cmd === 'restart') { await quit(run); const was = info(run); await open(run, { app: was.app, real: was.real }); console.log('Quit and opened again, on the same office.'); continue; }
-  if (cmd === 'log') { console.log(`--- the page\n${tail(path.join(run, 'profile', 'console.log'), 60)}\n\n--- the app\n${tail(path.join(run, 'app.log'), 40)}`); continue; }
-  const c = await connect(run);
-  try { await act(run, c, cmd, a); } finally { c.close(); }
-}
-process.exit(0);

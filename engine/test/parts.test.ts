@@ -1,7 +1,7 @@
 // The small parts on their own: the office tool server (a real process, no model) and the command lines we build.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -10,7 +10,7 @@ import type { TurnRequest } from '../src/adapters/adapter.ts';
 import { classifyError } from '../src/adapters/adapter.ts';
 import { RULE_UNSAFE, asksOwner, claudeArgs, denyRules } from '../src/adapters/claude.ts';
 import { codexArgs } from '../src/adapters/codex.ts';
-import { loadConfig, toolServerPath } from '../src/config.ts';
+import { loadConfig, officeHome, toolServerPath } from '../src/config.ts';
 import { approvalSummary, approvalText } from '../src/engine.ts';
 import { buildWakeUp, oneLine, screenSafe } from '../src/handbook.ts';
 import type { Employee, Message } from '../src/types.ts';
@@ -278,4 +278,31 @@ test('a config file changes one number without losing the rest', () => {
   assert.equal(c.roundCap, 5);
   assert.equal(c.chainLimit, 8);
   assert.deepEqual(c.claudeSettings, { hooks: {} });
+});
+
+test('where the office is kept: ~/Magi, and the folder from before the rename only when it holds a real office', () => {
+  const kept = { HOME: process.env.HOME, MAGI_HOME: process.env.MAGI_HOME, AGENT_OFFICE_HOME: process.env.AGENT_OFFICE_HOME };
+  const home = mkdtempSync(join(realpathSync(tmpdir()), 'office-homes-'));
+  try {
+    process.env.HOME = home;
+    delete process.env.MAGI_HOME;
+    delete process.env.AGENT_OFFICE_HOME;
+    const now = join(home, 'Magi'), before = join(home, 'AgentOffice');
+    assert.equal(officeHome(), now, 'a new user');
+    mkdirSync(before);
+    writeFileSync(join(before, 'config.json'), '{}');
+    assert.equal(officeHome(), now, 'a folder that only has the old name is not taken for the office');
+    writeFileSync(join(before, 'office.db'), '');
+    assert.equal(officeHome(), before, 'an office from before the rename stays where it is');
+    mkdirSync(now);
+    assert.equal(officeHome(), before, 'and an empty ~/Magi does not take its place');
+    writeFileSync(join(now, 'office.db'), '');
+    assert.equal(officeHome(), now, 'once there is an office in ~/Magi, that is the one');
+    process.env.AGENT_OFFICE_HOME = '/somewhere/old';
+    assert.equal(officeHome(), '/somewhere/old', 'the old name for the setting is still read');
+    process.env.MAGI_HOME = '/somewhere/else';
+    assert.equal(officeHome(), '/somewhere/else', 'a named folder wins');
+  } finally {
+    for (const [k, v] of Object.entries(kept)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
 });

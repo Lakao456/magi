@@ -150,6 +150,16 @@ test('an employee suggests a hire: the owner sees a card, and takes it up or let
   assert.deepEqual(b.office.suggestedPermission(cx, 'codex'), { most: 'edit', start: 'edit' });
   assert.deepEqual(b.office.suggestedPermission(cx, 'claude'), { most: 'edit', start: 'edit' });
   assert.deepEqual(b.office.suggestedPermission(pm, 'codex'), { most: 'bypass', start: 'bypass' });
+
+  // Nobody works in a folder the office itself may be kept in, whichever of them is in use.
+  const keptHome = process.env.HOME;
+  const user = mkdtempSync(join(realpathSync(tmpdir()), 'office-user-'));
+  mkdirSync(join(user, 'AgentOffice', 'work'), { recursive: true });
+  process.env.HOME = user;
+  try {
+    assert.throws(() => b.office.addEmployee({ projectId: b.project.id, name: 'squatter', title: 'x', vendor: 'claude', managerId: pm.id, cwd: join(user, 'AgentOffice', 'work') }), /may be kept in/);
+    assert.throws(() => b.office.addEmployee({ projectId: b.project.id, name: 'squatter', title: 'x', vendor: 'claude', managerId: pm.id, cwd: user }), /may be kept in/);
+  } finally { process.env.HOME = keptHome; }
   b.office.close();
 });
 

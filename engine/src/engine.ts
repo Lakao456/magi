@@ -14,7 +14,7 @@ import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { emptyUsage } from './adapters/adapter.ts';
 import type { Adapter, SelfTest, TurnRequest, TurnResult } from './adapters/adapter.ts';
 import { ALWAYS_ASK, RULE_UNSAFE, TOOL_NAME, asksOwner, spellings } from './adapters/claude.ts';
-import { loadConfig, toolServerPath } from './config.ts';
+import { loadConfig, toolServerPath, usualHomes } from './config.ts';
 import { UNSEEN, buildHandbook, buildWakeUp, oneLine, sharedNotesPath } from './handbook.ts';
 import type { Neighbours, Target } from './handbook.ts';
 import { alive, claudeRecord, commandFile, remoteCommand, remoteDone, remotePid } from './remote.ts';
@@ -202,6 +202,12 @@ export class Engine extends EventEmitter {
         rules.push(`Edit(/${root}/${f})`, `Write(/${root}/${f})`);
       }
     }
+    // The other places an office is looked for when it starts (config.ts, officeHome) are closed whole: a folder
+    // planted there could become the office, with settings of its maker's choosing, the next time it opens.
+    for (const other of usualHomes()) {
+      if (spellings(other).some((o) => spellings(this.home).includes(o))) continue;
+      for (const root of spellings(other)) if (!RULE_UNSAFE.test(root)) rules.push(`Edit(/${root}/**)`, `Write(/${root}/**)`);
+    }
     return rules;
   }
 
@@ -235,6 +241,12 @@ export class Engine extends EventEmitter {
   private checkFolder(real: string, what: string, mayHoldCode = false) {
     if (within(this.home, real)) throw new Error(`${what} cannot be the office's data folder or a folder above it: ${real}`);
     if (within(real, join(this.home, 'runs'))) throw new Error(`${what} cannot be inside the office's own records: ${real}`);
+    for (const other of usualHomes()) {
+      if (spellings(other).some((o) => spellings(this.home).includes(o))) continue;
+      for (const root of spellings(other)) {
+        if (within(root, real) || within(real, root)) throw new Error(`${what} cannot be, hold or be inside a folder the office itself may be kept in (${other}): ${real}`);
+      }
+    }
     for (const root of this.sealedRoots) {
       if (within(root, real) || within(real, root)) throw new Error(`${what} holds the built Magi app or is inside it (${root}). No employee works there.`);
     }
