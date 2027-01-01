@@ -78,7 +78,7 @@ function form(anchor, title, body, goLabel, send) {
 /**
  * The choices every employee has: the program it runs on, its model, how hard it thinks, what it may do. A hire that
  * an employee suggested starts from what that employee has (caps), not from the office's usual permission.
- * @param {any} st @param {string} vendorNow @param {Record<string, { most: string, start: string }>} [caps]
+ * @param {any} st @param {string} vendorNow @param {Record<string, { most: string | null, start: string }>} [caps]
  */
 function runsOn(st, vendorNow, caps) {
   const vendor = select(), model = select(), effort = select(), permission = select();
@@ -114,13 +114,21 @@ export async function hireForm(anchor, o) {
   const on = runsOn(st, p?.vendor ?? o.under?.vendor ?? 'claude', p?.caps);
   // The one who suggests a hire also writes its first message. Giving the new employee more than that one has is the
   // owner's call, made on purpose: said here before the hire, and sent as such.
-  const most = () => p?.caps?.[on.vendor.value]?.most;
-  const raised = () => !!most() && st.permissions.indexOf(on.permission.value) > st.permissions.indexOf(most());
+  // The same goes for the files it attached: each is listed whole, and only those left ticked go along.
+  const cap = () => p?.caps?.[on.vendor.value];
+  const raised = () => { const c = cap(); return !!c && (c.most === null || st.permissions.indexOf(on.permission.value) > st.permissions.indexOf(c.most)); };
+  const attached = (p?.files ?? []).map((/** @type {string} */ f) => ({ f, pick: check(f, true) }));
+  const kept = () => attached.filter((/** @type {any} */ a) => a.pick.box.checked).map((/** @type {any} */ a) => a.f);
   const more = h('div', { class: 'f-note', hidden: true });
   const tell = () => {
     more.hidden = !raised();
-    if (raised()) more.textContent = `More than ${p.by} may do (${permissionName(most()).toLowerCase()}). ${p.by} wrote the hand-off below, so read it before you hire.`;
+    if (more.hidden) return;
+    const has = permissionName(p.caps[p.vendor]?.most ?? 'read_only').toLowerCase();
+    const n = kept().length;
+    more.textContent = (cap().most === null ? `${vendorName(on.vendor.value)} runs commands even when it only reads. That is more than ${p.by} may do (${has}). ` : `More than ${p.by} may do (${has}). `)
+      + `${p.by} wrote the job and the hand-off${n ? ` and attached ${n === 1 ? 'the file' : `the ${n} files`} below` : ''}: read them before you hire.`;
   };
+  for (const a of attached) a.pick.box.addEventListener('change', tell);
   on.permission.addEventListener('change', tell);
   on.vendor.addEventListener('change', tell);
   tell();
@@ -148,9 +156,10 @@ export async function hireForm(anchor, o) {
     p && more,
     !p && row('', vault.el),
     rowTop(p ? 'Hand-off' : 'First message', first),
+    attached.length > 0 && rowTop('Files', h('div', { class: 'f-files' }, attached.map((/** @type {any} */ a) => a.pick.el))),
   ], 'Hire', async () => {
     const spec = { name: name.value.trim(), title: title.value.trim(), job: job.value.trim(), vendor: on.vendor.value, model: on.model.value, effort: on.effort.value, permission: on.permission.value };
-    const made = p ? await call('proposal', p.id, 'hire', { ...spec, brief: first.value, raise: raised() })
+    const made = p ? await call('proposal', p.id, 'hire', { ...spec, brief: first.value, files: kept(), raise: raised() })
       : await call('hire', { ...spec, under: o.under?.id, projectId: o.projectId, vaultWrite: vault.box.checked, first: first.value });
     act.refresh();
     act.openChat(made.id);

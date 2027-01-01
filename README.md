@@ -147,10 +147,11 @@ Any employee can **suggest a hire** when a conversation grows past its job, goes
 card appears in its chat and in the Inbox with a name, a job and a hand-off. You press Hire (and may change anything
 first) or Dismiss. Employees never hire by themselves.
 
-The employee who suggests a hire also writes its first message, so the new one starts with **no more permission than
-the suggester has** (and read-only on Codex when a Claude employee below bypass suggested it, because Codex cannot ask
-first). You can give more in the form: it says so beside the choice, and only that deliberate choice goes through.
-A suggester on bypass, the usual case, changes nothing.
+The employee who suggests a hire also writes its job and its first message, so the new one starts with **no more
+permission than the suggester has**. You can give more in the form: it says so beside the choice, and only that
+deliberate choice goes through. Hiring on Codex from a Claude employee below bypass always counts as more, because
+Codex runs commands even when it only reads. Files the suggester attached are listed whole on the card and in the form;
+untick any you do not want handed over. A suggester on bypass, the usual case, changes nothing.
 
 ## Remote Control and the program itself
 

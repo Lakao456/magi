@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { Host } from '../src/host.ts';
 import { claudeFolderFor, describePack, packChat, unpackChat } from '../src/pack.ts';
+import type { Employee } from '../src/types.ts';
 import { bench } from './helpers.ts';
 
 // Conversations are looked for, and placed, under a folder of this test's own.
@@ -111,27 +112,44 @@ test('an employee suggests a hire: the owner sees a card, and takes it up or let
   // The suggester writes the new employee's first message, so a hire it suggests starts with no more than it has.
   const critic = b.hire('critic', 'claude', pm, { permission: 'read_only' });
   const careful = b.hire('careful', 'claude', pm, { permission: 'edit_run' });
-  b.plays.critic = () => ({ text: 'Suggested.', out: [suggest('fixer'), suggest('runner'), suggest('shell')] });
+  const notes = ['/tmp/office-a.md', '/tmp/office-b.md'];
+  b.plays.critic = () => ({ text: 'Suggested.', out: [suggest('fixer', { files: notes }), suggest('runner', { files: notes }), suggest('shell', { files: notes }), suggest('blank')] });
   b.plays.careful = () => ({ text: 'Suggested.', out: [suggest('helper'), suggest('porter')] });
   b.office.send(critic.id, 'Review it.');
   b.office.send(careful.id, 'Carry on.');
   await b.office.idle();
   const low = (host.call('chat', [critic.id]) as any).proposals;
-  assert.deepEqual(low[0].caps, { claude: { most: 'read_only', start: 'read_only' }, codex: { most: 'read_only', start: 'read_only' } });
-  const permissionOf = (r: unknown) => b.office.store.employee((r as { id: string }).id)!.permission;
-  assert.equal(permissionOf(host.call('proposal', [low[0].id, 'hire', {}])), 'read_only');
+  assert.deepEqual(low[0].caps, { claude: { most: 'read_only', start: 'read_only' }, codex: { most: null, start: 'read_only' } });
+  assert.deepEqual(low[0].files, notes, 'the card and the form are given the files whole');
+  const hired = (r: unknown) => b.office.store.employee((r as { id: string }).id)!;
+  const handed = (e: Employee) => { const f = b.mail('to_id = ?', e.id)[0]!.files as unknown; return typeof f === 'string' ? JSON.parse(f) : f; };
+  const fixer = hired(host.call('proposal', [low[0].id, 'hire', {}]));
+  assert.deepEqual([fixer.permission, handed(fixer)], ['read_only', notes], 'no more than the suggester: its files go along as they are');
   assert.throws(() => host.call('proposal', [low[1].id, 'hire', { permission: 'bypass' }]), /may do less than that itself/);
   assert.throws(() => host.call('proposal', [low[1].id, 'hire', { permission: 'edit', raise: 'yes' }]), /may do less than that itself/);
-  assert.equal((host.call('chat', [critic.id]) as any).proposals.length, 2, 'a hire that was refused leaves the card open');
-  assert.equal(permissionOf(host.call('proposal', [low[1].id, 'hire', { permission: 'bypass', raise: true }])), 'bypass', 'more, when the owner says so on purpose');
-  assert.equal(permissionOf(host.call('proposal', [low[2].id, 'hire', { vendor: 'codex' }])), 'read_only');
+  assert.equal((host.call('chat', [critic.id]) as any).proposals.length, 3, 'a hire that was refused leaves the card open');
+  // More, when the owner says so on purpose. Then only the files the owner kept go along, and never one the card did not name.
+  const runner = hired(host.call('proposal', [low[1].id, 'hire', { permission: 'bypass', raise: true, files: [notes[1], '/etc/hosts'] }]));
+  assert.deepEqual([runner.permission, handed(runner)], ['bypass', [notes[1]]]);
+  // Codex runs commands even when it only reads: from a Claude employee below bypass, any hire there is a raise.
+  assert.throws(() => host.call('proposal', [low[2].id, 'hire', { vendor: 'codex' }]), /may do less than that itself/);
+  const shell = hired(host.call('proposal', [low[2].id, 'hire', { vendor: 'codex', raise: true }]));
+  assert.deepEqual([shell.vendor, shell.permission, handed(shell)], ['codex', 'read_only', []], 'a raise with no files confirmed takes none along');
+  // A job the owner emptied stays empty; the suggester's words do not come back.
+  assert.equal(hired(host.call('proposal', [low[3].id, 'hire', { job: ' ' }])).description, '');
 
-  // An employee that asks before commands: the same on Claude, read-only on Codex, which cannot ask.
+  // An employee that asks before commands: the same on Claude; on Codex, which cannot ask, only on purpose.
   const mid = (host.call('chat', [careful.id]) as any).proposals;
-  assert.deepEqual(mid[0].caps, { claude: { most: 'edit_run', start: 'edit_run' }, codex: { most: 'read_only', start: 'read_only' } });
-  assert.equal(permissionOf(host.call('proposal', [mid[0].id, 'hire', {}])), 'edit_run');
+  assert.deepEqual(mid[0].caps, { claude: { most: 'edit_run', start: 'edit_run' }, codex: { most: null, start: 'read_only' } });
+  assert.equal(hired(host.call('proposal', [mid[0].id, 'hire', {}])).permission, 'edit_run');
   assert.throws(() => host.call('proposal', [mid[1].id, 'hire', { vendor: 'codex', permission: 'edit' }]), /may do less than that itself/);
-  assert.equal(permissionOf(host.call('proposal', [mid[1].id, 'hire', { vendor: 'codex' }])), 'read_only');
+  assert.equal(hired(host.call('proposal', [mid[1].id, 'hire', { vendor: 'codex', permission: 'edit', raise: true }])).permission, 'edit');
+
+  // From a Codex employee to another, its own level is the ceiling; bypass reaches everything on either program.
+  const cx = b.hire('cx', 'codex', pm, { permission: 'edit' });
+  assert.deepEqual(b.office.suggestedPermission(cx, 'codex'), { most: 'edit', start: 'edit' });
+  assert.deepEqual(b.office.suggestedPermission(cx, 'claude'), { most: 'edit', start: 'edit' });
+  assert.deepEqual(b.office.suggestedPermission(pm, 'codex'), { most: 'bypass', start: 'bypass' });
   b.office.close();
 });
 

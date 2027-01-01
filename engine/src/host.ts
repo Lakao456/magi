@@ -293,7 +293,7 @@ export class Host {
     const by = this.office.store.employee(p.employeeId);
     const boss = by ? (by.tier === 'worker' ? (by.managerId ? this.office.nameOf(by.managerId) : USER_NAME) : by.name) : USER_NAME;
     // What the new employee may be given on each program without the owner saying more: never above the one who asks.
-    const none = { most: 'read_only' as Permission, start: 'read_only' as Permission };
+    const none = { most: 'read_only' as Permission | null, start: 'read_only' as Permission };
     const caps = { claude: by ? this.office.suggestedPermission(by, 'claude') : none, codex: by ? this.office.suggestedPermission(by, 'codex') : none };
     return { ...p, by: by?.name ?? '', vendor: by?.vendor ?? 'claude', reportsTo: boss, caps };
   }
@@ -561,8 +561,10 @@ export class Host {
       vendor, model: this.model(o.model), effort: this.effort(o.effort), permission: this.permission(o.permission, vendor), raise: o.raise === true,
       ...(typeof o.name === 'string' && o.name ? { name: str(o.name, 'name', 40) } : {}),
       ...(typeof o.title === 'string' && o.title.trim() ? { title: oneLine(o.title, 120) } : {}),
-      ...(typeof o.job === 'string' && o.job.trim() ? { description: o.job.trim().slice(0, 4000) } : {}),
+      // A job the owner emptied stays empty: the suggester's text comes back only when the owner sent none at all.
+      ...(typeof o.job === 'string' ? { description: o.job.trim().slice(0, 4000) } : {}),
       ...(typeof o.brief === 'string' ? { brief: o.brief.slice(0, 200_000) } : {}),
+      ...(Array.isArray(o.files) ? { files: o.files.filter((x): x is string => typeof x === 'string').slice(0, 20) } : {}),
     });
     return { id: e.id, name: e.name };
   }

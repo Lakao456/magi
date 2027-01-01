@@ -564,18 +564,24 @@ export class Engine extends EventEmitter {
   /**
    * What a hire suggested by this employee may be given. The one who suggests it also writes its first message, so
    * the new employee starts with no more than the suggester has: 'most' is that ceiling, 'start' what it gets when
-   * the owner picks nothing. On Codex every level above "reads only" runs commands in its folders without asking,
-   * which no Claude level short of bypass does: a Claude employee's in-between level comes to "reads only" there.
+   * the owner picks nothing. Codex runs commands and reads outside its folders even when it only reads, which no
+   * Claude level short of bypass does: for a Claude employee below bypass nothing on Codex is within the ceiling
+   * (most is null), and such a hire is always the owner's deliberate choice.
    */
-  suggestedPermission(by: Employee, vendor: Vendor): { most: Permission; start: Permission } {
-    const on = (x: Permission): Permission => (vendor !== 'codex' || x === 'bypass' || x === 'read_only' ? x : by.vendor === 'codex' ? 'edit' : 'read_only');
+  suggestedPermission(by: Employee, vendor: Vendor): { most: Permission | null; start: Permission } {
+    if (vendor === 'codex' && by.vendor !== 'codex' && by.permission !== 'bypass') return { most: null, start: 'read_only' };
+    // Codex has no "asks first": there that level is the same as "edits".
+    const on = (x: Permission): Permission => (vendor === 'codex' && x === 'edit_run' ? 'edit' : x);
     const most = on(by.permission);
     const usual = on(this.config.defaultPermission);
     return { most, start: PERMISSIONS.indexOf(usual) < PERMISSIONS.indexOf(most) ? usual : most };
   }
 
-  /** Take up a suggestion. More than the suggester has is given only when the owner says so on purpose (raise). */
-  hireProposal(id: string, over: Partial<Pick<NewEmployee, 'name' | 'title' | 'description' | 'vendor' | 'model' | 'effort' | 'permission' | 'managerId'>> & { brief?: string; raise?: boolean } = {}): Employee {
+  /**
+   * Take up a suggestion. More than the suggester has is given only when the owner says so on purpose (raise), and
+   * then the files the suggester attached go along only if the owner confirmed them one by one (files).
+   */
+  hireProposal(id: string, over: Partial<Pick<NewEmployee, 'name' | 'title' | 'description' | 'vendor' | 'model' | 'effort' | 'permission' | 'managerId'>> & { brief?: string; raise?: boolean; files?: string[] } = {}): Employee {
     const p = this.need(this.store.proposal(id), 'suggestion');
     if (p.state !== 'open') throw new Error('That suggestion has been answered already.');
     const by = this.need(this.store.employee(p.employeeId), 'employee');
@@ -583,9 +589,12 @@ export class Engine extends EventEmitter {
     const vendor = over.vendor ?? by.vendor;
     const { most, start } = this.suggestedPermission(by, vendor);
     const permission = over.permission ?? start;
-    if (PERMISSIONS.indexOf(permission) > PERMISSIONS.indexOf(most) && over.raise !== true) {
+    const raised = most === null || PERMISSIONS.indexOf(permission) > PERMISSIONS.indexOf(most);
+    if (raised && over.raise !== true) {
       throw new Error(`${by.name} suggested this hire and wrote its first message, and may do less than that itself. Nothing was changed; confirm the higher permission to give it.`);
     }
+    // Only files the suggestion named, and of those only the ones the owner kept. With a raise, none unless kept.
+    const files = over.files ? p.files.filter((f) => over.files!.includes(f)) : raised ? [] : p.files;
     const e = this.addEmployee({
       projectId: by.projectId, tier: 'worker', name: over.name ?? p.name, title: over.title ?? p.title, description: over.description ?? p.job,
       vendor, model: over.model, effort: over.effort, permission,
@@ -594,7 +603,7 @@ export class Engine extends EventEmitter {
     this.store.update('proposals', id, { state: 'hired', hiredId: e.id, decidedAt: this.now() });
     this.emitEvent({ type: 'proposal', proposal: this.store.proposal(id) });
     const brief = (over.brief ?? p.brief).trim();
-    if (brief) this.send(e.id, `Hand-off from ${by.name} (${by.title}), passed on by the owner:\n\n${brief}`, { files: p.files });
+    if (brief) this.send(e.id, `Hand-off from ${by.name} (${by.title}), passed on by the owner:\n\n${brief}`, { files });
     return e;
   }
 

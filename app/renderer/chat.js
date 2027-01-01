@@ -152,6 +152,7 @@ export function proposalCard(p, o = {}) {
     h('div', { class: 'card-title' }, p.why || `Hire ${p.name} and carry on there?`),
     h('div', { class: 'sub' }, `${p.name}, ${p.title || 'a new employee'}, under ${p.reportsTo}, on ${vendorName(p.vendor)}`),
     p.job && h('div', { class: 'card-text clamp' }, clip(p.job, 500)),
+    p.files.length > 0 && h('div', { class: 'files lines' }, `Files it would hand over:\n${p.files.join('\n')}`),
     h('div', { class: 'actions' },
       btn(`Hire ${p.name}…`, (ev) => hireForm(/** @type {Element} */ (ev.currentTarget), { proposal: p }), 'go'),
       btn('Dismiss', () => attempt(() => call('proposal', p.id, 'dismiss')), 'quiet')));

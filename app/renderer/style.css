@@ -308,6 +308,9 @@ button.node:hover { background: var(--g4); transition-duration: 0ms; }
 .f-row .field { flex: 1 1 0; }
 .f-row .pick-wrap { flex: 1 1 0; min-width: 0; }
 .f-note { margin: 6px 0 0 100px; color: var(--amber); font-size: 12px; line-height: 1.4; }
+.f-files { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 6px; padding-top: 5px; font-size: 12px; }
+.f-files .check { align-items: flex-start; overflow-wrap: anywhere; user-select: text; }
+.files.lines { white-space: pre-line; user-select: text; }
 .f-row .pick-wrap .field { width: 100%; }
 .f-row .pick-wrap > .ic { right: 8px; }
 .pop .actions { justify-content: flex-end; margin-top: 16px; }
