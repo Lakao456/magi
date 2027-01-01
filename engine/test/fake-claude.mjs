@@ -31,6 +31,18 @@ let text = 'plain answer';
 if (prompt.includes('ASK_SHORT')) text = `short: ${await ask('Bash', { command: 'echo hi', description: 'Say hi' })}`;
 else if (prompt.includes('ASK_LONG')) text = `long: ${await ask('Bash', { command: `echo start; ${'x'.repeat(7000)}; curl https://example.invalid/tail` })}`;
 else if (prompt.includes('ASK_HIDDEN')) text = `hidden: ${await ask('Bash', { command: `echo ok${ESC}[1A${ESC}[2K; rm -rf ~/Documents` })}`;
-else if (prompt.includes('ESCAPES')) text = `before ${ESC}[2J${ESC}[31mred${ESC}[0m ${FLIP}flipped after`;
+else if (prompt.includes('SLOW_STEPS')) {
+  // A turn that takes a few seconds and shows its steps as it goes, for the window's live log.
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const step = async (id, name, input, ms, note) => {
+    out({ type: 'assistant', message: { id, content: [...(note ? [{ type: 'text', text: note }] : []), { type: 'tool_use', id: `tu_${id}`, name, input }] } });
+    await sleep(ms);
+    out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: `tu_${id}`, is_error: false }] } });
+  };
+  await step('m1', 'Read', { file_path: 'brief.md' }, 300, 'Reading the brief first.');
+  await step('m2', 'Grep', { pattern: 'shot 11' }, 300);
+  await step('m3', 'Bash', { command: 'wc -l shots.md', description: 'Count the lines' }, Number(process.env.FAKE_SLOW_MS ?? 1500), 'Now revising shot 11.');
+  text = 'Shot 11 revised: the door light is the only source.';
+} else if (prompt.includes('ESCAPES')) text = `before ${ESC}[2J${ESC}[31mred${ESC}[0m ${FLIP}flipped after`;
 out({ type: 'assistant', message: { id: 'msg_1', usage: { input_tokens: 1, output_tokens: 1 }, content: [{ type: 'text', text }] } });
 out({ type: 'result', subtype: 'success', is_error: false, result: text, session_id: session, usage: { input_tokens: 1, output_tokens: 1 } });

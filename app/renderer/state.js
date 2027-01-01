@@ -1,0 +1,97 @@
+// @ts-check
+// What the window knows, and the two ways out of it: ask the office, ask the desktop.
+import { h } from './dom.js';
+
+/** @type {{ platform: string, call: (m: string, a: unknown[]) => Promise<any>, desk: (m: string, a: unknown[]) => Promise<any>, on: (fn: (ev: any) => void) => void }} */
+const bridge = /** @type {any} */ (window).office;
+export const platform = bridge.platform;
+export const listen = bridge.on;
+
+/** Ask the office. @param {string} method @param {...unknown} args @returns {Promise<any>} */
+export async function call(method, ...args) {
+  const r = await bridge.call(method, args);
+  if (!r.ok) throw new Error(r.error);
+  return r.result;
+}
+/** Ask the desktop. @param {string} action @param {...unknown} args @returns {Promise<any>} */
+export async function desk(action, ...args) {
+  const r = await bridge.desk(action, args);
+  if (!r.ok) throw new Error(r.error);
+  return r.result;
+}
+
+export const S = {
+  /** @type {{ state: string, text: string, home: string }} */
+  office: { state: 'starting', text: '', home: '' },
+  /** @type {any} */
+  status: null,
+  /** Open tabs: "chat:<employee id>", "inbox", "graph" or "archive". @type {string[]} */
+  tabs: [],
+  active: '',
+  /** @type {Map<string, any>} */
+  chats: new Map(),
+  /** Turns running now, by employee. @type {Map<string, { runId: string, startedAt: number, log: any[] }>} */
+  live: new Map(),
+  /** What is typed but not sent, by employee. @type {Map<string, { text: string, files: string[] }>} */
+  drafts: new Map(),
+  dock: { open: true, tab: 'preview' },
+  left: { open: true, /** @type {Set<string>} */ closed: new Set() },
+  filter: '',
+  /** The employee picked in the graph. */
+  picked: '',
+  zoom: 0,   // 0 = fit
+  /** @type {any} */
+  inbox: null,
+  /** @type {any} */
+  archive: null,
+  checking: false,
+};
+
+/** Things one part of the window asks another to do. Filled in by app.js. */
+export const act = {
+  /** @type {(id: string) => void} */ openChat: () => {},
+  /** @type {(key: string) => void} */ openTab: () => {},
+  /** @type {(key: string) => void} */ closeTab: () => {},
+  /** @type {(id: string) => Promise<void>} */ loadChat: async () => {},
+  /** @type {() => void} */ render: () => {},
+  /** @type {() => void} */ renderDock: () => {},
+  /** @type {() => void} */ refresh: () => {},
+};
+
+const KEY = 'agent-office.window.v1';
+export function remember() {
+  try {
+    localStorage.setItem(KEY, JSON.stringify({ tabs: S.tabs, active: S.active, dock: S.dock, leftOpen: S.left.open, closed: [...S.left.closed] }));
+  } catch { /* remembering is a nicety */ }
+}
+export function recall() {
+  try {
+    const v = JSON.parse(localStorage.getItem(KEY) ?? 'null');
+    if (!v) return;
+    if (Array.isArray(v.tabs)) S.tabs = v.tabs.filter((/** @type {unknown} */ t) => typeof t === 'string').slice(0, 30);
+    if (typeof v.active === 'string') S.active = v.active;
+    if (v.dock) S.dock = { open: v.dock.open !== false, tab: v.dock.tab === 'stats' ? 'stats' : 'preview' };
+    S.left.open = v.leftOpen !== false;
+    if (Array.isArray(v.closed)) S.left.closed = new Set(v.closed);
+  } catch { /* start clean */ }
+}
+
+/** Every employee at work now, in one list. @returns {any[]} */
+export const everyone = () => (S.status?.projects ?? []).flatMap((/** @type {any} */ p) => p.employees.map((/** @type {any} */ e) => ({ ...e, project: p.name })));
+/** @param {string} id @returns {any} */
+export const person = (id) => everyone().find((e) => e.id === id) ?? S.chats.get(id)?.employee ?? null;
+
+/** A short note at the bottom of the window. @param {string} text @param {'info' | 'bad'} [kind] */
+export function toast(text, kind = 'info') {
+  let box = document.querySelector('.toasts');
+  if (!box) { box = h('div', { class: 'toasts' }); document.body.append(box); }
+  const el = h('div', { class: `toast ${kind}` }, text);
+  box.append(el);
+  setTimeout(() => el.remove(), kind === 'bad' ? 9000 : 4000);
+}
+
+/** Run something the owner clicked, and say so if the office refuses. @param {() => Promise<unknown>} fn */
+export async function attempt(fn) {
+  try { return await fn(); }
+  catch (err) { toast(err instanceof Error ? err.message : String(err), 'bad'); return undefined; }
+}

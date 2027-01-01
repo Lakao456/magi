@@ -1,4 +1,7 @@
 #!/bin/sh
 # Agent Office from a terminal. Put this folder on your PATH, or make an alias to this file.
+#   office window     open the window (it runs the office while it is open)
+#   office ...        everything else: see "office help"
 here="$(cd "$(dirname "$0")" && pwd)"
+if [ "$1" = "window" ]; then shift; exec node "$here/../app/launch.mjs" "$@"; fi
 exec node --disable-warning=ExperimentalWarning "$here/../engine/src/cli.ts" "$@"

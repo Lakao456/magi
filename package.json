@@ -2,18 +2,23 @@
   "name": "agent-office",
   "version": "0.1.0",
   "private": true,
-  "description": "A desk for AI employees: every session is an employee you can chat with, arranged in a hierarchy. Phase 1: the engine.",
+  "description": "A desk for AI employees: every session is an employee you can chat with, arranged in a hierarchy. The engine, a terminal front end, and the window.",
   "type": "module",
-  "engines": { "node": ">=24" },
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
     "office": "node engine/src/cli.ts",
+    "app": "node app/launch.mjs",
     "test": "node --disable-warning=ExperimentalWarning --test engine/test/*.test.ts",
     "test:live": "node --disable-warning=ExperimentalWarning engine/test/live/live.ts",
     "test:carry": "node --disable-warning=ExperimentalWarning engine/test/live/carry.ts",
-    "typecheck": "tsc -p tsconfig.json"
+    "test:window": "node --disable-warning=ExperimentalWarning app/test/shots.ts",
+    "typecheck": "tsc -p tsconfig.json && tsc -p app/tsconfig.json"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
+    "electron": "^45.8.3",
     "typescript": "^5.8.0"
   }
 }

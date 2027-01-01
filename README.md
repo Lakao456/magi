@@ -8,12 +8,14 @@ any direction.
 It drives the official **Claude Code** and **Codex** command-line programs on your own subscriptions. It never touches
 their login files and never calls a model API itself.
 
-**Status: the engine, used from a terminal.** No window yet. Everything below works today and is covered by tests.
-Next is the desktop window (Electron, dark, Mac first, Windows after).
+**Status: the engine and a first desktop window.** The engine is used from a terminal or from the window (Electron,
+dark, built and tried on a Mac). Everything below works today and is covered by tests. Not there yet: hiring from the
+window, a packaged app you can double-click, Windows.
 
 ## What you need
 
 - Node 24 or newer (the engine is TypeScript run directly by Node; there is no build step and no runtime dependency)
+- For the window: `npm install`, which fetches Electron (a development dependency; the engine itself still needs nothing)
 - `claude` and `codex` installed and signed in by you, in your own terminal
 
 ## Try it
@@ -21,8 +23,8 @@ Next is the desktop window (Electron, dark, Mac first, Windows after).
 `bin/office` is the command. Put `bin` on your PATH or make an alias to it.
 
 ```sh
-npm install                      # only the type checker, for development
-npm test                         # 43 tests with stand-in employees: no model calls, no cost
+npm install                      # the type checker and Electron for the window
+npm test                         # 53 tests with stand-in employees: no model calls, no cost
 bin/office selftest              # one small real call to each program
 
 bin/office project add Demo /absolute/path/to/a/folder --share /absolute/path/to/shared/notes
@@ -38,6 +40,45 @@ live prompt. Data lives in `~/AgentOffice` (set `AGENT_OFFICE_HOME` to move it; 
 `npm run test:live` runs the real programs through a three-level job, the folder rules, memory across turns, pictures by
 path and a cut-and-resume, inside a throw-away folder (about twenty short turns of plan). `npm run test:carry` makes a
 throw-away Claude Code conversation, carries it over and checks everything in the next two sections (about six).
+
+## The window
+
+```sh
+bin/office window                # or: npm run app
+```
+
+One window on the whole company, on the same data folder as the terminal:
+
+- **Left:** how many are working, waiting for you or blocked, today's plan use per vendor, every project with its
+  people, the archive, and a small map of the team.
+- **Middle:** one tab per chat. A chat shows who instructed whom, each answer, what every turn cost, the steps of a
+  running turn as they happen, and the cards that need you: a permission request, a held message, a review. The message
+  box takes files, and sets the model and the effort for that employee.
+- **Right:** what the employee has shown you (pictures, clips, snippets, links, pages), or its numbers for today.
+- **Also:** "Waiting for you" (everything that needs an answer, across all teams), the team graph, the archive with
+  "Read the chat" and "Restore", STOP all, and a sign-in check.
+
+The window holds the office while it is open, so `office talk` and `office run` in a terminal wait until it is closed
+(and the window says so if a terminal got there first). Read-only commands such as `office status` work either way.
+
+What the window is built not to do:
+
+- **No network and no web content.** The page is loaded from the program's own folder under a strict content policy,
+  every other request is cancelled, and the page cannot open a window or navigate. It talks to the engine through one
+  short list of named requests; the engine runs in its own Node process, connected by a private channel, with no port.
+- **Everything an employee wrote is shown as plain text.** Nothing from a chat is ever treated as page markup, and the
+  same screen-safe cleaning the terminal uses is applied before anything reaches the page.
+- **A yes cannot be clicked by accident or by surprise.** A permission card shows the whole request. "Allow" stays off
+  for two seconds after the card appears and, for a long request, until you have scrolled to its end; the engine checks
+  both again. Each button is tied to one request, and there is no keyboard shortcut for yes.
+- **It changes very little.** From the window you can send, answer, stop, pause, resume, archive, restore, and set an
+  employee's model and effort. Permissions, folders and hiring stay in the terminal.
+- **Files are opened by the office, not by the page.** The page names an item by its id, never by a path. Only pictures
+  and clips are displayed; documents of safe kinds can be opened, and anything that could run is only shown in its folder.
+
+`npm run test:window` builds a made-up office in a temp folder, walks a hidden window through every screen with a
+stand-in for the claude program, checks the rules above that can be checked, and saves a picture of each screen
+(give it a folder name to keep them). No model call, and the real office is not touched.
 
 ## The company
 
@@ -162,6 +203,11 @@ engine/src/importer.ts      finding Claude Code conversations and carrying them 
 engine/src/adapters/        one file per vendor, all on the same contract (claude, codex, and a fake for tests)
 engine/office-tool/         the shared tool server (plain Node, no dependencies)
 engine/src/cli.ts           the terminal front end
+engine/src/host.ts          what the window may ask the office, and what it is told back
+app/main.cjs                the window's own process: the page's guard, files, menus (Electron)
+app/preload.cjs             the three functions the page is given
+app/renderer/               the page: plain modules, no framework, no build step
+app/test/shots.ts           the walk-through test with pictures
 engine/test/                stand-in tests; engine/test/live/ for the real programs
 ```
 
@@ -199,4 +245,5 @@ engine. Not yet tested on Windows.
 - Codex can read any file the user can; its sandbox only limits writing. House rules tell it where not to look.
 - The Codex command line is an alpha that updates by itself, so the self-test runs a real call and checks the shape of
   the answer.
-- Employees cannot hire. Every hire is yours.
+- Employees cannot hire. Every hire is yours, and for now it is made in the terminal.
+- The window and a terminal chat cannot both run turns at once: whichever opened the office first holds it.
