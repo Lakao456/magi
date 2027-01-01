@@ -22,8 +22,10 @@ import { newId } from './store.ts';
 import { USER } from './types.ts';
 import type { Employee, Message, MessageKind, Run, RunStatus, Usage, Vendor } from './types.ts';
 
-export const PACK_EXT = '.aochat';
-const FORMAT = 'agent-office-chat';
+export const PACK_EXT = '.magi';
+const FORMAT = 'magi-chat';
+/** What a chat packed before the app was called Magi says it is. Still read. */
+const FORMAT_BEFORE = 'agent-office-chat';
 const VERSION = 1;
 const HEAD_MAX = 64 * 1024 * 1024;
 const RECORD_MAX = 8 * 1024 * 1024 * 1024;
@@ -150,8 +152,8 @@ const time = (v: unknown, fallback: number) => (typeof v === 'number' && Number.
 /** The head of a packed chat, checked field by field. Anything that is not what it should be is refused or left out. */
 function checkHead(raw: unknown): PackHead {
   const o = (typeof raw === 'object' && raw !== null ? raw : {}) as Record<string, any>;
-  if (o.format !== FORMAT) throw new Error('This is not a packed Agent Office chat.');
-  if (o.version !== VERSION) throw new Error('This chat was packed by a newer Agent Office. Update this one first.');
+  if (o.format !== FORMAT && o.format !== FORMAT_BEFORE) throw new Error('This is not a packed Magi chat.');
+  if (o.version !== VERSION) throw new Error('This chat was packed by a newer Magi. Update this one first.');
   const e = (typeof o.employee === 'object' && o.employee !== null ? o.employee : {}) as Record<string, unknown>;
   if (e.vendor !== 'claude' && e.vendor !== 'codex') throw new Error('The packed chat does not say which program it ran on.');
   let record: PackHead['record'] = null;
@@ -207,10 +209,10 @@ async function readPack(file: string, to?: (head: PackHead) => string | null): P
       let rest: Buffer = chunk;
       if (!head) {
         const nl = chunk.indexOf(10);
-        if (nl < 0) { kept.push(chunk); size += chunk.length; if (size > HEAD_MAX) throw new Error('This is not a packed Agent Office chat.'); continue; }
+        if (nl < 0) { kept.push(chunk); size += chunk.length; if (size > HEAD_MAX) throw new Error('This is not a packed Magi chat.'); continue; }
         kept.push(chunk.subarray(0, nl));
         let parsed: unknown;
-        try { parsed = JSON.parse(Buffer.concat(kept).toString('utf8')); } catch { throw new Error('This is not a packed Agent Office chat.'); }
+        try { parsed = JSON.parse(Buffer.concat(kept).toString('utf8')); } catch { throw new Error('This is not a packed Magi chat.'); }
         kept = [];
         head = checkHead(parsed);
         rest = chunk.subarray(nl + 1);
@@ -226,7 +228,7 @@ async function readPack(file: string, to?: (head: PackHead) => string | null): P
       if (wrote > (head.record?.bytes ?? 0)) throw new Error('The packed chat holds more than it says it does, so it was not unpacked.');
       if (!out.write(rest)) await once(out, 'drain');
     }
-    if (!head) throw new Error('This is not a packed Agent Office chat.');
+    if (!head) throw new Error('This is not a packed Magi chat.');
     if (out) {
       out.end();
       await once(out, 'finish');
@@ -236,7 +238,7 @@ async function readPack(file: string, to?: (head: PackHead) => string | null): P
   } catch (err) {
     out?.destroy();
     if (part) rmSync(part, { force: true });
-    if ((err as NodeJS.ErrnoException)?.code === 'Z_DATA_ERROR' || (err as NodeJS.ErrnoException)?.code === 'Z_BUF_ERROR') throw new Error('This is not a packed Agent Office chat, or the file is damaged.');
+    if ((err as NodeJS.ErrnoException)?.code === 'Z_DATA_ERROR' || (err as NodeJS.ErrnoException)?.code === 'Z_BUF_ERROR') throw new Error('This is not a packed Magi chat, or the file is damaged.');
     throw err;
   } finally {
     src.destroy(); gz.destroy();

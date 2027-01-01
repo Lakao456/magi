@@ -5,9 +5,10 @@ import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { classifyError, emptyUsage, timeoutText } from './adapter.ts';
 import type { Adapter, SelfTest, TurnRequest, TurnResult } from './adapter.ts';
+import { fromEnv } from '../config.ts';
 import { capture, runProc } from './proc.ts';
 
-const BIN = process.env.AGENT_OFFICE_CODEX_BIN || 'codex';
+const BIN = fromEnv('CODEX_BIN') || 'codex';
 type Json = Record<string, any>;
 /** A TOML basic string. JSON escaping is a subset of TOML's. */
 const q = (s: string) => JSON.stringify(s);
@@ -100,7 +101,7 @@ export class CodexAdapter implements Adapter {
     const v = await capture(BIN, ['--version']);
     if (v.code !== 0) return { ok: false, version: null, state: 'broken', detail: `codex not found or not runnable: ${v.out.slice(0, 200)}` };
     const version = v.out.split('\n')[0].trim();
-    const model = process.env.AGENT_OFFICE_CODEX_TEST_MODEL || 'gpt-6-luna';
+    const model = fromEnv('CODEX_TEST_MODEL') || 'gpt-6-luna';
     let thread = false;
     let done = false;
     let text = '';

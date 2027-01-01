@@ -5,10 +5,11 @@ import { realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Employee, Permission } from '../types.ts';
 import { classifyError, emptyUsage, timeoutText } from './adapter.ts';
+import { fromEnv } from '../config.ts';
 import type { Adapter, SelfTest, TurnRequest, TurnResult } from './adapter.ts';
 import { capture, runProc } from './proc.ts';
 
-const BIN = process.env.AGENT_OFFICE_CLAUDE_BIN || 'claude';
+const BIN = fromEnv('CLAUDE_BIN') || 'claude';
 
 /** Built-in tools by permission level. Commands (Bash) stay off until approvals exist in the window. */
 const TOOLS: Record<Permission, string[]> = {
@@ -78,7 +79,7 @@ export function claudeArgs(req: TurnRequest, newSessionId: string): string[] {
   }));
   // A conversation carried over from outside has its own first instructions, so the handbook rides in with the first mail.
   const prompt = !req.sessionId && req.forkFrom
-    ? `[This conversation now continues inside the Agent Office app. What came before still stands. Office handbook, read once, it stays true]\n${req.handbook}\n\n${req.prompt}`
+    ? `[This conversation now continues inside the Magi app. What came before still stands. Office handbook, read once, it stays true]\n${req.handbook}\n\n${req.prompt}`
     : req.prompt;
   // The prompt must sit right after -p: several options below take a list and would swallow it.
   const args = ['-p', prompt, '--output-format', 'stream-json', '--verbose', '--model', e.model];

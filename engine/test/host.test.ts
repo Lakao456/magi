@@ -222,7 +222,7 @@ test('the window\'s office process: it starts, answers over its private channel,
   const dev = setup.addEmployee({ projectId: project.id, name: 'dev', title: 'Dev', vendor: 'claude', profile: 'full', permission: 'edit_run' });
   setup.close();
 
-  const env = { ...process.env, AGENT_OFFICE_HOME: home, AGENT_OFFICE_CLAUDE_BIN: bin, AGENT_OFFICE_HOST: '1' };
+  const env = { ...process.env, MAGI_HOME: home, MAGI_CLAUDE_BIN: bin, MAGI_HOST: '1' };
   const open = () => spawn(process.execPath, ['--disable-warning=ExperimentalWarning', here('../src/host.ts')], { env, stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
   const inbox = (child: ChildProcess) => { const got: any[] = []; child.on('message', (m) => got.push(m)); return got; };
   // Asked for as soon as a process starts, so an exit that comes early is not missed.

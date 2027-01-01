@@ -1,4 +1,4 @@
-/* Agent Office: the quiet look ("Draft 3 · Quiet" in the design file). Three greys make the regions, two hairlines
+/* Magi: the quiet look ("Draft 3 · Quiet" in the design file). Three greys make the regions, two hairlines
    split them, and nothing else has a border. Colour is kept for state: amber waits for you, red has stopped.
    The grey, amber and red values are from Radix Colors (gray, amber and red, dark), MIT licence, (c) WorkOS. */
 :root {

@@ -30,7 +30,7 @@ const SCREEN = 6000;
 /** A yes or no typed sooner than this after a request came up was not meant for it. */
 const READ_MS = 2000;
 
-const HELP = `Agent Office
+const HELP = `Magi
 
 Talking
   office talk [<who>]                           live chat: runs turns, shows answers, asks for your yes or no

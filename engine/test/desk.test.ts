@@ -231,7 +231,7 @@ test('a chat is packed into one file and unpacked as a new employee who remember
 
   const dest = join(b.home, 'dev-chat');
   const packed = await packChat(b.office, dev.id, dest);
-  assert.deepEqual([packed.file, packed.record, packed.turns], [`${dest}.aochat`, true, 1]);
+  assert.deepEqual([packed.file, packed.record, packed.turns], [`${dest}.magi`, true, 1]);
   assert.equal(statSync(packed.file).mode & 0o777, 0o600);
   await assert.rejects(packChat(b.office, dev.id, dest), /already a file/);
   const seen = await describePack(packed.file);
@@ -267,7 +267,7 @@ test('a chat is packed into one file and unpacked as a new employee who remember
   await assert.rejects(unpackChat(b.office, packed.file, { projectId: second.id, keepFolder: other }), /not the one that was agreed to/, 'a yes to one folder is not a yes to another');
   const third = await unpackChat(b.office, packed.file, { projectId: second.id, keepFolder: seen.folder });
   assert.deepEqual([third.name, third.cwd, third.permission], ['dev-3', seen.folder, 'edit_run'], 'with the owner\'s yes to that very folder they work where the file says');
-  const junk = join(b.home, 'junk.aochat');
+  const junk = join(b.home, 'junk.magi');
   writeFileSync(junk, 'not a packed chat');
   const count = b.office.store.active().length;
   await assert.rejects(unpackChat(b.office, junk, { projectId: second.id }), /./);

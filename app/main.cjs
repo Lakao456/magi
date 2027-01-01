@@ -28,16 +28,24 @@ const PAGES = path.join(__dirname, 'renderer');
 const PAGES_VERSION = 2;
 const HOST = path.join(ROOT, 'engine', 'src', 'host.ts');
 const ORIGIN = 'office://app';
-const SHOTS = process.env.AGENT_OFFICE_SHOTS || '';
+const SHOTS = process.env.MAGI_SHOTS || '';
+/**
+ * A driven run (app/test/drive.mjs): someone without hands, a test or an agent, works the window over the debugging
+ * port. MAGI_DRIVE is the folder for this run's own window settings. Such a run opens without taking the keyboard,
+ * never touches the login item, and refuses whatever would open a system dialog, the Finder or Terminal, since nobody
+ * is there to answer one.
+ */
+const DRIVE = SHOTS ? '' : process.env.MAGI_DRIVE || '';
+const NEEDS_A_PERSON = new Set(['pickFiles', 'revealItem', 'openItem', 'packChat', 'unpackChat', 'pickFolder', 'connect', 'remote', 'setLoginItem', 'openHome']);
 const MAC = process.platform === 'darwin';
 /** Started with the Mac, or by anything else that wants the office without its window. */
 const QUIET = process.argv.includes(login.BACKGROUND);
-/** The built app itself, when this is one (.../Agent Office.app). Empty when run from the source. */
+/** The built app itself, when this is one (.../Magi.app). Empty when run from the source. */
 const BUNDLE = app.isPackaged && MAC && /\.app$/.test(path.resolve(process.execPath, '..', '..', '..')) ? path.resolve(process.execPath, '..', '..', '..') : '';
 /** What the build wrote into the app: where it was built from, and the Node and PATH it was built with. */
 const BUILT = readBuilt();
 /** Starting with the Mac is offered by the built app only: a login item has to name a place that stays put. */
-const CAN_LOGIN = !!BUNDLE && !SHOTS;
+const CAN_LOGIN = !!BUNDLE && !SHOTS && !DRIVE;
 
 function readBuilt() {
   if (!app.isPackaged) return null;
@@ -89,9 +97,10 @@ let counts = { working: 0, waiting: 0 };
 let countTimer = null;
 const startedAt = Date.now();
 
-app.setName('Agent Office');
+app.setName('Magi');
 // A test run keeps its own settings and does not get in the way of the real window.
-if (SHOTS) app.setPath('userData', fs.mkdtempSync(path.join(os.tmpdir(), 'agent-office-shots-')));
+if (SHOTS) app.setPath('userData', fs.mkdtempSync(path.join(os.tmpdir(), 'magi-shots-')));
+else if (DRIVE) app.setPath('userData', path.resolve(DRIVE));
 protocol.registerSchemesAsPrivileged([{ scheme: 'office', privileges: { standard: true, secure: true, stream: true } }]);
 
 // ------------------------------------------------------------------ the office process
@@ -121,13 +130,13 @@ async function startOffice() {
   setOffice('starting');
   /** @type {NodeJS.ProcessEnv} */
   let env;
-  try { env = { ...(await officeEnvOnce()), AGENT_OFFICE_HOST: '1' }; } finally { starting = false; }
+  try { env = { ...(await officeEnvOnce()), MAGI_HOST: '1' }; } finally { starting = false; }
   if (host || quitting) return;
   delete env.ELECTRON_RUN_AS_NODE;
   // The built app and the folder it was built from are part of the program: the office closes both to employees.
-  if (BUNDLE) env.AGENT_OFFICE_SEALED = BUNDLE;
-  if (BUILT?.source) env.AGENT_OFFICE_SOURCE = BUILT.source;
-  const node = findNode({ named: process.env.AGENT_OFFICE_NODE, built: BUILT?.node, pathList: env.PATH });
+  if (BUNDLE) env.MAGI_SEALED = BUNDLE;
+  if (BUILT?.source) env.MAGI_SOURCE = BUILT.source;
+  const node = findNode({ named: process.env.MAGI_NODE, built: BUILT?.node, pathList: env.PATH });
   if (!node) { setOffice('failed', 'Node was not found on this machine. The office needs Node 24 or newer.'); return; }
   const child = spawn(node, ['--disable-warning=ExperimentalWarning', HOST], { env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
   host = child;
@@ -232,7 +241,7 @@ const DESK = {
   packChat: async (id, suggested) => {
     if (!win) return null;
     const name = String(suggested ?? 'chat').replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 60) || 'chat';
-    const r = await dialog.showSaveDialog(win, { title: 'Pack this chat', defaultPath: `${name}.aochat`, filters: [{ name: 'Agent Office chat', extensions: ['aochat'] }] });
+    const r = await dialog.showSaveDialog(win, { title: 'Pack this chat', defaultPath: `${name}.magi`, filters: [{ name: 'Magi chat', extensions: ['magi'] }] });
     if (r.canceled || !r.filePath) return null;
     // The dialog has already asked about replacing a file of that name; the office itself never writes over one.
     try { fs.rmSync(r.filePath, { force: true }); } catch { /* the office says so if it is still there */ }
@@ -243,7 +252,7 @@ const DESK = {
   // A packed chat, picked by the owner, joins a project as a new employee. The owner sees what is in it first.
   unpackChat: async (projectId) => {
     if (!win) return null;
-    const r = await dialog.showOpenDialog(win, { title: 'Bring in a packed chat', properties: ['openFile'], filters: [{ name: 'Agent Office chat', extensions: ['aochat'] }] });
+    const r = await dialog.showOpenDialog(win, { title: 'Bring in a packed chat', properties: ['openFile'], filters: [{ name: 'Magi chat', extensions: ['magi', 'aochat'] }] });
     if (r.canceled || !r.filePaths[0]) return null;
     const info = await ask('packInfo', [r.filePaths[0]]);
     const when = new Date(Number(info.packedAt) || 0).toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
@@ -279,9 +288,9 @@ const DESK = {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const file = path.join(dir, `Sign in to ${to.name}.command`);
     const word = (/** @type {string} */ s) => `'${s.replace(/'/g, `'\\''`)}'`;
-    fs.writeFileSync(file, ['#!/bin/sh', '# Made by Agent Office. Runs the program\'s own sign-in; the office is told nothing.',
-      `export PATH=${word(env.PATH ?? '/usr/local/bin:/usr/bin:/bin')}`, 'echo', `echo "  Signing in to ${to.name}, with its own sign-in. Nothing is passed to Agent Office."`, 'echo',
-      to.run, 'echo', 'echo "  Done. Back in Agent Office, press Check."', 'echo', ''].join('\n'), { mode: 0o700 });
+    fs.writeFileSync(file, ['#!/bin/sh', '# Made by Magi. Runs the program\'s own sign-in; the office is told nothing.',
+      `export PATH=${word(env.PATH ?? '/usr/local/bin:/usr/bin:/bin')}`, 'echo', `echo "  Signing in to ${to.name}, with its own sign-in. Nothing is passed to Magi."`, 'echo',
+      to.run, 'echo', 'echo "  Done. Back in Magi, press Check."', 'echo', ''].join('\n'), { mode: 0o700 });
     fs.chmodSync(file, 0o700);
     const trouble = await shell.openPath(file);
     if (trouble) throw new Error(trouble);
@@ -335,6 +344,7 @@ ipcMain.handle('office:desk', (e, action, args) => answer(() => {
   if (!fromOurPage(e)) throw new Error('Not allowed.');
   const fn = typeof action === 'string' && Object.hasOwn(DESK, action) ? DESK[action] : null;
   if (!fn) throw new Error('The window may not ask for that.');
+  if (DRIVE && NEEDS_A_PERSON.has(action)) throw new Error('Not in a driven test run: this opens a system dialog, the Finder or Terminal, and nobody is there to answer it.');
   return fn(...(Array.isArray(args) ? args : []));
 }));
 
@@ -400,20 +410,21 @@ async function serveMedia(file, request) {
 
 function openWindow() {
   win = new BrowserWindow({
-    width: 1600, height: 1000, minWidth: 1080, minHeight: 680, show: false, title: 'Agent Office', backgroundColor: '#111111',
+    // A driven run gets a window whose picture an agent can read at full size: one pixel of it is one x,y to click.
+    width: DRIVE ? 1440 : 1600, height: DRIVE ? 900 : 1000, minWidth: 1080, minHeight: 680, show: false, title: 'Magi', backgroundColor: '#111111',
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
     // The window's own top row is 44 high: the three buttons sit in the middle of it.
     ...(process.platform === 'darwin' ? { trafficLightPosition: { x: 16, y: 15 } } : {}),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true,
-      devTools: !app.isPackaged, backgroundThrottling: !SHOTS,
+      devTools: !app.isPackaged || !!DRIVE, backgroundThrottling: !SHOTS && !DRIVE,
     },
   });
   const w = win;
   w.webContents.on('will-navigate', (e) => e.preventDefault());
   w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   w.webContents.on('will-attach-webview', (e) => e.preventDefault());
-  if (!SHOTS) w.once('ready-to-show', () => w.show());
+  if (!SHOTS) w.once('ready-to-show', () => (DRIVE ? w.showInactive() : w.show()));
   w.on('close', (e) => {
     if (quitting || SHOTS) return;
     // Closing the window does not stop the office: employees finish their turns, and the menu bar icon opens the
@@ -424,6 +435,19 @@ function openWindow() {
     if (w.isFullScreen()) { w.once('leave-full-screen', hide); w.setFullScreen(false); } else hide();
   });
   w.on('closed', () => { win = null; });
+  if (DRIVE) {
+    // Whoever drives has no eyes on the console: what the page says, and every error in it, goes to a file of the run.
+    // The page is also told it has the keyboard: the window opens behind the owner's own work, and a yes to a request
+    // is otherwise offered only to someone looking at it.
+    const said = path.join(path.resolve(DRIVE), 'console.log');
+    w.webContents.on('console-message', (/** @type {any} */ e, /** @type {any[]} */ ...old) => {
+      // Newer Electron hands over one object; older ones, the parts one by one.
+      const [level, message, lineNo, source] = typeof e?.message === 'string' ? [e.level, e.message, e.lineNumber, e.sourceId] : old;
+      const word = typeof level === 'number' ? ['log', 'info', 'warning', 'error'][level] ?? String(level) : String(level);
+      try { fs.appendFileSync(said, `${new Date().toISOString()} ${word === 'error' ? 'ERROR' : word} ${message} (${path.basename(String(source))}:${lineNo})\n`); } catch { /* the run's folder is gone */ }
+    });
+    w.webContents.on('did-finish-load', () => { w.webContents.executeJavaScript('document.hasFocus = () => true; 0', true).catch(() => {}); });
+  }
   w.loadURL(ORIGIN + '/index.html');
   if (SHOTS) w.webContents.once('did-finish-load', () => { takeShots(w).catch((err) => { console.error(err); }).finally(() => app.quit()); });
 }
@@ -444,10 +468,10 @@ function tellOnce(w) {
   /** @type {Record<string, unknown>} */
   let prefs = {};
   try { const p = JSON.parse(fs.readFileSync(prefsFile(), 'utf8')); if (p && typeof p === 'object' && !Array.isArray(p)) prefs = p; } catch { /* first time */ }
-  if (prefs.toldBackground) return;
+  if (prefs.toldBackground || DRIVE) return;
   dialog.showMessageBoxSync(w, {
-    type: 'info', buttons: ['OK'], message: 'Agent Office keeps running',
-    detail: 'The office stays open in the menu bar, so employees can finish what they are doing. Click its icon there to open this window again.\n\nTo stop the office, choose Quit Agent Office from that icon, or press Command-Q.',
+    type: 'info', buttons: ['OK'], message: 'Magi keeps running',
+    detail: 'The office stays open in the menu bar, so employees can finish what they are doing. Click its icon there to open this window again.\n\nTo stop the office, choose Quit Magi from that icon, or press Command-Q.',
   });
   try { fs.writeFileSync(prefsFile(), JSON.stringify({ ...prefs, toldBackground: true })); } catch { /* it is said again next time */ }
 }
@@ -474,11 +498,11 @@ function drawTray() {
   const line = office.state === 'ready' ? (parts.join(', ') || 'Nobody is working')
     : office.state === 'starting' ? 'The office is starting' : 'The office is not running';
   /** @type {Electron.MenuItemConstructorOptions[]} */
-  const items = [{ label: 'Open Agent Office', click: () => showWindow() }, { type: 'separator' }, { label: line, enabled: false }];
+  const items = [{ label: 'Open Magi', click: () => showWindow() }, { type: 'separator' }, { label: line, enabled: false }];
   if (CAN_LOGIN) items.push({ type: 'separator' }, loginItem());
-  items.push({ type: 'separator' }, { label: 'Quit Agent Office', click: () => app.quit() });
+  items.push({ type: 'separator' }, { label: 'Quit Magi', click: () => app.quit() });
   tray.setContextMenu(Menu.buildFromTemplate(items));
-  tray.setToolTip(`Agent Office: ${line}`);
+  tray.setToolTip(`Magi: ${line}`);
   if (MAC) tray.setTitle(counts.waiting > 0 ? ` ${counts.waiting}` : '');
 }
 
@@ -534,7 +558,7 @@ function menu() {
 
 /**
  * A test run: drive the page through a list of steps and save pictures of it. Used to check the window against the
- * design without a person clicking through it. AGENT_OFFICE_SHOTS is the folder; plan.json in it lists the steps.
+ * design without a person clicking through it. MAGI_SHOTS is the folder; plan.json in it lists the steps.
  * @param {BrowserWindow} w
  */
 async function takeShots(w) {
@@ -554,7 +578,7 @@ async function takeShots(w) {
 
 /** Quit was asked for. Yes, unless employees are in a turn and the owner would rather let them finish. */
 function sureToQuit() {
-  if (counts.working < 1 || powerOff || SHOTS) return true;
+  if (counts.working < 1 || powerOff || SHOTS || DRIVE) return true;
   /** @type {Electron.MessageBoxSyncOptions} */
   const box = {
     type: 'warning', buttons: ['Keep working', 'Quit'], defaultId: 0, cancelId: 0,

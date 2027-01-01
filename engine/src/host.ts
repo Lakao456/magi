@@ -12,7 +12,7 @@ import type { StreamEvent } from './adapters/adapter.ts';
 import { ALWAYS_ASK, ClaudeAdapter, TOOL_NAME } from './adapters/claude.ts';
 import { CodexAdapter } from './adapters/codex.ts';
 import { capture } from './adapters/proc.ts';
-import { officeHome, programFolders } from './config.ts';
+import { fromEnv, officeHome, programFolders } from './config.ts';
 import { Engine, approvalText } from './engine.ts';
 import type { ChatEntry, OfficeEvent } from './engine.ts';
 import { oneLine, screenSafe } from './handbook.ts';
@@ -40,7 +40,7 @@ const LIVE_MAX = 400;
 const LEVELS: Record<Vendor, Permission[]> = { claude: ['bypass', 'edit_run', 'edit', 'read_only'], codex: ['bypass', 'edit', 'read_only'] };
 const VENDORS: Vendor[] = ['claude', 'codex'];
 const EMPLOYEE_NAME = /^[a-z][a-z0-9_-]{0,23}$/i;
-const PROGRAM = { claude: process.env.AGENT_OFFICE_CLAUDE_BIN || 'claude', codex: process.env.AGENT_OFFICE_CODEX_BIN || 'codex', antigravity: process.env.AGENT_OFFICE_AGY_BIN || 'agy' };
+const PROGRAM = { claude: fromEnv('CLAUDE_BIN') || 'claude', codex: fromEnv('CODEX_BIN') || 'codex', antigravity: fromEnv('AGY_BIN') || 'agy' };
 
 /** How a turn that did not end well is drawn. Only what has stopped for good and needs the owner is 'stopped'. */
 type Mood = 'quiet' | 'resume' | 'stopped';
@@ -756,4 +756,4 @@ function start() {
   process.send!({ ready: true, home: office.home });
 }
 
-if (process.send && process.env.AGENT_OFFICE_HOST === '1') start();
+if (process.send && fromEnv('HOST') === '1') start();

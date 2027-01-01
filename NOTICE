@@ -1,0 +1,21 @@
+Magi
+Copyright 2027 Lakao
+
+Licensed under the Apache License, Version 2.0. See LICENSE.
+
+The name "Magi" and the Magi icon are not covered by that licence. See TRADEMARKS.md.
+
+Third-party material
+--------------------
+
+The source in this repository has no runtime dependencies.
+
+A built Magi.app contains Electron (Copyright (c) Electron contributors, Copyright (c) 2013-2020
+GitHub Inc., MIT License), which in turn contains Chromium and other components under their own
+licences. The build copies their licence texts into the app, at Contents/Resources/licenses.
+
+The grey, amber and red values of the window are from Radix Colors (gray, amber and red, dark),
+MIT License, (c) WorkOS.
+
+Magi starts the Claude Code and Codex command-line programs that you install and sign in to
+yourself. Neither is part of Magi or shipped with it; each is used under its own terms.

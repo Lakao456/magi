@@ -7,8 +7,10 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const LABEL = 'local.agent-office.login';
-const APP_ID = 'local.agent-office';
+const LABEL = 'local.magi.login';
+const APP_ID = 'local.magi';
+/** What this app was before it was called Magi. A build under the old name is replaced, and its login item with it. */
+const BEFORE = { name: 'Agent Office', appId: 'local.agent-office', label: 'local.agent-office.login' };
 const BACKGROUND = '--background';
 
 /** @param {string} home */
@@ -19,7 +21,7 @@ const xml = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, 
 
 /**
  * The file's whole text for one place the app's program is in.
- * @param {string} program  the program inside the app: .../Agent Office.app/Contents/MacOS/Agent Office
+ * @param {string} program  the program inside the app: .../Magi.app/Contents/MacOS/Magi
  */
 function plist(program) {
   // A path is only ever written as it is: absolute, and with nothing in it that is not text.
@@ -82,4 +84,16 @@ function disable(home) {
   fs.rmSync(fileFor(home), { force: true });
 }
 
-module.exports = { APP_ID, BACKGROUND, LABEL, disable, enable, fileFor, plist, status };
+/**
+ * The login item of the app under its old name, taken away: left there, it would start a second copy at every login
+ * (or name an app that is gone).
+ * @param {string} home @returns {boolean} whether there was one
+ */
+function retireBefore(home) {
+  const file = path.join(home, 'Library', 'LaunchAgents', `${BEFORE.label}.plist`);
+  if (!fs.existsSync(file)) return false;
+  fs.rmSync(file, { force: true });
+  return true;
+}
+
+module.exports = { APP_ID, BACKGROUND, BEFORE, LABEL, disable, enable, fileFor, plist, retireBefore, status };

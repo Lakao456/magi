@@ -189,7 +189,7 @@ export class Engine extends EventEmitter {
 
   get socketPath() {
     return process.platform === 'win32'
-      ? `\\\\.\\pipe\\agent-office-${createHash('sha1').update(this.home).digest('hex').slice(0, 12)}`
+      ? `\\\\.\\pipe\\magi-${createHash('sha1').update(this.home).digest('hex').slice(0, 12)}`
       : join(this.home, 'office.sock');
   }
 
@@ -236,7 +236,7 @@ export class Engine extends EventEmitter {
     if (within(this.home, real)) throw new Error(`${what} cannot be the office's data folder or a folder above it: ${real}`);
     if (within(real, join(this.home, 'runs'))) throw new Error(`${what} cannot be inside the office's own records: ${real}`);
     for (const root of this.sealedRoots) {
-      if (within(root, real) || within(real, root)) throw new Error(`${what} holds the built Agent Office app or is inside it (${root}). No employee works there.`);
+      if (within(root, real) || within(real, root)) throw new Error(`${what} holds the built Magi app or is inside it (${root}). No employee works there.`);
     }
     // Anywhere in the program's folder, or above it: the engine, the window (app/), the command, the packages they load.
     if (!mayHoldCode) for (const root of this.openRoots) {
@@ -1057,7 +1057,7 @@ export class Engine extends EventEmitter {
     const spec: RemoteSpec = {
       // The terminal has its own idea of where programs are; the office's is the one its employees already run with.
       bin, args, cwd: desk.cwd, env: process.env.PATH ? { PATH: process.env.PATH } : {}, pidFile: join(dir, 'pid'), doneFile: join(dir, 'done'),
-      banner: [`Agent Office: this is ${e.name}'s chat (${e.title}).`,
+      banner: [`Magi: this is ${e.name}'s chat (${e.title}).`,
         mode === 'remote' ? 'It is also on Remote Control: open Claude on your phone or claude.ai/code and pick this chat by name.' : 'Everything the program can do is here: its commands, connectors and skills.',
         'The office sends this employee nothing until you are done. To hand the chat back: /exit, or close this window, or "Take back" in the office.'],
     };

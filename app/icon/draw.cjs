@@ -77,7 +77,7 @@ app.whenReady().then(async () => {
   save(path.join(OUT, 'trayTemplate@2x.png'), made.bar2);
 
   if (process.platform === 'darwin') {
-    const set = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'agent-office-icon-')), 'icon.iconset');
+    const set = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'magi-icon-')), 'icon.iconset');
     fs.mkdirSync(set);
     for (const [name, size] of /** @type {Array<[string, number]>} */ ([['16x16', 16], ['16x16@2x', 32], ['32x32', 32], ['32x32@2x', 64],
       ['128x128', 128], ['128x128@2x', 256], ['256x256', 256], ['256x256@2x', 512], ['512x512', 512], ['512x512@2x', 1024]])) {

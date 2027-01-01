@@ -27,7 +27,7 @@ test('the live chat: a yes lands only on the request in front of you, shown whol
   setup.addEmployee({ projectId: project.id, name: 'dev', title: 'Dev', vendor: 'claude', profile: 'full', permission: 'edit_run' });
   setup.close();
 
-  const env = { ...process.env, AGENT_OFFICE_HOME: home, AGENT_OFFICE_CLAUDE_BIN: bin };
+  const env = { ...process.env, MAGI_HOME: home, MAGI_CLAUDE_BIN: bin };
   const cli = ['--disable-warning=ExperimentalWarning', here('../src/cli.ts')];
   const child = spawn(process.execPath, [...cli, 'talk', 'dev'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
   let out = '';

@@ -1,13 +1,19 @@
 {
-  "name": "agent-office",
+  "name": "magi",
   "version": "0.1.0",
   "private": true,
-  "description": "A desk for AI employees: every session is an employee you can chat with, arranged in a hierarchy. The engine, a terminal front end, and the window.",
+  "description": "Magi: a company of AI employees on your own Claude Code and Codex. Every session is an employee you can chat with, arranged in a hierarchy. The engine, a terminal front end, the window and a Mac app.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lakao456/magi.git"
+  },
   "type": "module",
   "engines": {
     "node": ">=24"
   },
   "scripts": {
+    "start": "node app/launch.mjs",
     "office": "node engine/src/cli.ts",
     "app": "node app/launch.mjs",
     "build:mac": "node app/build-mac.mjs",
@@ -16,6 +22,7 @@
     "test:live": "node --disable-warning=ExperimentalWarning engine/test/live/live.ts",
     "test:carry": "node --disable-warning=ExperimentalWarning engine/test/live/carry.ts",
     "test:window": "node --disable-warning=ExperimentalWarning app/test/shots.ts",
+    "drive": "node app/test/drive.mjs",
     "typecheck": "tsc -p tsconfig.json && tsc -p app/tsconfig.json"
   },
   "devDependencies": {

@@ -389,6 +389,16 @@ function renderView() {
     fill(viewBox, welcome);
     return;
   }
+  if ((!S.active || !S.tabs.includes(S.active)) && S.status && everyone().length === 0) {
+    // A new office has nobody in it yet. Say what the app is and where to start.
+    fill(welcome, h('h1', { class: 'title' }, 'Welcome to Magi'),
+      h('div', { class: 'welcome-text' }, 'Magi runs a company of AI employees on the Claude Code and Codex programs you already use, with your own sign-in. Start with a project: it comes with a manager you can talk to, and you add more people under it as the work grows.'),
+      h('div', { class: 'actions' }, btn('New project…', (ev) => projectForm(/** @type {Element} */ (ev.currentTarget)), 'go'), btn('Check Claude and Codex', () => openTab('settings'), 'quiet')));
+    for (const v of views.values()) v.el.hidden = true;
+    if (!welcome.isConnected) viewBox.append(welcome);
+    welcome.hidden = false;
+    return;
+  }
   if (!S.active || !S.tabs.includes(S.active)) {
     fill(welcome, h('h1', { class: 'title' }, 'Pick someone to talk to'),
       h('div', { class: 'welcome-text' }, 'Every employee on the left has its own chat. Open one to write to it, see what it is doing, and answer what it asks.'),
@@ -476,8 +486,8 @@ function start() {
 desk('about').then((a) => a?.pages === PAGES_VERSION, () => false).then((fits) => {
   if (fits) { start(); return; }
   fill(document.body, h('div', { class: 'welcome stale' },
-    h('div', { class: 'title' }, 'Agent Office was updated while it was open'),
-    h('div', { class: 'welcome-text' }, 'Quit Agent Office and open it again to finish the update. Employees who are working carry on until you quit; a turn that is cut off by quitting waits for your Resume.')));
+    h('div', { class: 'title' }, 'Magi was updated while it was open'),
+    h('div', { class: 'welcome-text' }, 'Quit Magi and open it again to finish the update. Employees who are working carry on until you quit; a turn that is cut off by quitting waits for your Resume.')));
 });
 // For the test run that takes pictures of the window. The page's own world: nothing outside it can reach this.
 /** @type {any} */ (window).__office = { S, act, call, openTab, closeTab, togglePanel };

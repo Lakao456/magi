@@ -181,7 +181,7 @@ test('read-only rules cover every spelling of a folder, and refuse a folder they
 test('claude, with the owner\'s own setup: a carried-over chat starts as a copy, and asking the owner is wired in', () => {
   const full = employee({ profile: 'full', permission: 'edit' });
   const first = claudeArgs(request({ employee: full, forkFrom: 'old-chat', protect: ['Write(//office/config.json)'] }), 'new-id');
-  assert.match(first[1], /^\[This conversation now continues inside the Agent Office app[^\n]*\nTHE HANDBOOK\n\nTHE PROMPT$/);
+  assert.match(first[1], /^\[This conversation now continues inside the Magi app[^\n]*\nTHE HANDBOOK\n\nTHE PROMPT$/);
   assert.deepEqual(first.slice(first.indexOf('--resume'), first.indexOf('--resume') + 3), ['--resume', 'old-chat', '--fork-session']);
   assert.ok(!first.includes('--session-id') && !first.includes('--restricted') && !first.includes('--strict-mcp-config'));
   assert.equal(first[first.indexOf('--permission-mode') + 1], 'acceptEdits');

@@ -1,6 +1,6 @@
 // A test run of the window: build a small made-up office in a temp folder, open the window on it with a stand-in
 // for the claude program, walk it through its screens and save a picture of each. No real call is made and the
-// real office (~/AgentOffice) is not touched. Run with: npm run test:window   (add a folder name to keep the pictures there)
+// real office is not touched. Run with: npm run test:window   (add a folder name to keep the pictures there)
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -172,12 +172,12 @@ const plan = [
 ];
 writeFileSync(join(shots, 'plan.json'), JSON.stringify(plan, null, 1));
 
-// AGENT_OFFICE_APP names a built app's program (.../Agent Office.app/Contents/MacOS/Agent Office): the same walk-through,
+// MAGI_APP names a built app's program (.../Magi.app/Contents/MacOS/Magi): the same walk-through,
 // on the app as it is installed, with nothing from a terminal's environment handed to it but what is set here.
-const built = process.env.AGENT_OFFICE_APP;
+const built = process.env.MAGI_APP;
 const run = spawnSync(built || process.execPath, built ? [] : [here('../launch.mjs'), '--wait'], {
   stdio: 'inherit', timeout: 120_000,
-  env: { ...process.env, AGENT_OFFICE_HOME: home, AGENT_OFFICE_CLAUDE_BIN: bin, AGENT_OFFICE_SHOTS: shots, FAKE_SLOW_MS: '5000' },
+  env: { ...process.env, MAGI_HOME: home, MAGI_CLAUDE_BIN: bin, MAGI_SHOTS: shots, FAKE_SLOW_MS: '5000' },
 });
 console.log(`Window test run ended with code ${run.status}. Pictures and out.json are in:\n${shots}`);
 if (run.status !== 0) process.exit(run.status ?? 1);

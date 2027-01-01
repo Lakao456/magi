@@ -1,29 +1,68 @@
-# Agent Office
+# Magi
 
-A desk for AI employees. Every AI session is an **employee** with its own chat. Employees sit in a company: an
-orchestrator, a manager per project, and workers under them. A manager instructs its reports, reports answer upwards,
-and you can talk to any of them directly. Claude and Codex employees work on the same files and message each other in
-any direction.
+A company of AI employees on your own Claude Code and Codex. Every AI session is an **employee** with its own chat.
+Employees sit in a company: an orchestrator, a manager per project, and workers under them. A manager instructs its
+reports, reports answer upwards, and you can talk to any of them directly. Claude and Codex employees work on the same
+files and message each other in any direction.
 
 It drives the official **Claude Code** and **Codex** command-line programs on your own subscriptions. It never touches
 their login files and never calls a model API itself.
 
-**Status: the engine, a desktop window and a Mac app.** The engine is used from a terminal or from the window
-(Electron, dark, built and tried on a Mac). Everything below works today and is covered by tests. Not there yet:
-Windows, and a build that can be handed to other people (the Mac app is signed for the Mac it was built on).
+**Status: the engine, a desktop window and a Mac app**, built and tried on an Apple-silicon Mac. Everything below works
+today and is covered by tests. Not there yet: Windows, and a ready-made download (you build the Mac app from this
+folder with one command, and it is signed for the Mac it was built on).
+
+The name is a nod to the MAGI, the three computers that decide together in *Neon Genesis Evangelion*. Magi is not
+affiliated with that work or its owners, with Anthropic or with OpenAI: see [TRADEMARKS.md](TRADEMARKS.md).
+
+## Before you start
+
+Employees are real Claude Code and Codex sessions. They read, write and run things on your computer.
+
+- **A new employee acts without asking** (`bypass`): files anywhere, commands, every tool your own Claude Code or Codex
+  has. An office that stops at every step gets little done, so that is the default; it is also the most trust there
+  is to give. To start lower, open Settings > New employees > Permission before you hire, or choose per hire:
+  `edit_run` asks you before commands, `edit` only changes files in the project's folders, `read_only` only reads.
+- The work counts against your own Claude and Codex plans. Magi adds no cost and makes no model calls of its own.
+- Give each project a folder of its own. Do not point one at your home folder.
 
 ## What you need
 
-- Node 24 or newer (the engine is TypeScript run directly by Node; there is no build step and no runtime dependency)
-- For the window: `npm install`, which fetches Electron (a development dependency; the engine itself still needs nothing)
-- `claude` and `codex` installed and signed in by you, in your own terminal
+- A Mac for the window and the app (the engine and the terminal commands use nothing Mac-only, but are untested elsewhere)
+- Node 24 or newer, on your PATH (built and tested on Node 26; the engine is TypeScript run directly by Node, with no
+  build step and no runtime dependency)
+- `claude`, `codex`, or both, installed and signed in by you in your own terminal
 
-## Try it
-
-`bin/office` is the command. Put `bin` on your PATH or make an alias to it.
+## Get it running
 
 ```sh
-npm install                      # the type checker and Electron for the window
+git clone https://github.com/Lakao456/magi.git
+cd magi
+npm install                       # Electron for the window, and the type checker
+npm run build:mac -- --install    # builds Magi.app and puts it in ~/Applications
+```
+
+Open **Magi** from Spotlight, Launchpad or the Finder. To try it without installing anything, `npm start` opens the
+same window straight from this folder.
+
+The first time:
+
+1. The window says "Welcome to Magi". Press **New project…**, give it a name and, if the work already has a folder,
+   that folder. The project comes with a manager.
+2. Open **Settings**. Under Connections it shows whether Claude and Codex were found and are signed in. "Sign in…"
+   opens Terminal with that program's own sign-in command; Magi is told nothing.
+3. Click the manager on the left and write to it. Hover a person or a project to get a **+** that hires someone under
+   them.
+
+Your office is kept in `~/Magi` (set `MAGI_HOME` to move it; keep it on a local disk that is not synced). To update,
+`git pull`, quit Magi, and run the build line again.
+
+## From a terminal
+
+`bin/office` is the command for everything the window does (`bin/magi` is the same command). Put `bin` on your PATH or
+make an alias to it.
+
+```sh
 npm test                         # 65 tests with stand-in employees: no model calls, no cost
 bin/office selftest              # one small real call to each program
 
@@ -35,11 +74,15 @@ bin/office talk lead             # a live chat: type, read the answer, answer ye
 ```
 
 `bin/office` with no arguments lists every command. `office send` and `office run` do the same as `talk` without the
-live prompt. Data lives in `~/AgentOffice` (set `AGENT_OFFICE_HOME` to move it; keep it on a local disk that is not synced).
+live prompt.
 
 `npm run test:live` runs the real programs through a three-level job, the folder rules, memory across turns, pictures by
 path and a cut-and-resume, inside a throw-away folder (about twenty short turns of plan). `npm run test:carry` makes a
 throw-away Claude Code conversation, carries it over and checks everything in the next two sections (about six).
+`npm run test:window` walks a hidden window through every screen on a made-up office and saves pictures.
+
+`npm run drive -- start` opens the window on a throw-away office with a stand-in for Claude, and lets a test or an
+agent work it like a person: `look`, `shot`, `click`, `type`, `key`, `choose`. `npm run drive` lists the commands.
 
 ## The Mac app
 
@@ -47,7 +90,7 @@ throw-away Claude Code conversation, carries it over and checks everything in th
 npm run build:mac -- --install --login    # build, put it in ~/Applications, start it with the Mac
 ```
 
-"Agent Office" then opens like any other app. Closing its window leaves it running in the menu bar, where it shows how
+"Magi" then opens like any other app. Closing its window leaves it running in the menu bar, where it shows how
 many things wait for you; turns keep running. Started at login it stays in the menu bar until you open it. Quit it from
 the menu bar icon or with Cmd-Q. The login item is one file in `~/Library/LaunchAgents`; switch it off in Settings, in
 the app's menu, or in System Settings > General > Login Items. Leave out `--login` to skip it, and `--install` to only
@@ -182,8 +225,8 @@ could do before. Its first turn reloads the whole conversation, so that turn is 
 ## Keeping a chat, or moving it to another Mac
 
 ```sh
-bin/office pack writer                    # writer.aochat: what was said, and what the employee remembers
-bin/office unpack writer.aochat Demo      # on this Mac or another: a new employee that carries on from it
+bin/office pack writer                    # writer.magi: what was said, and what the employee remembers
+bin/office unpack writer.magi Demo      # on this Mac or another: a new employee that carries on from it
 ```
 
 The same two are in the window: "Pack chat" in a chat's header, "Bring in" in Settings. A packed chat holds the chat,
@@ -289,7 +332,7 @@ you ──► mail ──► guards ──► queue ──► one turn per emplo
 ## Layout
 
 ```
-bin/office                  the command
+bin/office, bin/magi        the command, under either name
 engine/src/engine.ts        the office: queue, routing, guards, tiers, the archive, permission requests, recovery
 engine/src/store.ts         SQLite (node:sqlite) plus an append-only journal of every message
 engine/src/handbook.ts      the two texts every employee gets: the handbook and the wake-up
@@ -309,14 +352,17 @@ app/files.cjs               reading and opening a file an employee has shown, wi
 app/preload.cjs             the three functions the page is given
 app/renderer/               the page: plain modules, no framework, no build step
 app/test/shots.ts           the walk-through test with pictures
+app/test/drive.mjs          the window worked without a mouse (look, click, type), on a throw-away office
 engine/test/                stand-in tests; engine/test/live/ for the real programs
+LICENSE, NOTICE             Apache License 2.0, and other people's notices
+TRADEMARKS.md               what you may do with the name and the icon
 ```
 
 Adding a vendor means writing one adapter file.
 
 ## Your own settings
 
-`~/AgentOffice/config.json` overrides the defaults in `engine/src/config.ts`. Useful keys:
+`~/Magi/config.json` overrides the defaults in `engine/src/config.ts`. Useful keys:
 
 ```json
 {
@@ -354,3 +400,10 @@ engine. Not yet tested on Windows.
 - Employees cannot hire. They suggest; every hire is yours, from the window or the terminal.
 - The office never starts a turn by itself after a restart: interrupted turns wait for Resume.
 - The window and a terminal chat cannot both run turns at once: whichever opened the office first holds it.
+
+## Licence and name
+
+The code is under the [Apache License 2.0](LICENSE): use it, change it and share it, with the notices kept. The licence
+does not cover the name: what you may do with "Magi" and the icon is in [TRADEMARKS.md](TRADEMARKS.md), and other
+people's notices are in [NOTICE](NOTICE). There is no warranty. Employees act on your computer with the permission you
+give them, and what they do there is yours to answer for.

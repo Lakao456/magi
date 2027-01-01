@@ -11,6 +11,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { TurnRequest } from './adapters/adapter.ts';
 import { denyRules } from './adapters/claude.ts';
+import { fromEnv } from './config.ts';
 import { claudeSessionsDir } from './importer.ts';
 
 /** 'remote' = in a terminal and on Remote Control (Claude only). 'terminal' = in a terminal only. */
@@ -43,8 +44,8 @@ export interface RemoteSpec {
   banner: string[];
 }
 
-const CLAUDE = process.env.AGENT_OFFICE_CLAUDE_BIN || 'claude';
-const CODEX = process.env.AGENT_OFFICE_CODEX_BIN || 'codex';
+const CLAUDE = fromEnv('CLAUDE_BIN') || 'claude';
+const CODEX = fromEnv('CODEX_BIN') || 'codex';
 const q = (s: string) => JSON.stringify(s);
 
 /** One word of a shell command, whatever is in it. */
@@ -52,7 +53,7 @@ export const shellWord = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
 /** The file a terminal runs. Only three paths of the office's own making go into it; everything else is in the spec. */
 export function commandFile(node: string, launcher: string, spec: string): string {
-  return `#!/bin/sh\n# Made by Agent Office. Opens one employee's chat in this terminal, with the program's own sign-in.\nexec ${shellWord(node)} --disable-warning=ExperimentalWarning ${shellWord(launcher)} ${shellWord(spec)}\n`;
+  return `#!/bin/sh\n# Made by Magi. Opens one employee's chat in this terminal, with the program's own sign-in.\nexec ${shellWord(node)} --disable-warning=ExperimentalWarning ${shellWord(launcher)} ${shellWord(spec)}\n`;
 }
 
 const SITTING = (mode: RemoteMode) => `\n\nRight now the owner is talking to you directly, ${mode === 'remote' ? 'in a terminal or from another device over Remote Control' : 'in a terminal'}, not through office mail. `

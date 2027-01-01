@@ -1,11 +1,12 @@
 #!/usr/bin/env node
-// Build "Agent Office.app": a Mac app that opens like any other, with no terminal.
+// Build "Magi.app": a Mac app that opens like any other, with no terminal.
 //   npm run build:mac                    build into dist/
 //   npm run build:mac -- --install       and put it in ~/Applications, in place of the last build (quit it first)
 //   npm run build:mac -- --install --login    and make it start with the Mac
 // What it is: the Electron app this folder already runs, copied; this program's own files put inside it (app/,
 // engine/, nothing from node_modules); its name, icon and version set; and the whole thing signed for this Mac only
-// ("ad hoc": no Apple account, so it is not for handing to other people). The office itself still runs on this Mac's
+// ("ad hoc": no Apple account, so a built app is not for handing to other people; they build their own from the
+// source with this same command). The office itself still runs on this Mac's
 // Node, found the way it is found today, and employees still use the owner's own claude and codex.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -18,7 +19,7 @@ const require = createRequire(import.meta.url);
 /** @type {typeof import('./login.cjs')} */
 const login = require('./login.cjs');
 
-const NAME = 'Agent Office';
+const NAME = 'Magi';
 const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const args = process.argv.slice(2);
 const has = (/** @type {string} */ flag) => args.includes(flag);
@@ -103,6 +104,15 @@ fs.writeFileSync(path.join(payload, 'build.json'), JSON.stringify({
   path: process.env.PATH ?? '',       // used only if the owner's shell does not answer when the app starts
 }, null, 2) + '\n');
 
+// The licences that go with what is inside: this program's own, and Electron's and Chromium's.
+const licences = path.join(res, 'licenses');
+fs.mkdirSync(licences);
+for (const f of ['LICENSE', 'NOTICE', 'TRADEMARKS.md']) fs.copyFileSync(path.join(ROOT, f), path.join(licences, f));
+for (const [from, to] of [['LICENSE', 'Electron LICENSE'], ['LICENSES.chromium.html', 'Chromium LICENSES.html']]) {
+  const file = path.join(ROOT, 'node_modules', 'electron', 'dist', from);
+  if (fs.existsSync(file)) fs.copyFileSync(file, path.join(licences, to));
+}
+
 // Changed, so signed again. Without a signature that matches, macOS on Apple chips does not start the app at all.
 run('/usr/bin/xattr', ['-cr', out]);
 run('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', out]);
@@ -110,6 +120,24 @@ run('/usr/bin/codesign', ['--verify', '--deep', '--strict', out]);
 console.log(`Built ${out} (${pkg.version}${commit ? `, ${commit}` : ''}).`);
 
 // ------------------------------------------------------------------ into ~/Applications
+
+/**
+ * A build from before the app was called Magi makes way: its app in ~/Applications (only if it really is that build,
+ * and only when it is not running) and its login item. The office's data is not touched; Magi opens the same office.
+ */
+function retireBefore() {
+  const was = path.join(os.homedir(), 'Applications', `${login.BEFORE.name}.app`);
+  if (fs.existsSync(was)) {
+    let id = '';
+    try { id = run('/usr/bin/plutil', ['-extract', 'CFBundleIdentifier', 'raw', path.join(was, 'Contents', 'Info.plist')]).trim(); } catch { /* not an app */ }
+    let running = '';
+    try { running = run('/usr/bin/pgrep', ['-f', path.join(was, 'Contents', 'MacOS', login.BEFORE.name)]).trim(); } catch { /* none */ }
+    if (id !== login.BEFORE.appId) console.log(`${was} is not a build of this app, so it was left alone.`);
+    else if (running) fail(`${login.BEFORE.name} (this app under its old name) is running. Quit it first, then run this again. The new build is in ${out}.`);
+    else { fs.rmSync(was, { recursive: true, force: true }); console.log(`Removed ${was}: the same app under its old name.`); }
+  }
+  if (login.retireBefore(os.homedir())) console.log(`Removed the old name's login item.${has('--login') ? '' : ' Add --login to have Magi start with the Mac.'}`);
+}
 
 if (has('--install')) {
   const dest = path.join(os.homedir(), 'Applications', `${NAME}.app`);
@@ -120,9 +148,10 @@ if (has('--install')) {
     if (id !== login.APP_ID) fail(`${dest} is there already and is not a build of this app. It was left alone.`);
     let running = '';
     try { running = run('/usr/bin/pgrep', ['-f', program]).trim(); } catch { /* none */ }
-    if (running) fail(`Agent Office is running. Quit it first (its menu bar icon, then Quit Agent Office), then run this again. The new build is in ${out}.`);
+    if (running) fail(`Magi is running. Quit it first (its menu bar icon, then Quit Magi), then run this again. The new build is in ${out}.`);
   }
   fs.mkdirSync(path.dirname(dest), { recursive: true });
+  retireBefore();
   const fresh = `${dest}.new`, old = `${dest}.old`;
   fs.rmSync(fresh, { recursive: true, force: true });
   fs.rmSync(old, { recursive: true, force: true });

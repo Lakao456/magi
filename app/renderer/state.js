@@ -65,7 +65,7 @@ export const act = {
 export const PANEL = { left: { min: 200, max: 420, start: 260 }, dock: { min: 280, max: 640, start: 360 } };
 const width = (/** @type {unknown} */ v, /** @type {{ min: number, max: number, start: number }} */ p) => (typeof v === 'number' && v >= p.min && v <= p.max ? Math.round(v) : p.start);
 
-const KEY = 'agent-office.window.v1';
+const KEY = 'magi.window.v1';
 export function remember() {
   try {
     localStorage.setItem(KEY, JSON.stringify({ tabs: S.tabs, active: S.active, dock: S.dock, leftOpen: S.left.open, leftW: S.left.w, closed: [...S.left.closed] }));

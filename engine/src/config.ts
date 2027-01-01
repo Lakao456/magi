@@ -6,8 +6,19 @@ import { delimiter, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Config } from './types.ts';
 
-/** The data folder: database, journal, run folders, config. Keep it on a local disk that is not synced. */
-export const officeHome = () => process.env.AGENT_OFFICE_HOME || join(homedir(), 'AgentOffice');
+/** A setting from the environment (MAGI_HOME, ...). The names from before the app was called Magi are still read. */
+export const fromEnv = (name: string): string => process.env[`MAGI_${name}`] || process.env[`AGENT_OFFICE_${name}`] || '';
+
+/**
+ * The data folder: database, journal, run folders, config. Keep it on a local disk that is not synced.
+ * ~/Magi, unless MAGI_HOME names another. An office made before the app was called Magi stays where it is.
+ */
+export const officeHome = () => {
+  const named = fromEnv('HOME');
+  if (named) return named;
+  const before = join(homedir(), 'AgentOffice');
+  return existsSync(before) ? before : join(homedir(), 'Magi');
+};
 export const toolServerPath = () => fileURLToPath(new URL('../office-tool/server.mjs', import.meta.url));
 /**
  * Other folders that hold this program, as named by the app that starts the office: the source it was built from, and
@@ -15,7 +26,7 @@ export const toolServerPath = () => fileURLToPath(new URL('../office-tool/server
  */
 export const programFolders = () => {
   const list = (v: string | undefined) => (v ?? '').split(delimiter).filter((p) => isAbsolute(p));
-  return { source: list(process.env.AGENT_OFFICE_SOURCE), sealed: list(process.env.AGENT_OFFICE_SEALED) };
+  return { source: list(fromEnv('SOURCE')), sealed: list(fromEnv('SEALED')) };
 };
 
 export const DEFAULTS: Config = {
