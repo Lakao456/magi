@@ -301,6 +301,57 @@ test('a category\'s notes folder overlaps nothing a project outside it is given:
   done(b);
 });
 
+test('what overlaps a category\'s notes goes with them: on a change of folder and when the category is removed', () => {
+  const b = bench();
+  const chief = b.hire('chief', 'claude', null, { tier: 'orchestrator' });
+  const notes = spot('notes'), third = spot('third'), deep = join(third, 'deep'), desk = join(third, 'desk'), fourth = spot('fourth');
+  for (const d of [deep, desk]) mkdirSync(d);
+  const life = b.office.addCategory({ name: 'Casper' });
+  const home = team(b, 'Home', 'home-pm', chief, life);
+  const money = team(b, 'Money', 'money-pm', chief, life);
+  const out = b.office.createProject({ name: 'Out', folder: spot('out'), categoryId: life.id });
+  b.office.setVault(notes);
+  b.office.shareFolder(out.id, notes, false);   // reads no vault, and later one part of the category's notes
+  b.office.setCategoryVault(life.id, third);
+  const past = team(b, 'Past', 'past-pm', chief, life);
+  for (const p of [home.project, out, past.project]) b.office.shareFolder(p.id, deep);
+  b.office.addEmployee({ projectId: money.project.id, name: 'clerk', title: 'Writer', vendor: 'claude', managerId: money.pm.id, cwd: desk });
+  b.office.concludeProject(past.project.id);
+  assert.deepEqual([shared(b, 'Home'), shared(b, 'Money'), shared(b, 'Out'), shared(b, 'Past')], [[third, deep], [third], [deep], [deep]]);
+
+  // Another folder in its place: a part of the old notes is not kept by anyone, and the question says so.
+  const change = b.office.categoryVaultPlan(life.id, fourth);
+  assert.deepEqual(change.sheds.map((x) => [x.project.name, x.folders]), [['Home', [deep]], ['Out', [deep]], ['Past', [deep]]]);
+  assert.deepEqual(change.stays.map((p) => p.name), ['Money'], 'and who goes on working inside them');
+  const host = new Host(b.office);
+  const view = host.call('categoryVaultPlan', [life.id, fourth]) as { sheds: string[]; stays: string[]; check: string };
+  assert.deepEqual([view.sheds, view.stays], [[deep], ['Money']]);
+  assert.ok(view.check.includes(deep), 'the yes is for these facts');
+  b.office.setCategoryVault(life.id, fourth);
+  assert.deepEqual([shared(b, 'Home'), shared(b, 'Money'), shared(b, 'Out'), shared(b, 'Past')], [[fourth], [fourth], [], []]);
+
+  // Taking the notes folder off the category does the same.
+  b.office.setCategoryVault(life.id, third);
+  b.office.shareFolder(home.project.id, deep);
+  assert.deepEqual(b.office.categoryVaultPlan(life.id, null).sheds.map((x) => [x.project.name, x.folders]), [['Home', [deep]]]);
+  b.office.setCategoryVault(life.id, null);
+  assert.deepEqual(shared(b, 'Home'), [notes]);
+
+  // And so does removing the category: nobody is left reading a part of what it said they no longer read.
+  b.office.setCategoryVault(life.id, third);
+  for (const p of [home.project, out]) b.office.shareFolder(p.id, deep);
+  const gone = team(b, 'Gone', 'gone-pm', chief, life);
+  b.office.shareFolder(gone.project.id, deep);
+  b.office.concludeProject(gone.project.id);
+  const plan = b.office.removePlan(life.id);
+  assert.deepEqual([plan.gains, plan.loses, plan.stays.map((p) => p.name)], [[notes], [third, deep], ['Money']]);
+  const shown = host.call('categoryRemovePlan', [life.id]) as { loses: string[]; stays: string[] };
+  assert.deepEqual([shown.loses, shown.stays], [[third, deep], ['Money']]);
+  b.office.removeCategory(life.id);
+  assert.deepEqual([shared(b, 'Home'), shared(b, 'Money'), shared(b, 'Out'), shared(b, 'Gone')], [[notes], [notes], [], []]);
+  done(b);
+});
+
 test('a folder a Codex sandbox could not be kept out of is not handed over by a move, and the orchestrator sits in no category', () => {
   const b = bench();
   const chief = b.hire('chief', 'claude', null, { tier: 'orchestrator' });

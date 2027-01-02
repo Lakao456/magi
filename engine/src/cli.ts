@@ -580,6 +580,7 @@ async function main() {
         return c;
       };
       const takes = (n: number, how: string) => { if (words.length !== n) throw new Error(`Say it like this: office category ${how}`); };
+      const stayed = (list: Array<{ name: string }>) => (list.length ? ` ${list.map((x) => x.name).join(', ')} ${list.length === 1 ? 'keeps its' : 'keep their'} own work in a folder that overlaps those notes, and ${list.length === 1 ? 'goes' : 'go'} on working there.` : '');
       const reads = (gains: string[], loses: string[]) => (gains.length ? ` Its employees now read ${gains.join(', ')}.` : '') + (loses.length ? ` They are no longer given ${loses.join(', ')}.` : '');
       if (what === 'add') {
         takes(1, 'add <name> [--purpose "..."] [--persona "..."]');
@@ -604,15 +605,21 @@ async function main() {
       } else if (what === 'vault') {
         takes(2, 'vault <name> <folder|none>');
         const c = named(words[0]);
-        const r = office.setCategoryVault(c.id, words[1].toLowerCase() === 'none' ? null : resolve(words[1]));
-        console.log(r.folder ? `${c.name} has its own notes folder: ${r.folder}. ${r.projects.length ? `${r.projects.join(', ')} read it in the office vault's place.` : 'The projects you put there will read it.'} No other project is given it.`
-          : `${c.name} has no notes folder of its own any more.${r.projects.length ? ` ${r.projects.join(', ')} read the office vault again.` : ''}`);
+        const folder = words[1].toLowerCase() === 'none' ? null : resolve(words[1]);
+        const plan = office.categoryVaultPlan(c.id, folder);
+        const r = office.setCategoryVault(c.id, folder);
+        const also = [...new Set(plan.sheds.flatMap((x) => x.folders))];
+        console.log((r.folder ? `${c.name} has its own notes folder: ${r.folder}. ${r.projects.length ? `${r.projects.join(', ')} read it in the office vault's place.` : 'The projects you put there will read it.'} No other project is given it.`
+          : `${c.name} has no notes folder of its own any more.${r.projects.length ? ` ${r.projects.join(', ')} read the office vault again.` : ''}`)
+          + (also.length ? ` Its projects also stop sharing what overlaps the old notes: ${also.join(', ')}.` : '')
+          + (plan.strips.length ? ` ${plan.strips.map((x) => x.name).join(', ')} (concluded, outside ${c.name}) no longer shares a folder that overlaps it.` : '')
+          + stayed(plan.stays));
       } else if (what === 'remove') {
         takes(1, 'remove <name>');
         const c = named(words[0]);
         const plan = office.removePlan(c.id);
         const r = office.removeCategory(c.id);
-        console.log(`Category ${r.name} removed.${r.projects.length ? ` ${r.projects.join(', ')} ${r.projects.length === 1 ? 'sits' : 'sit'} in no category now.` : ''}${reads(plan.gains, plan.loses)}`);
+        console.log(`Category ${r.name} removed.${r.projects.length ? ` ${r.projects.join(', ')} ${r.projects.length === 1 ? 'sits' : 'sit'} in no category now.` : ''}${reads(plan.gains, plan.loses)}${stayed(plan.stays)}`);
       } else if (what === 'template') {
         takes(1, 'template magi');
         const made = office.applyCategoryTemplate(words[0]);

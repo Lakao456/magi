@@ -646,7 +646,7 @@ export class Host {
   private removePlan(categoryId: string) {
     const plan = this.office.removePlan(categoryId);
     const names = (list: Array<{ name: string }>) => list.map((x) => x.name);
-    const view = { name: plan.category.name, projects: names(plan.projects), later: names(plan.later), gains: plan.gains, loses: plan.loses, writers: names(plan.writers), free: names(plan.free) };
+    const view = { name: plan.category.name, projects: names(plan.projects), later: names(plan.later), gains: plan.gains, loses: plan.loses, stays: names(plan.stays), writers: names(plan.writers), free: names(plan.free) };
     return { ...view, check: JSON.stringify(view) };
   }
   private categoryVaultPlan(categoryId: string, path: unknown) {
@@ -654,7 +654,7 @@ export class Host {
     const names = (list: Array<{ name: string }>) => list.map((x) => x.name);
     const view = {
       category: plan.category.name, folder: plan.folder, was: plan.was, next: plan.next, projects: names(plan.projects), later: names(plan.later),
-      overlap: names(plan.overlap), strips: names(plan.strips), writers: names(plan.writers), free: names(plan.free),
+      overlap: names(plan.overlap), strips: names(plan.strips), sheds: [...new Set(plan.sheds.flatMap((x) => x.folders))], stays: names(plan.stays), writers: names(plan.writers), free: names(plan.free),
     };
     return { ...view, check: JSON.stringify(view) };
   }

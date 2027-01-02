@@ -389,7 +389,8 @@ const DESK = {
         + ' Nobody is let go and no chat is lost. Its persona is no longer part of what their employees are told.'
         + (plan.gains.length ? `\n\nFrom their next turn their employees will read everything in:\n${plan.gains.join('\n')}` : '')
         + (plan.loses.length ? `\n\nThey will no longer be given:\n${plan.loses.join('\n')}` : '')
-        + (plan.later.length ? `\n\n${names(plan.later)} concluded. Reopened, ${plan.later.length === 1 ? 'it reads' : 'they read'} no notes folder of this category.` : '')
+        + (plan.stays.length ? `\n\n${names(plan.stays)} ${plan.stays.length === 1 ? 'keeps its' : 'keep their'} own work in a folder that overlaps the category's notes, and ${plan.stays.length === 1 ? 'goes' : 'go'} on working there.` : '')
+        + (plan.later.length ? `\n\n${names(plan.later)} concluded. Reopened, ${plan.later.length === 1 ? 'it reads' : 'they read'} no notes folder of this category, and no folder that overlaps one.` : '')
         + (plan.writers.length ? `\n\n${names(plan.writers)} may also change files in what they are given (the vault right).` : '')
         + (plan.free.length ? `\n\n${names(plan.free)} ${plan.free.length === 1 ? 'works' : 'work'} with permissions bypassed: nothing stops a command of theirs from changing or deleting files there.` : ''),
     });
@@ -410,6 +411,8 @@ const DESK = {
         + (plan.projects.length ? `Everyone in ${names(plan.projects)} will be able to read everything in this folder, from their next turn. So will anyone you hire or restore into them later, with the rights they have then.`
           : `No project in ${plan.category} reads a notes folder yet. Those you make there or move there will read this one.`)
         + (plan.was.length && plan.projects.length ? `\n\nIt takes the place of ${plan.was.join(', ')} for them.` : '')
+        + (plan.sheds.length ? `\n\n${plan.category}'s projects, open or concluded, also stop sharing what overlaps the old notes folder:\n${plan.sheds.join('\n')}` : '')
+        + (plan.stays.length ? `\n\n${names(plan.stays)} ${plan.stays.length === 1 ? 'keeps its' : 'keep their'} own work in a folder that overlaps the old notes folder, and ${plan.stays.length === 1 ? 'goes' : 'go'} on working there.` : '')
         + `\n\nNo project outside ${plan.category} is given this folder, a folder inside it or one that holds it, or told about it. That is not a lock: an employee with permissions bypassed can reach any folder on this Mac through a command.`
         + (plan.strips.length ? `\n\n${names(plan.strips)} concluded outside ${plan.category} and shared a folder that overlaps this one. ${plan.strips.length === 1 ? 'It stops' : 'They stop'} sharing that folder: reopened, ${plan.strips.length === 1 ? 'it does' : 'they do'} not read these notes.` : '')
         + (plan.later.length ? `\n\n${names(plan.later)} concluded. Reopened, ${plan.later.length === 1 ? 'it reads' : 'they read'} neither the old folder nor this one until you share one again from a terminal.` : '')
@@ -431,6 +434,8 @@ const DESK = {
         + (plan.projects.length ? `${names(plan.projects)} will no longer be given it, from their next turn.` : `No project in ${plan.category} reads it now.`)
         + (plan.projects.length && plan.next.length ? ` Their employees will read the office vault in its place:\n${plan.next.join('\n')}` : '')
         + ' Nothing in the folder is changed.'
+        + (plan.sheds.length ? `\n\n${plan.category}'s projects, open or concluded, also stop sharing what overlaps it:\n${plan.sheds.join('\n')}` : '')
+        + (plan.stays.length ? `\n\n${names(plan.stays)} ${plan.stays.length === 1 ? 'keeps its' : 'keep their'} own work in a folder that overlaps it, and ${plan.stays.length === 1 ? 'goes' : 'go'} on working there.` : '')
         + (plan.next.length && plan.writers.length ? `\n\n${names(plan.writers)} may also change files in the office vault (the vault right).` : '')
         + (plan.next.length && plan.free.length ? `\n\n${names(plan.free)} ${plan.free.length === 1 ? 'works' : 'work'} with permissions bypassed: nothing stops a command of theirs from changing or deleting files there.` : '')
         + '\n\nAn employee with permissions bypassed can still reach any folder on this Mac through a command: this takes the folder off what they are given and told about.',

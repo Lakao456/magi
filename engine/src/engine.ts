@@ -801,6 +801,21 @@ export class Engine extends EventEmitter {
     return [...this.store.employees(projectId), ...this.store.archived().filter((e) => e.projectId === projectId)];
   }
 
+  /**
+   * What a project stops sharing when a category's notes stop being its to read: the folder itself (`lost`, from the
+   * swap) and every folder it shares that lies inside those notes or holds them, bar what it is to read next. One
+   * rule for a move, a change of folder and a removal, so that "no longer given" is true of all of it.
+   */
+  private goesWith(p: Project, notes: string | null, lost: string[], next: string[] = []): string[] {
+    if (notes === null) return lost;
+    return [...lost, ...p.extraFolders.filter((d) => !lost.includes(d) && !next.includes(d) && overlaps(d, notes))];
+  }
+
+  /** Does a project keep its own work, or anyone it has or had theirs, in a folder that overlaps this one? */
+  private worksIn(p: Project, folder: string): boolean {
+    return overlaps(p.folder, folder) || this.everHired(p.id).some((e) => e.cwd !== null && overlaps(e.cwd, folder));
+  }
+
   /** The vault of the whole office: what the orchestrator's own project shares. */
   private officeVault(): string[] {
     const chief = this.store.active().find((e) => e.tier === 'orchestrator');
@@ -920,10 +935,10 @@ export class Engine extends EventEmitter {
     // Out of a category with notes of its own, a project takes no part of them along: it stops sharing whatever
     // overlaps them, and one that works inside them (or around them) does not leave.
     const old = !same && from?.vault ? from.vault : null;
-    if (old && (overlaps(project.folder, old) || this.everHired(project.id).some((e) => e.cwd !== null && overlaps(e.cwd, old)))) {
+    if (old && this.worksIn(project, old)) {
       throw new Error(`${project.name} keeps its work in a folder that overlaps ${old}, the notes folder of ${from!.name}. It stays in ${from!.name} while those are its notes.`);
     }
-    const loses = [...swap.loses, ...(old ? project.extraFolders.filter((d) => !swap.loses.includes(d) && overlaps(d, old)) : [])];
+    const loses = this.goesWith(project, old, swap.loses);
     for (const d of gains) this.fenceOrRefuse([project], d, 'move the project somewhere else');
     return { project, from, to, gains, loses, ...this.whoWrites(gains.length ? this.store.employees(project.id) : []) };
   }
@@ -945,10 +960,16 @@ export class Engine extends EventEmitter {
   removePlan(id: string) {
     const category = this.need(this.store.category(id), 'category');
     const mine = this.store.projects().filter((p) => p.categoryId === id);
-    const swaps = mine.filter((p) => p.status === 'active').map((project) => ({ project, ...this.vaultSwap(project, category, null) }));
+    const old = category.vault;
+    const swaps = mine.filter((p) => p.status === 'active').map((project) => {
+      const swap = this.vaultSwap(project, category, null);
+      return { project, gains: swap.gains, loses: this.goesWith(project, old, swap.loses) };
+    });
     for (const s of swaps) for (const d of s.gains) this.fenceOrRefuse([s.project], d, 'move that project out of the category first');
     return {
       category, swaps, projects: swaps.map((s) => s.project), later: mine.filter((p) => p.status === 'concluded'),
+      // A project that works inside the notes, or around them, goes on working there: said, since nothing here moves a project's own folder.
+      stays: old ? mine.filter((p) => this.worksIn(p, old)) : [],
       gains: [...new Set(swaps.flatMap((s) => s.gains))], loses: [...new Set(swaps.flatMap((s) => s.loses))],
       ...this.whoWrites(swaps.filter((s) => s.gains.length).flatMap((s) => this.store.employees(s.project.id))),
     };
@@ -964,7 +985,7 @@ export class Engine extends EventEmitter {
       }
       // A concluded project keeps no folder that was the category's own and is handed no other: nobody works there
       // now, so the owner's yes cannot cover whoever comes back with it.
-      for (const p of plan.later) this.store.update('projects', p.id, { categoryId: null, extraFolders: p.extraFolders.filter((d) => d !== plan.category.vault) });
+      for (const p of plan.later) this.store.update('projects', p.id, { categoryId: null, extraFolders: p.extraFolders.filter((d) => !this.goesWith(p, plan.category.vault, []).includes(d)) });
       this.store.removeCategory(id);
       this.store.categories().forEach((c, i) => { if (c.position !== i) this.store.update('categories', c.id, { position: i }); });
       return { name: plan.category.name, projects: plan.projects.map((p) => p.name) };
@@ -1019,23 +1040,35 @@ export class Engine extends EventEmitter {
     const later = mine.filter((p) => p.status === 'concluded' && was.some((d) => p.extraFolders.includes(d)));
     for (const d of next) this.fenceOrRefuse(projects, d, real ? 'choose another folder' : 'keep the notes folder');
     const overlap = projects.filter((p) => touch(p.folder) || this.store.employees(p.id).some((e) => touch(e.cwd)));
-    return { category, folder: real, was, next, projects, later, overlap, strips, ...this.whoWrites(projects.flatMap((p) => this.store.employees(p.id))) };
+    // With notes of its own that it now leaves: what else its projects share of them, open or concluded, whether or
+    // not they read the folder itself; and who goes on working inside them.
+    const old = category.vault;
+    const sheds = mine.map((project) => ({ project, folders: this.goesWith(project, old, [], [...was, ...next]) })).filter((x) => x.folders.length);
+    const stays = old ? mine.filter((p) => this.worksIn(p, old)) : [];
+    return { category, folder: real, was, next, projects, later, overlap, strips, sheds, stays, ...this.whoWrites(projects.flatMap((p) => this.store.employees(p.id))) };
   }
 
   /** Give a category its own notes folder, or take it away (null). Turns that are running keep what they started with. */
   setCategoryVault(categoryId: string, folder: string | null): { folder: string | null; projects: string[] } {
     const plan = this.categoryVaultPlan(categoryId, folder);
-    const kept = (p: Project) => p.extraFolders.filter((d) => !plan.was.includes(d) && !plan.next.includes(d));
+    const shed = (p: Project) => plan.sheds.find((x) => x.project.id === p.id)?.folders ?? [];
+    const kept = (p: Project) => p.extraFolders.filter((d) => !plan.was.includes(d) && !plan.next.includes(d) && !shed(p).includes(d));
+    // Those that share a part of the old notes without reading the folder itself: they keep the rest of what they share.
+    const others = plan.sheds.map((x) => x.project).filter((p) => !plan.projects.includes(p) && !plan.later.includes(p));
     this.store.tx(() => {
       this.store.update('categories', plan.category.id, { vault: plan.folder });
       for (const p of plan.projects) {
         this.store.update('projects', p.id, { extraFolders: [...plan.next, ...kept(p)] });
-        this.tellReads(p, plan.next.filter((d) => !p.extraFolders.includes(d)), plan.was.filter((d) => p.extraFolders.includes(d) && !plan.next.includes(d)));
+        this.tellReads(p, plan.next.filter((d) => !p.extraFolders.includes(d)), [...plan.was.filter((d) => p.extraFolders.includes(d) && !plan.next.includes(d)), ...shed(p)]);
       }
       for (const p of plan.later) this.store.update('projects', p.id, { extraFolders: kept(p) });
+      for (const p of others) {
+        this.store.update('projects', p.id, { extraFolders: p.extraFolders.filter((d) => !shed(p).includes(d)) });
+        if (p.status === 'active') this.tellReads(p, [], shed(p));
+      }
       for (const p of plan.strips) this.store.update('projects', p.id, { extraFolders: p.extraFolders.filter((d) => !overlaps(d, plan.folder!)) });
     });
-    for (const p of plan.projects) this.emitEvent({ type: 'project', project: this.store.project(p.id) });
+    for (const p of [...plan.projects, ...others]) this.emitEvent({ type: 'project', project: this.store.project(p.id) });
     this.emitEvent({ type: 'category', category: this.store.category(plan.category.id) });
     return { folder: plan.folder, projects: plan.projects.map((p) => p.name) };
   }
