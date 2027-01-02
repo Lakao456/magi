@@ -331,6 +331,7 @@ const DESK = {
       detail: `${plan.folder}\n\nEveryone in ${names(plan.projects)} will be able to read everything in this folder, from their next turn.`
         + ' So will anyone you hire or restore into them later, with the rights they have then.'
         + (plan.later.length ? `\n\n${names(plan.later)} concluded while sharing the old folder. Reopened, ${plan.later.length === 1 ? 'it reads' : 'they read'} neither folder until you share one again from a terminal.` : '')
+        + (plan.overlap.length ? `\n\n${names(plan.overlap)} ${plan.overlap.length === 1 ? 'keeps its' : 'keep their'} own work in a folder that overlaps this one. Where the two overlap, only employees with the vault right will be able to change files with their file tools.` : '')
         + (plan.writers.length ? `\n\n${names(plan.writers)} may also change files there (the vault right).` : '')
         // Said as it is: a bypassed employee's commands are not held back by anything the office sets.
         + (plan.free.length ? `\n\n${names(plan.free)} ${plan.free.length === 1 ? 'works' : 'work'} with permissions bypassed: nothing stops a command of theirs from changing or deleting files there.` : '')

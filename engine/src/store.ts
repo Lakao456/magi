@@ -203,12 +203,14 @@ export class Store {
    * When this employee was last written to, last wrote, or last worked. The office's own notices do not count, and
    * neither does history that came in with a packed chat. Each is the newest row of an index, not a count.
    */
-  lastUsed(id: string): number {
+  lastUsed(id: string, now: number): number {
     const newest = (sql: string, ...params: SqlValue[]) => this.rows<{ t: number }>(sql, ...params)[0]?.t ?? 0;
+    // Nothing dated after now counts: a chat brought in from a file carries whatever dates the file gives it. And
+    // mail that was never delivered (taken back, refused, dropped with its task) was not a use of the chat.
     return Math.max(
-      newest('SELECT started_at AS t FROM runs WHERE employee_id = ? AND counted = 1 ORDER BY started_at DESC LIMIT 1', id),
-      newest("SELECT created_at AS t FROM messages WHERE to_id = ? AND from_id != 'office' ORDER BY seq DESC LIMIT 1", id),
-      newest('SELECT created_at AS t FROM messages WHERE from_id = ? ORDER BY seq DESC LIMIT 1', id),
+      newest('SELECT started_at AS t FROM runs WHERE employee_id = ? AND counted = 1 AND started_at <= ? ORDER BY started_at DESC LIMIT 1', id, now),
+      newest("SELECT created_at AS t FROM messages WHERE to_id = ? AND from_id != 'office' AND state != 'dropped' AND created_at <= ? ORDER BY seq DESC LIMIT 1", id, now),
+      newest('SELECT created_at AS t FROM messages WHERE from_id = ? AND created_at <= ? ORDER BY seq DESC LIMIT 1', id, now),
     );
   }
   active() { return this.rows<Employee>("SELECT * FROM employees WHERE status != 'archived' ORDER BY created_at, rowid"); }

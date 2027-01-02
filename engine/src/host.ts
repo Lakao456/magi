@@ -560,7 +560,7 @@ export class Host {
   private vaultPlan(path: unknown) {
     const plan = this.office.vaultPlan(path === null ? null : this.filePath(path));
     const names = (list: Array<{ name: string }>) => list.map((x) => x.name);
-    return { folder: plan.folder, was: plan.was, projects: names(plan.projects), later: names(plan.later), writers: names(plan.writers), free: names(plan.free) };
+    return { folder: plan.folder, was: plan.was, projects: names(plan.projects), later: names(plan.later), overlap: names(plan.overlap), writers: names(plan.writers), free: names(plan.free) };
   }
 
   private filePath(v: unknown): string {

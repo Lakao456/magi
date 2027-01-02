@@ -616,13 +616,18 @@ async function main() {
       if (flag('forget-allowed')) patch.allow = [];
       if (flag('office-code')) patch.officeCode = onOff('office-code', flag('office-code')!);
       // Resting and keeping are the tidy-up's two marks; they are set on their own, with or without other changes.
+      // Every value is read before anything is changed, and the changes are one step: all of them, or none.
+      const keep = flag('keep') ? onOff('keep', flag('keep')!) : undefined;
+      const asleep = flag('asleep') ? onOff('asleep', flag('asleep')!) : undefined;
+      if (!Object.keys(patch).length && keep === undefined && asleep === undefined) throw new Error('Nothing to change. See "office help".');
       const rest: string[] = [];
-      if (flag('keep')) { const k = office.keepEmployee(e.id, onOff('keep', flag('keep')!)); rest.push(k.keep ? 'kept: no tidy-up lets this chat go' : 'no longer marked to keep'); }
-      if (flag('asleep')) { const a = office.restEmployee(e.id, onOff('asleep', flag('asleep')!)); rest.push(a.asleepAt !== null ? 'asleep: out of the way until it gets mail' : 'awake'); }
+      const now = office.store.tx(() => {
+        if (keep !== undefined) rest.push(office.keepEmployee(e.id, keep).keep ? 'kept: no tidy-up lets this chat go' : 'no longer marked to keep');
+        if (asleep !== undefined) rest.push(office.restEmployee(e.id, asleep).asleepAt !== null ? 'asleep: out of the way until it gets mail' : 'awake');
+        return Object.keys(patch).length ? office.updateEmployee(e.id, patch) : null;
+      });
       if (rest.length) console.log(`${e.name}: ${rest.join('; ')}.`);
-      if (!Object.keys(patch).length && !rest.length) throw new Error('Nothing to change. See "office help".');
-      if (Object.keys(patch).length) {
-        const now = office.updateEmployee(e.id, patch);
+      if (now) {
         console.log(`${now.name}: ${now.title} (${now.vendor} ${now.model}${now.effort ? `/${now.effort}` : ''}; ${now.permission}${now.vaultWrite && now.permission !== 'read_only' ? '; may edit shared folders' : ''}${now.officeCode ? "; MAY CHANGE THE OFFICE'S OWN PROGRAM" : ''}). `
           + 'A model or job change applies from the next turn; the job text only reaches a conversation that has not started yet.');
       }

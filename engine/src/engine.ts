@@ -188,6 +188,8 @@ export class Engine extends EventEmitter {
   private asking = new Map<string, Socket>();   // by approval id: the session waiting for the owner's answer
   private callers = new Set<Socket>();          // every open connection, so close() can end them all
   private tidiedAt = 0;                         // the last hourly tidy-up (see tidy)
+  /** The sleeping chats a running turn was handed to sort, by the name they were listed under. Nothing else may be named. */
+  private sortOffer = new Map<string, Map<string, string>>();
   private remoteTrouble = new Set<string>();    // terminal chats whose files could not be read, told once
   private configOver: Partial<Config>;
   private protect: string[] = [];
@@ -663,11 +665,12 @@ export class Engine extends EventEmitter {
   }
 
   /**
-   * The vault is the folders the orchestrator's own project shares. What choosing a new one (or none) would change:
-   * the projects that share the old one get the new one; when there was none, every active project does. A project
-   * that shares something else, or opted out of the old one, is left as it is.
+   * The vault is the folders the orchestrator's own project shares. What choosing a new one (or none) would change,
+   * folder by folder: every open project that reads an old vault folder reads the new one in its place and keeps
+   * whatever else it shares; when there was no vault, every open project that shares nothing gets it. A project that
+   * never read the vault is left as it is.
    */
-  vaultPlan(folder: string | null): { folder: string | null; was: string[]; projects: Project[]; later: Project[]; writers: Employee[]; free: Employee[] } {
+  vaultPlan(folder: string | null): { folder: string | null; was: string[]; projects: Project[]; later: Project[]; overlap: Project[]; writers: Employee[]; free: Employee[] } {
     const chief = this.store.active().find((e) => e.tier === 'orchestrator');
     if (!chief) throw new Error('The vault is what the orchestrator\'s project shares. Add an orchestrator first.');
     const own = this.need(this.store.project(chief.projectId), 'project');
@@ -678,35 +681,43 @@ export class Engine extends EventEmitter {
     } else {
       real = this.realFolder(folder, 'The vault', true);
       this.checkFolder(real, 'The vault');
+      // Nowhere in the office's own folder: that is where the teams made in the window work, every one of them.
+      if (within(real, this.home)) throw new Error(`The vault cannot be inside the office's data folder: ${real}`);
+      if (was.length === 1 && was[0] === real) throw new Error(`${real} is the vault already.`);
     }
-    const same = (list: string[]) => list.length === was.length && list.every((d) => was.includes(d));
-    const projects = this.store.projects().filter((p) => p.status === 'active'
-      && (p.id === own.id || (was.length ? same(p.extraFolders) : p.extraFolders.length === 0)));
-    // A project that concluded while it shared the old vault loses it: reopened, it must not still read a folder the
-    // owner has stopped sharing. It is not given the new one either. Nobody works there now, so the owner's yes,
-    // which names who reads and who writes, cannot cover whoever comes back with it.
-    const later = was.length ? this.store.projects().filter((p) => p.status === 'concluded' && same(p.extraFolders)) : [];
+    const gone = was.filter((d) => d !== real);
+    const reads = (p: Project) => p.extraFolders.some((d) => was.includes(d));
+    const projects = this.store.projects().filter((p) => p.status === 'active' && (p.id === own.id || (was.length ? reads(p) : p.extraFolders.length === 0)));
+    // A project that concluded while it read the old vault loses it: reopened, it must not still read a folder the
+    // owner has stopped sharing. It is not given the new one. Nobody works there now, so the owner's yes, which
+    // names who reads and who writes, cannot cover whoever comes back with it.
+    const later = this.store.projects().filter((p) => p.status === 'concluded' && p.extraFolders.some((d) => gone.includes(d)));
+    // A project whose own folder is in the vault, or holds it: where the two overlap, only the vault right writes.
+    const target = real;
+    const overlap = target === null ? [] : projects.filter((p) => within(p.folder, target) || within(target, p.folder));
     const staff = real === null ? [] : projects.flatMap((p) => this.store.employees(p.id));
     // Who may change files there: those with the vault right, through their file tools. And, said apart, those who
     // work with permissions bypassed: nothing the office sets stops a command of theirs from writing anywhere.
     const writers = staff.filter((e) => e.vaultWrite && e.permission !== 'read_only');
     const free = staff.filter((e) => e.permission === 'bypass' && !writers.includes(e));
-    return { folder: real, was, projects, later, writers, free };
+    return { folder: real, was, projects, later, overlap, writers, free };
   }
 
   /** Choose the vault, or stop sharing it (null). Turns that are running keep what they started with. */
   setVault(folder: string | null): { folder: string | null; projects: string[] } {
     const plan = this.vaultPlan(folder);
-    const list = plan.folder ? [plan.folder] : [];
-    this.store.tx(() => {
-      for (const p of plan.projects) this.store.update('projects', p.id, { extraFolders: list });
-      for (const p of plan.later) this.store.update('projects', p.id, { extraFolders: [] });
-    });
     const gone = plan.was.filter((d) => d !== plan.folder);
+    const kept = (p: Project) => p.extraFolders.filter((d) => !plan.was.includes(d) && d !== plan.folder);
+    this.store.tx(() => {
+      for (const p of plan.projects) this.store.update('projects', p.id, { extraFolders: [...(plan.folder ? [plan.folder] : []), ...kept(p)] });
+      for (const p of plan.later) this.store.update('projects', p.id, { extraFolders: p.extraFolders.filter((d) => !gone.includes(d)) });
+    });
     for (const p of plan.projects) {
+      const had = p.extraFolders.filter((d) => gone.includes(d));
+      const isNew = plan.folder !== null && !p.extraFolders.includes(plan.folder);
       for (const e of this.store.employees(p.id)) {
-        const now = plan.folder ? `this project may now read ${plan.folder} (${e.vaultWrite ? 'you may edit there' : 'read only for you'}).` : '';
-        const old = gone.length ? `${gone.join(', ')} is no longer shared with this project. Do not use it.` : '';
+        const now = isNew ? `this project may now read ${plan.folder} (${e.vaultWrite ? 'you may edit there' : 'read only for you'}).` : '';
+        const old = had.length ? `${had.join(', ')} is no longer shared with this project. Do not use it.` : '';
         if (now || old) this.tellIfInSession(e.id, `Office update: ${[now, old].filter(Boolean).join(' ')}`);
       }
       this.emitEvent({ type: 'project', project: this.store.project(p.id) });
@@ -786,7 +797,7 @@ export class Engine extends EventEmitter {
     const permission = n.permission ?? this.config.defaultPermission;
     const e: Employee = {
       // A title is one visible line wherever it comes from: it is read by colleagues in the handbook and in office notes.
-      id: newId('emp'), projectId: project.id, name: n.name, title: oneLine(String(n.title ?? ''), 120) || 'Employee', description: n.description ?? '', vendor: n.vendor,
+      id: newId('emp'), projectId: project.id, name: n.name, title: oneLine(String(n.title ?? ''), 120) || 'Employee', description: screenSafe(String(n.description ?? '')).trim(), vendor: n.vendor,
       model: n.model || def.model, effort: n.effort ?? def.effort, managerId,
       // Asking the owner, and acting without asking, both need the owner's whole setup; the cut-down one is for the rest.
       profile: n.profile ?? (permission === 'bypass' || permission === 'edit_run' ? 'full' : 'lean'),
@@ -806,7 +817,11 @@ export class Engine extends EventEmitter {
   updateEmployee(id: string, patch: Partial<Pick<Employee, 'title' | 'description' | 'model' | 'effort' | 'permission' | 'profile' | 'vaultWrite' | 'dailyCallBudget' | 'directLines' | 'allow' | 'officeCode'>>) {
     const e = this.need(this.store.employee(id), 'employee');
     const next = { ...patch };
-    if (next.title !== undefined) next.title = oneLine(String(next.title), 120) || e.title;
+    if (next.title !== undefined) {
+      next.title = oneLine(String(next.title), 120);
+      if (!next.title) throw new Error('A title needs something that shows.');
+    }
+    if (next.description !== undefined) next.description = screenSafe(String(next.description)).trim();
     // Asking the owner, and acting without asking, both need the owner's whole Claude Code setup.
     if (e.vendor === 'claude' && (next.permission === 'edit_run' || next.permission === 'bypass') && next.profile === undefined) next.profile = 'full';
     this.setEmployee(id, next);
@@ -966,8 +981,9 @@ export class Engine extends EventEmitter {
   // ------------------------------------------------------------------ chats that rest, and the tidy-up
 
   /** When someone was last written to, wrote, worked, or was brought back by the owner. */
-  lastUsed(e: Employee): number {
-    return Math.max(e.createdAt, this.store.lastUsed(e.id), Number(this.store.meta(`used:${e.id}`)) || 0);
+  lastUsed(e: Employee, now = this.now()): number {
+    const woken = Number(this.store.meta(`used:${e.id}`)) || 0;
+    return Math.max(e.createdAt, this.store.lastUsed(e.id, now), woken <= now ? woken : 0);
   }
 
   private wake(id: string) {
@@ -989,6 +1005,8 @@ export class Engine extends EventEmitter {
       for (const e of this.store.active()) {
         if (e.tier !== 'worker' || e.status !== 'idle' || e.asleepAt !== null) continue;
         if (this.live.has(e.id) || this.remoteOf(e.id) || this.store.queuedFor(e.id).some((m) => !m.passive)) continue;
+        // Someone with people under them is part of how the project is built, as a manager is.
+        if (this.store.reports(e.id).length) continue;
         if (now - this.lastUsed(e) < days * DAY_MS) continue;
         this.setEmployee(e.id, { asleepAt: now });
         asleep.push(e.name);
@@ -1130,6 +1148,7 @@ export class Engine extends EventEmitter {
     if (e.status === 'archived') throw new Error(`${e.name} has left the office. Restore them first.`);
     if (asleep) {
       if (e.tier !== 'worker') throw new Error(`${e.name} ${e.tier === 'manager' ? 'manages a project' : 'is the orchestrator'} and does not sleep. Conclude the project to close it.`);
+      if (this.store.reports(id).length) throw new Error(`${e.name} has people under it and does not sleep. Move or let go of them first.`);
       if (e.status !== 'idle' || this.live.has(id) || this.remoteOf(id)) throw new Error(`${e.name} is busy. Let the work end first.`);
       if (this.store.queuedFor(id).some((m) => !m.passive)) throw new Error(`${e.name} has mail waiting. It is read first.`);
       this.setEmployee(id, { asleepAt: this.now() });
@@ -1800,7 +1819,8 @@ export class Engine extends EventEmitter {
   }
 
   private sweep(now: number) {
-    if (now - this.tidiedAt >= 3_600_000) {
+    // Once an hour, by the distance between the two times: a clock set back is not a wait until it catches up.
+    if (Math.abs(now - this.tidiedAt) >= 3_600_000) {
       this.tidiedAt = now;
       try { this.tidy(now); } catch (err) { this.emitEvent({ type: 'engine.error', error: `The hourly tidy-up failed: ${err}` }); }
     }
@@ -1943,7 +1963,10 @@ export class Engine extends EventEmitter {
     const prompt = buildWakeUp({ batch, nameOf: (id) => this.nameOf(id), target, retry: !fresh && !!e.sessionId && batch.some((m) => m.deliveredAt !== null), fresh,
       reminders: this.reminders(e, project, now) });
 
-    const sorting = this.sortList(e, now);
+    // The chats to sort go with the turn that brings the list, and with no other: whoever sorts decides about what
+    // it was shown and asked, never about chats it only knows the names of.
+    const listId = this.store.meta(`sortNote:${e.id}`);
+    const sorting = listId && batch.some((m) => m.id === listId) ? this.sortList(e, now) : new Map<string, Employee>();
     const abort = new AbortController();
     const req: TurnRequest = {
       ...this.desk(e, project, who, allowed), prompt, sessionId: e.sessionId, forkFrom: e.forkFrom, runDir,
@@ -1960,6 +1983,7 @@ export class Engine extends EventEmitter {
       },
     };
     writeFileSync(join(runDir, 'prompt.txt'), prompt);
+    if (sorting.size) this.sortOffer.set(runId, new Map([...sorting].map(([name, chat]) => [name, chat.id])));
     this.emitEvent({ type: 'run.start', runId, employeeId: e.id, mail: batch.length });
 
     const done = (async () => {
@@ -1985,6 +2009,7 @@ export class Engine extends EventEmitter {
         if (this.store.employee(e.id)?.status !== 'archived') this.setEmployee(e.id, { status: 'interrupted', statusNote: `The office hit an error after this turn: ${err}` });
         this.emitEvent({ type: 'engine.error', error: String(err) });
       }
+      this.sortOffer.delete(runId);
       this.kick();
     })();
     this.live.set(e.id, { runId, vendor: e.vendor, abort, done, reason: null });
@@ -2123,6 +2148,8 @@ export class Engine extends EventEmitter {
     try { lines = readFileSync(outbox, 'utf8').split('\n').filter(Boolean); } catch { return sent; }
     const allowed = this.allowedFor(e);
     const refused = new Set<string>();
+    // The list was made before the first line was read, and a line can let someone go: they are asked again each time.
+    const left = (id: string) => id !== USER && this.store.employee(id)?.status === 'archived';
     const paths = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').map((x) => oneLine(x, 1000)).filter(Boolean).slice(0, 20) : []);
 
     for (const line of lines) {
@@ -2134,7 +2161,7 @@ export class Engine extends EventEmitter {
       try {
         if (o.type === 'message') {
           const to = allowed.find((a) => a.name === o.to);
-          if (!to || typeof o.body !== 'string' || !screenSafe(o.body).trim()) { refused.add(String(o.to)); continue; }
+          if (!to || left(to.id) || typeof o.body !== 'string' || !screenSafe(o.body).trim()) { refused.add(String(o.to)); continue; }
           if (Buffer.byteLength(o.body) > BODY_BYTES) {
             this.officeNote(e.id, `Not delivered to ${to.name}: that message is too long for one message (${Buffer.byteLength(o.body)} bytes, and one holds ${BODY_BYTES}). Put the long part in a file and send its path.`, trigger?.threadId);
             continue;
@@ -2163,7 +2190,7 @@ export class Engine extends EventEmitter {
           this.emitEvent({ type: 'proposal', proposal });
         } else if (o.type === 'review') {
           const reviewer = o.reviewer ? allowed.find((a) => a.name === o.reviewer) : { id: e.managerId ?? USER, name: '' };
-          if (!reviewer) { refused.add(String(o.reviewer)); continue; }
+          if (!reviewer || left(reviewer.id)) { refused.add(String(o.reviewer)); continue; }
           const files = paths(o.files);
           const title = String(o.title ?? 'Review').slice(0, 200);
           // The request goes out first. One that is not delivered (the same one was just sent, or the owner stopped this
@@ -2184,17 +2211,21 @@ export class Engine extends EventEmitter {
         } else if (o.type === 'sort') {
           // Which sleeping chats stay and which go. Only whoever the office asks may say, and only about the chats
           // the office itself would list for them: a line can name nobody else. What goes can always be brought back.
-          const open = this.sortList(e);
+          // The names this turn was handed, each usable once, and of those only a chat that can still be sorted now:
+          // one that woke up or was kept in the meantime is left alone.
+          const offer = this.sortOffer.get(runId) ?? new Map<string, string>();
+          const still = new Map(this.sortable().map((c) => [c.id, c]));
+          const open = new Map([...offer].flatMap(([name, id]) => { const c = still.get(id); return c ? [[name, c] as const] : []; }));
           const named = (v: unknown) => (Array.isArray(v) ? v : []).slice(0, 200)
             .map((x) => (typeof x === 'object' && x !== null ? x as Record<string, unknown> : {}))
-            .map((x) => ({ chat: open.get(String(x.chat)), why: oneLine(typeof x.why === 'string' ? x.why : '', 200) }))
-            .filter((x): x is { chat: Employee; why: string } => !!x.chat);
-          for (const { chat, why } of named(o.keep)) {
-            if (!open.delete(this.sortName(chat))) continue;
+            .map((x) => ({ name: String(x.chat), chat: open.get(String(x.chat)), why: oneLine(typeof x.why === 'string' ? x.why : '', 200) }))
+            .filter((x): x is { name: string; chat: Employee; why: string } => !!x.chat);
+          for (const { name, chat, why } of named(o.keep)) {
+            if (!open.delete(name) || !offer.delete(name)) continue;
             this.setEmployee(chat.id, { keep: true, keepNote: `${e.name}: ${why || 'still needed'}` });
           }
-          for (const { chat, why } of named(o.let_go)) {
-            if (!open.delete(this.sortName(chat))) continue;
+          for (const { name, chat, why } of named(o.let_go)) {
+            if (!open.delete(name) || !offer.delete(name)) continue;
             try { this.archive(chat.id); } catch { continue; }
             this.setEmployee(chat.id, { statusNote: `Let go in a tidy-up by ${e.name}${why ? `: ${why}` : ''}. Restore brings the chat back whole.` });
           }

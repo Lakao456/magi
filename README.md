@@ -226,8 +226,10 @@ writing is a right of its own (`--vault-write`, which managers and the orchestra
 project shares is offered to each new project made in the window.
 
 With an orchestrator, one vault for the whole office can also be chosen in the window (Settings > Company). It takes
-the place of the old one in every project that shared it; when there was none, every active project gets it. A project
-that shares a folder of its own, or was made without the vault, is left as it is. A project that concluded while it
+the place of the old one in every open project that read it, and whatever else such a project shares stays; when
+there was none, every open project that shares nothing gets it. A project that never read the vault is left as it
+is. The vault is never a folder inside the office's own data folder, and when a project's own folder overlaps it the
+box says so: there, only employees with the vault right can change files with their file tools. A project that concluded while it
 shared the old vault loses it with the change, so reopening never brings back a folder you stopped sharing; it is not
 given the new one either (share it again with `office share` once it is open). Turns
 that are running keep what they started with. The box you confirm names who may write there, and, apart, everyone on
@@ -237,10 +239,12 @@ that are running keep what they started with. The box you confirm names who may 
 
 - A worker's chat nobody has used for 14 days **goes to sleep**: it is kept whole and moves under one folded line,
   "Asleep", in its project. Writing to it wakes it (so does a colleague's message; an office notice does not).
-  Managers and the orchestrator do not sleep, and nobody with mail waiting or a turn running is put away.
+  Managers and the orchestrator do not sleep, nor does a worker with people under it, and nobody with mail waiting
+  or a turn running is put away.
 - A chat asleep and unused for 30 days is **sorted**: the orchestrator (without one, each project's manager for its
   own project) gets the list with its next turn and says, with a reason for each, which chats the work will come back
-  to and which can go. A chat it keeps is marked **Kept** and no later tidy-up touches it: it stays asleep until it
+  to and which can go. It can name only the chats on that list (forty at a time), and only in the turn that brings
+  it. A chat it keeps is marked **Kept** and no later tidy-up touches it: it stays asleep until it
   is written to. A chat it lets go moves to the Archive with the reason, and Restore brings it back with the
   conversation it had. The office never starts a turn for this by itself; the button on the "Asleep" line asks for
   the sorting now.

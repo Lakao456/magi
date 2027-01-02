@@ -464,6 +464,6 @@ test('a title is one visible line however it arrives: typed at a terminal, or se
   assert.ok(!e.title.includes('\n'));
   const set = b.office.updateEmployee(e.id, { title: 'Second\nline\u0007' });
   assert.ok(!/[\u0000-\u001f]/.test(set.title), JSON.stringify(set.title));
-  assert.equal(b.office.updateEmployee(e.id, { title: '​\n' }).title, set.title, 'a title of nothing visible changes nothing');
+  assert.throws(() => b.office.updateEmployee(e.id, { title: '​\n' }), /needs something that shows/, 'a title of nothing visible is refused');
   b.office.close();
 });
