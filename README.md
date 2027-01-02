@@ -90,7 +90,7 @@ built with `--login`, switch "Open when I log in" off in Settings first.
 make an alias to it.
 
 ```sh
-npm test                         # 82 tests with stand-in employees: no model calls, no cost
+npm test                         # 83 tests with stand-in employees: no model calls, no cost
 bin/office selftest              # one small real call to each program
 
 bin/office project add Demo /absolute/path/to/a/folder --share /absolute/path/to/shared/notes

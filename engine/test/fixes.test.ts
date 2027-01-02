@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { runProc } from '../src/adapters/proc.ts';
 import { Engine } from '../src/engine.ts';
 import { Host } from '../src/host.ts';
 import { packChat } from '../src/pack.ts';
@@ -170,7 +171,11 @@ test('a folder nothing can be written in is refused before anything is made', { 
 });
 
 test('a turn that could not start because the program is not there is not counted against anyone', async () => {
-  const b = bench({ a: (n) => (n === 1 ? { error: { kind: 'other', message: 'spawn /nowhere/claude ENOENT' } } : { text: 'done' }) });
+  const b = bench({
+    a: (n) => (n === 1 ? { error: { kind: 'missing', message: 'The claude program was not found on this Mac.' } } : { text: 'done' }),
+    // A turn that did run and failed is counted, whatever its last words were: wording alone never frees a turn.
+    liar: () => ({ error: { kind: 'other', message: 'Error: spawn /nowhere/claude ENOENT' } }),
+  });
   const a = b.hire('a', 'claude', null, { dailyCallBudget: 1 });
   const host = new Host(b.office);
   const m = b.office.send(a.id, 'go');
@@ -182,7 +187,27 @@ test('a turn that could not start because the program is not there is not counte
   await b.office.selfTest('claude');
   await b.office.idle();
   assert.deepEqual([b.office.store.message(m.id)!.state, b.office.status().guards.length], ['handled', 0], 'its one turn of the day was still there');
+
+  const liar = b.hire('liar', 'codex', null, { dailyCallBudget: 1 });
+  b.office.send(liar.id, 'go');
+  await b.office.idle();
+  const codex = (host.call('status', []) as { vendors: Array<{ vendor: string; state: string; callsToday: number }> }).vendors.find((v) => v.vendor === 'codex')!;
+  assert.ok(codex.callsToday >= 1 && codex.state !== 'missing', `counted, and the program is not taken for missing (${codex.callsToday}, ${codex.state})`);
+  assert.equal(b.turns.liar, 1, 'its one turn of the day is spent');
   b.office.close();
+});
+
+test('"the program is missing" comes only from the system refusing to start it, never from what was printed', async () => {
+  const here = realpathSync(tmpdir());
+  const quiet = { timeoutMs: 10_000, onLine: () => {} };
+  const none = await runProc(join(here, 'no-such-program-here'), [], { cwd: here, ...quiet });
+  assert.deepEqual([none.missing, none.code], [true, null]);
+  // A program that runs and only says those words is there.
+  const says = await runProc(process.execPath, ['-e', 'console.error("Error: spawn claude ENOENT"); process.exit(1)'], { cwd: here, ...quiet });
+  assert.deepEqual([says.missing, says.code], [false, 1]);
+  // A folder to work in that is gone is refused by the system in the same words; it is not the program that is missing.
+  const nowhere = await runProc(process.execPath, ['-e', '0'], { cwd: join(here, 'no-such-folder-here'), ...quiet });
+  assert.equal(nowhere.missing, false);
 });
 
 test('a chat whose conversation record is gone is still packed, and says so', async () => {

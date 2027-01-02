@@ -87,6 +87,7 @@ export class CodexAdapter implements Adapter {
     const base = { sessionId, usage, usageIsRunningTotal: true, durationMs: proc.durationMs };
     if (proc.ended === 'stopped') return { ...base, ok: false, text: '', error: { kind: 'stopped', message: 'stopped' } };
     if (proc.ended === 'timeout' || proc.ended === 'quiet') return { ...base, ok: false, text: '', error: { kind: 'timeout', message: timeoutText(proc.ended, req) } };
+    if (proc.missing) return { ...base, ok: false, text: '', error: { kind: 'missing', message: 'The codex program was not found on this Mac.' } };
     const text = (existsSync(last) ? readFileSync(last, 'utf8') : lastText).trim();
     const f = failure as string | null;
     if (!f && text) return { ...base, ok: true, text };
@@ -101,7 +102,7 @@ export class CodexAdapter implements Adapter {
   async selfTest(): Promise<SelfTest> {
     const v = await capture(BIN, ['--version']);
     if (v.code !== 0) {
-      return /ENOENT/.test(v.out) ? { ok: false, version: null, state: 'missing', detail: 'The codex program was not found on this Mac.' }
+      return v.missing ? { ok: false, version: null, state: 'missing', detail: 'The codex program was not found on this Mac.' }
         : { ok: false, version: null, state: 'broken', detail: `codex could not be run: ${lastWords(v.out, 200)}` };
     }
     const version = v.out.split('\n')[0].trim();

@@ -1,5 +1,6 @@
 // Start a vendor program, read its output line by line, and be able to stop it for certain.
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 export interface ProcResult {
@@ -8,6 +9,11 @@ export interface ProcResult {
   /** 'timeout': ran past the longest a turn may take. 'quiet': printed nothing for too long. */
   ended: 'exit' | 'timeout' | 'quiet' | 'stopped';
   durationMs: number;
+  /**
+   * The program itself is not on this machine: the system refused to start it, and nothing ran. Known from the
+   * system's own answer to the start, never from anything the program or a conversation printed.
+   */
+  missing: boolean;
 }
 
 export interface ProcOptions {
@@ -47,14 +53,17 @@ export function runProc(cmd: string, args: string[], opts: ProcOptions): Promise
     let ended: ProcResult['ended'] = 'exit';
     let stderr = '';
     let settled = false;
+    let missing = false;
     let child: ReturnType<typeof spawn>;
+    /** A start refused with "no such file" means the program is missing, unless it is the folder to work in that is not there. */
+    const notThere = (err: unknown) => { missing = (err as NodeJS.ErrnoException | null)?.code === 'ENOENT' && existsSync(opts.cwd); };
     const finish = (code: number | null, extra = '') => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       clearTimeout(quiet);
       opts.signal?.removeEventListener('abort', onAbort);
-      resolve({ code, stderr: (stderr + extra).slice(-4000), ended, durationMs: Date.now() - started });
+      resolve({ code, stderr: (stderr + extra).slice(-4000), ended, durationMs: Date.now() - started, missing });
     };
     const onAbort = () => { ended = 'stopped'; if (child?.pid) killTree(child.pid); };
     const timer = setTimeout(() => { ended = 'timeout'; if (child?.pid) killTree(child.pid); }, opts.timeoutMs);
@@ -75,12 +84,14 @@ export function runProc(cmd: string, args: string[], opts: ProcOptions): Promise
         windowsHide: true,
       });
     } catch (err) {
+      notThere(err);
       finish(null, String(err));
       return;
     }
     if (opts.signal?.aborted) onAbort();
     opts.signal?.addEventListener('abort', onAbort, { once: true });
-    child.on('error', (err) => finish(null, String(err)));
+    // Only a start that never happened: an error after the program has a process of its own is something else.
+    child.on('error', (err) => { if (!child.pid) notThere(err); finish(null, String(err)); });
     child.stderr!.setEncoding('utf8');
     child.stderr!.on('data', (d: string) => { alive(); stderr = (stderr + d).slice(-8000); });
     const rl = createInterface({ input: child.stdout! });
@@ -90,8 +101,8 @@ export function runProc(cmd: string, args: string[], opts: ProcOptions): Promise
 }
 
 /** Run a short command and capture its output (version checks). */
-export async function capture(cmd: string, args: string[], timeoutMs = 15000): Promise<{ code: number | null; out: string }> {
+export async function capture(cmd: string, args: string[], timeoutMs = 15000): Promise<{ code: number | null; out: string; missing: boolean }> {
   let out = '';
   const r = await runProc(cmd, args, { cwd: process.cwd(), timeoutMs, onLine: (l) => { out += l + '\n'; } });
-  return { code: r.code, out: (out + r.stderr).trim() };
+  return { code: r.code, out: (out + r.stderr).trim(), missing: r.missing };
 }

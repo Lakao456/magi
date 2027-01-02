@@ -1648,10 +1648,11 @@ export class Engine extends EventEmitter {
       uncounted();
       rest({ status: 'blocked', statusNote: `The model "${e.model}" was refused. Choose another, then resume.` });
       this.ensureGuard({ kind: 'blocked', threadId: null, pairKey: null, employeeId: e.id, detail: `${e.name}: the model "${e.model}" was refused (${message.slice(0, 200)}). Change the model, then resume.` });
-    } else if (/ENOENT/.test(message) && /spawn/i.test(message)) {
+    } else if (err?.kind === 'missing') {
       // The program is not on this machine. Nothing was asked of anyone: the mail goes back, and its employees wait until it is there.
+      // Only the adapter says so, from the system's refusal to start it. No wording in a failure's text can: a turn
+      // that did run is counted, whatever it printed.
       uncounted();
-      this.store.update('runs', runId, { errorKind: 'missing' });
       this.setVendor(e.vendor, { state: 'missing', detail: `The ${e.vendor} program was not found on this Mac.`, checkedAt: now });
       rest({ sessionId: session });
     } else if (result.sessionLost && e.sessionId) {

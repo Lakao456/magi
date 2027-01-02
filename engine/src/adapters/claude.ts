@@ -194,6 +194,7 @@ export class ClaudeAdapter implements Adapter {
     const base = { sessionId: sawInit ? sessionId : null, usage, plan, durationMs: proc.durationMs };
     if (proc.ended === 'stopped') return { ...base, ok: false, text: '', error: { kind: 'stopped', message: 'stopped' } };
     if (proc.ended === 'timeout' || proc.ended === 'quiet') return { ...base, ok: false, text: '', error: { kind: 'timeout', message: timeoutText(proc.ended, req) } };
+    if (proc.missing) return { ...base, ok: false, text: '', error: { kind: 'missing', message: 'The claude program was not found on this Mac.' } };
 
     if (r && !r.is_error && r.subtype === 'success') {
       return { ...base, ok: true, text: String(r.result ?? '') };
@@ -213,7 +214,7 @@ export class ClaudeAdapter implements Adapter {
   async selfTest(): Promise<SelfTest> {
     const v = await capture(BIN, ['--version']);
     if (v.code !== 0) {
-      return /ENOENT/.test(v.out) ? { ok: false, version: null, state: 'missing', detail: 'The claude program was not found on this Mac.' }
+      return v.missing ? { ok: false, version: null, state: 'missing', detail: 'The claude program was not found on this Mac.' }
         : { ok: false, version: null, state: 'broken', detail: `claude could not be run: ${lastWords(v.out, 200)}` };
     }
     const version = v.out.split('\n')[0].trim();
