@@ -329,7 +329,8 @@ const DESK = {
       type: 'question', buttons: ['Share This Folder', 'Cancel'], defaultId: 1, cancelId: 1,
       message: `Let your employees read "${path.basename(plan.folder)}"?`,
       detail: `${plan.folder}\n\nEveryone in ${names(plan.projects)} will be able to read everything in this folder, from their next turn.`
-        + (plan.later.length ? ` So will ${names(plan.later)}, if reopened.` : '')
+        + ' So will anyone you hire or restore into them later, with the rights they have then.'
+        + (plan.later.length ? `\n\n${names(plan.later)} concluded while sharing the old folder. Reopened, ${plan.later.length === 1 ? 'it reads' : 'they read'} neither folder until you share one again from a terminal.` : '')
         + (plan.writers.length ? `\n\n${names(plan.writers)} may also change files there (the vault right).` : '')
         // Said as it is: a bypassed employee's commands are not held back by anything the office sets.
         + (plan.free.length ? `\n\n${names(plan.free)} ${plan.free.length === 1 ? 'works' : 'work'} with permissions bypassed: nothing stops a command of theirs from changing or deleting files there.` : '')

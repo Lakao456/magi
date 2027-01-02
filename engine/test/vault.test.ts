@@ -41,13 +41,17 @@ test('the vault is chosen for the orchestrator\'s project and everyone who share
   assert.deepEqual(b.office.store.project(out.id)!.extraFolders, []);
   assert.deepEqual(b.office.store.project(apart.id)!.extraFolders, [own]);
 
-  // A project that concluded while it shared the vault follows it: reopened, it does not still read the old folder.
+  // A project that concluded while it shared the vault loses it with a change: reopened, it does not still read the
+  // old folder. It is not given the new one: the owner's yes names who reads and writes today, and nobody is there.
   const second = b.office.store.projects().find((p) => p.name === 'Second')!;
   b.office.store.update('projects', second.id, { status: 'concluded', concludedAt: b.clock.t });
-  assert.deepEqual(b.office.vaultPlan(null).later.map((p) => p.name), ['Second'], 'the question names it');
+  const change = b.office.vaultPlan(notes);
+  assert.deepEqual([change.projects.map((p) => p.name), change.later.map((p) => p.name)], [['Test'], ['Second']], 'the question names it, apart');
+  b.office.setVault(notes);
+  assert.deepEqual(shared(b, 'Test'), [notes]);
+  assert.deepEqual(shared(b, 'Second'), [], 'the old folder is taken away and the new one is not handed over');
   b.office.setVault(null);
   assert.deepEqual(shared(b, 'Test'), []);
-  assert.deepEqual(shared(b, 'Second'), [], 'taken from the concluded project too');
   assert.deepEqual(b.office.store.project(apart.id)!.extraFolders, [own]);
   b.office.close();
 });

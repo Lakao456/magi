@@ -665,8 +665,9 @@ export class Engine extends EventEmitter {
     const same = (list: string[]) => list.length === was.length && list.every((d) => was.includes(d));
     const projects = this.store.projects().filter((p) => p.status === 'active'
       && (p.id === own.id || (was.length ? same(p.extraFolders) : p.extraFolders.length === 0)));
-    // A project that concluded while it shared the old vault follows it too: reopened, it must not still read a
-    // folder the owner has stopped sharing.
+    // A project that concluded while it shared the old vault loses it: reopened, it must not still read a folder the
+    // owner has stopped sharing. It is not given the new one either. Nobody works there now, so the owner's yes,
+    // which names who reads and who writes, cannot cover whoever comes back with it.
     const later = was.length ? this.store.projects().filter((p) => p.status === 'concluded' && same(p.extraFolders)) : [];
     const staff = real === null ? [] : projects.flatMap((p) => this.store.employees(p.id));
     // Who may change files there: those with the vault right, through their file tools. And, said apart, those who
@@ -680,7 +681,10 @@ export class Engine extends EventEmitter {
   setVault(folder: string | null): { folder: string | null; projects: string[] } {
     const plan = this.vaultPlan(folder);
     const list = plan.folder ? [plan.folder] : [];
-    this.store.tx(() => { for (const p of [...plan.projects, ...plan.later]) this.store.update('projects', p.id, { extraFolders: list }); });
+    this.store.tx(() => {
+      for (const p of plan.projects) this.store.update('projects', p.id, { extraFolders: list });
+      for (const p of plan.later) this.store.update('projects', p.id, { extraFolders: [] });
+    });
     const gone = plan.was.filter((d) => d !== plan.folder);
     for (const p of plan.projects) {
       for (const e of this.store.employees(p.id)) {
