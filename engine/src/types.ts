@@ -138,6 +138,8 @@ export interface Run {
   usage: Usage | null;
   startedAt: number;
   endedAt: number | null;
+  /** False for a turn that came in with an unpacked chat: it happened elsewhere and is on no limit or count here. */
+  counted?: boolean;
 }
 
 export interface Guard {

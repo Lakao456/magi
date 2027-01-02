@@ -186,7 +186,7 @@ test('claude, with the owner\'s own setup: a carried-over chat starts as a copy,
   assert.ok(!first.includes('--session-id') && !first.includes('--restricted') && !first.includes('--strict-mcp-config'));
   assert.equal(first[first.indexOf('--permission-mode') + 1], 'acceptEdits');
   assert.ok(!first.includes('--permission-prompt-tool'), 'plain edit rights never ask: what needs a yes is refused');
-  assert.equal(first[first.indexOf('--allowedTools') + 1], 'Read,Glob,Grep,mcp__office__send_message,mcp__office__show_item,mcp__office__request_review,mcp__office__suggest_employee');
+  assert.equal(first[first.indexOf('--allowedTools') + 1], 'Read,Glob,Grep,mcp__office__send_message,mcp__office__show_item,mcp__office__request_review,mcp__office__suggest_employee,mcp__office__sort_chats');
   assert.deepEqual(JSON.parse(first[first.indexOf('--settings') + 1]).permissions.deny, ['Edit(//vault/**)', 'Write(//vault/**)', 'Write(//office/config.json)']);
 
   // Once it has a conversation of its own, that is the one it reopens, and the handbook is not sent again.
@@ -200,7 +200,7 @@ test('claude, with the owner\'s own setup: a carried-over chat starts as a copy,
   const ask = claudeArgs(request({ employee: asker }), 'x');
   assert.equal(ask[ask.indexOf('--permission-prompt-tool') + 1], 'mcp__office__approve');
   assert.equal(ask[ask.indexOf('--permission-mode') + 1], 'acceptEdits');
-  assert.equal(ask[ask.indexOf('--allowedTools') + 1], 'Read,Glob,Grep,mcp__office__send_message,mcp__office__show_item,mcp__office__request_review,mcp__office__suggest_employee,mcp__blender__look',
+  assert.equal(ask[ask.indexOf('--allowedTools') + 1], 'Read,Glob,Grep,mcp__office__send_message,mcp__office__show_item,mcp__office__request_review,mcp__office__suggest_employee,mcp__office__sort_chats,mcp__blender__look',
     'a remembered tool is pre-approved; commands, file writes and patterns never are');
   assert.equal(asksOwner(employee({ profile: 'lean', permission: 'edit_run' })), false);
   assert.equal(asksOwner(employee({ vendor: 'codex', profile: 'full', permission: 'edit_run' })), false);

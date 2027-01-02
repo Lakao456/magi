@@ -18,7 +18,8 @@ const TOOLS: Record<Permission, string[]> = {
   edit_run: ['Read', 'Glob', 'Grep', 'Write', 'Edit'],
   bypass: ['Read', 'Glob', 'Grep', 'Write', 'Edit'],   // not used to cut anything down: see "bypass" below
 };
-export const OFFICE_TOOLS = ['mcp__office__send_message', 'mcp__office__show_item', 'mcp__office__request_review', 'mcp__office__suggest_employee'];
+// sort_chats is only offered to whoever the office asks to sort sleeping chats (OFFICE_SORT), and the office checks each name again.
+export const OFFICE_TOOLS = ['mcp__office__send_message', 'mcp__office__show_item', 'mcp__office__request_review', 'mcp__office__suggest_employee', 'mcp__office__sort_chats'];
 const GATE = 'mcp__office__approve';
 
 /**

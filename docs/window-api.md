@@ -197,7 +197,7 @@ concludedAt, createdAt }`.
 
 | Method | Arguments | Returns | Notes and refusals |
 |---|---|---|---|
-| `send` | `employeeId`, `text`, `files?: string[]` | the message id | `text` 1 to 200,000 characters. Up to 20 `files`, each an absolute path that exists (`That file is not there: ...`). Refused for an archived employee. |
+| `send` | `employeeId`, `text`, `files?: string[]` | the message id | `text` 1 to 200,000 characters and at most 200,000 bytes (`That is too long for one message ...`). Up to 20 `files`, each an absolute path that exists (`That file is not there: ...`). Refused for an archived employee. |
 | `withdraw` | `messageId` | `true` | Takes back a message of the owner's still `queued`. Refuses one being read (`... Stop the turn instead.`) or already read. |
 | `markRead` | `employeeId` | `true` | Marks its answers to the owner as read. No event follows. |
 | `markAllRead` | none | `true` | The same for everyone. No event follows. |
@@ -258,7 +258,7 @@ letter; not `user`, `owner`, `office`, `you` or `me`; free in its project (a wor
 project; without it, `projectId` says where, and the hire reports to that project's manager (to the owner if it has
 none). Refused with `Say where the new employee joins.` when neither resolves, or `under` is archived. Optional:
 `title` (default `Employee`), `job` (its description, at most 4000), `model`, `effort`, `permission`, `vaultWrite`
-(only `true` counts), `first` (a first message, at most 200,000) and `asManager`: honoured only without `under` and
+(only `true` counts), `first` (a first message, at most 200,000 bytes; longer refuses the hire) and `asManager`: honoured only without `under` and
 only when the project has no manager; the hire is then the project's manager.
 
 ### 3.4 Projects

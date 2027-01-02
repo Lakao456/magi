@@ -10,6 +10,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { Engine } from './engine.ts';
 import type { Employee } from './types.ts';
+import { oneLine } from './handbook.ts';
 
 export interface FoundSession {
   id: string;
@@ -51,7 +52,7 @@ function describe(file: string, id: string): FoundSession | null {
     if (!line || line.length > 400_000) continue;   // the long lines are request records, not conversation
     let o: Record<string, any>;
     try { o = JSON.parse(line); } catch { continue; }
-    if (o.isSidechain) continue;
+    if (typeof o !== 'object' || o === null || Array.isArray(o) || o.isSidechain) continue;   // a line that is valid JSON and no record
     if (!cwd && typeof o.cwd === 'string') cwd = o.cwd;
     if (o.type === 'custom-title' && typeof o.customTitle === 'string') custom = o.customTitle;
     else if (o.type === 'ai-title' && typeof o.aiTitle === 'string') auto = o.aiTitle;
@@ -64,7 +65,9 @@ function describe(file: string, id: string): FoundSession | null {
     }
   }
   if (!spoke) return null;   // an empty or sub-agent file
-  const title = (custom ?? auto ?? first ?? 'Untitled conversation').replace(/\s+/g, ' ').slice(0, 120);
+  const title = oneLine(custom ?? auto ?? first ?? '', 120) || 'Untitled conversation';
+  // The model a file names goes on a command line later: only something that reads as a Claude model is kept.
+  if (model && !/^claude-[a-z0-9.-]+(\[1m\])?$/i.test(model)) model = null;
   return { id, file, cwd, title, model, lastActive: st.mtimeMs, bytes: st.size, fromOffice: !!first?.startsWith('Office mail (') };
 }
 
@@ -76,13 +79,18 @@ export function listClaudeSessions(opts: { sinceMs?: number; dir?: string } = {}
   for (const folder of readdirSync(root, { withFileTypes: true })) {
     if (!folder.isDirectory()) continue;
     const dir = join(root, folder.name);
-    for (const name of readdirSync(dir)) {
-      if (!name.endsWith('.jsonl')) continue;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const name = entry.name;
+      // Only a plain file: a link is somebody else's file, and a pipe never finishes being read.
+      if (!entry.isFile() || !name.endsWith('.jsonl')) continue;
       const id = name.slice(0, -6);
       if (!ID.test(id)) continue;
       const file = join(dir, name);
-      if (opts.sinceMs && statSync(file).mtimeMs < opts.sinceMs) continue;
-      try { const s = describe(file, id); if (s) out.push(s); } catch { /* unreadable: leave it out */ }
+      try {
+        if (opts.sinceMs && statSync(file).mtimeMs < opts.sinceMs) continue;
+        const s = describe(file, id);
+        if (s) out.push(s);
+      } catch { /* unreadable, or gone since it was listed: leave it out */ }
     }
   }
   return out.sort((a, b) => b.lastActive - a.lastActive);

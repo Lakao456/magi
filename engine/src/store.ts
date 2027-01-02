@@ -109,6 +109,8 @@ export class Store {
   readonly db: DatabaseSync;
   readonly dir: string;
   private journalPath: string;
+  /** Journal lines of a change that is not kept yet (see tx). */
+  private held: string[] | null = null;
 
   constructor(dir: string) {
     this.dir = dir;
@@ -169,8 +171,21 @@ export class Store {
   tx<T>(fn: () => T): T {
     if (this.db.isTransaction) return fn();
     this.db.exec('BEGIN IMMEDIATE');
-    try { const r = fn(); this.db.exec('COMMIT'); return r; }
-    catch (err) { this.db.exec('ROLLBACK'); throw err; }
+    // The journal is written once the change is kept: a line for a row that was rolled back would be a record of
+    // something that never happened.
+    this.held = [];
+    try {
+      const r = fn();
+      this.db.exec('COMMIT');
+      const lines = this.held;
+      this.held = null;
+      for (const line of lines) this.append(line);
+      return r;
+    } catch (err) {
+      this.held = null;
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   // ---- projects and employees
@@ -320,6 +335,10 @@ export class Store {
   }
 
   private journal(entry: object) {
-    try { appendFileSync(this.journalPath, JSON.stringify({ t: Date.now(), ...entry }) + '\n'); } catch { /* the database is the source of truth */ }
+    const line = JSON.stringify({ t: Date.now(), ...entry }) + '\n';
+    if (this.held) this.held.push(line); else this.append(line);
+  }
+  private append(line: string) {
+    try { appendFileSync(this.journalPath, line); } catch { /* the database is the source of truth */ }
   }
 }

@@ -153,7 +153,7 @@ function parse(cmd: string, argv: string[]) {
     const given = next !== undefined && next !== '--' && !OPTION.test(next);
     let value = 'true';
     if (switches.includes(key)) { /* a yes; the next word is not this option's */ }
-    else if (given) { value = next; i++; }
+    else if (given) { value = next; i++; if (!value.trim()) throw new Error(`--${key} was given nothing. Leave the option out, or give it a value.`); }
     else if (!either.includes(key)) throw new Error(`--${key} needs a value.`);
     if (flags[key] && !REPEATED.includes(key) && !switches.includes(key)) throw new Error(`--${key} is given more than once. Say it once.`);
     if (SPANS.includes(key) && !(Number(value) > 0 && Number.isFinite(Number(value)))) throw new Error(`--${key} is a number above zero. "${value}" is not one.`);
@@ -169,6 +169,9 @@ const asTyped = (s: string) => (/^[\w@%+=:,.\/-]+$/.test(s) ? s : inQuotes(s));
 /** More plain words than the command reads: refused with what to type instead. The words are never joined here, nor dropped. */
 function checkWords(cmd: string, pos: string[], dashed: string | undefined) {
   const max = WORDS[cmd];
+  // A word in dashes that is no option of this command (a capital in it, a digit) is never quietly taken as text:
+  // "office deny <id> --Force" would deny, and "office send dev --Watch" would send the word.
+  if (dashed && pos.length <= max) throw new Error(`"${dashed}" is not an option of "office ${cmd}" (an option is written --name in small letters). If it is text, put -- before it: office ${cmd} ${pos.filter((w) => w !== dashed).map(asTyped).join(' ')} -- ${dashed}`);
   if (pos.length <= max) return;
   const count = `"office ${cmd}" takes ${max ? many(max, 'word') : 'no words'}, got ${pos.length}: ${clip(pos.join(' '), 200)}.`;
   // Which of the two was meant cannot be told from here, so the line covers both and suggests no command to paste.
@@ -704,6 +707,7 @@ async function main() {
       const project = projectNamed(office, pos[1]);
       const boss = flag('manager');
       const managerId = boss === 'owner' ? null : boss ? office.find(project.name, boss).id : office.store.employees(project.id).find((x) => x.tier === 'manager')?.id ?? null;
+      checkModel('claude', flag('model'));
       const e = importClaudeSession(office, s, { projectId: project.id, name: pos[2], title: flag('title'), managerId, model: flag('model') });
       console.log(`"${clip(s.title, 80)}" is now ${project.name}/${e.name} (${e.model}), reporting to ${managerId ? office.nameOf(managerId) : 'you'}.`);
       console.log('It continues as a copy: the chat in Claude Code stays as it is. The copy is taken when you first write to it here.');

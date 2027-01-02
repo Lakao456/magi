@@ -449,7 +449,8 @@ export class Host {
   }
 
   private stats(e: Employee, since: number) {
-    const runs = this.office.store.runsOf(e.id, 500).filter((r) => r.startedAt >= since);
+    // A turn that came in with an unpacked chat happened elsewhere, on another day's count.
+    const runs = this.office.store.runsOf(e.id, 500).filter((r) => r.startedAt >= since && r.counted !== false);
     const hours = Array.from({ length: 24 }, () => 0);
     let workMs = 0, tokensIn = 0, tokensCached = 0, tokensOut = 0;
     for (const r of runs) {
@@ -596,6 +597,8 @@ export class Host {
   /** A new worker, under the employee the owner clicked on, or under the project's manager. */
   private hire(spec: unknown) {
     const s = obj(spec);
+    // Said before anyone is hired: a first message too long to send would leave a new employee with nothing to do.
+    if (typeof s.first === 'string' && Buffer.byteLength(s.first.trim()) > 200_000) throw new Error('The first message is too long for one message. Put the long part in a file and attach it.');
     const store = this.office.store;
     const under = typeof s.under === 'string' ? store.employee(s.under) : undefined;
     const project = under ? store.project(under.projectId) : typeof s.projectId === 'string' ? store.project(s.projectId) : undefined;
