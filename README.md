@@ -241,6 +241,30 @@ given the new one either (share it again with `office share` once it is open). T
 that are running keep what they started with. The box you confirm names who may write there, and, apart, everyone on
 `bypass`: their commands reach files anywhere, whatever is or is not shared.
 
+**Categories** sort projects by the kind of work: your job, your side projects, everyday life. An office has none
+until you make one, and a project sits in one category or in none. From a terminal: `office category add <name>
+--purpose "..." --persona "..."`, or `office category template magi` for a ready-made three (Melchior for work,
+Balthasar for passion projects and research, Casper for everyday life; the wording is a start and every line can be
+changed with `office category set`). `office categories` lists them, `office category move <project> <category|none>`
+puts a project in one, and `office category order` sets the order; the first is home. The engine and the app's
+confirmation boxes are in place; the window's own pages for categories are not built yet.
+
+- **A persona.** Everyone in a category's projects is told its name, its purpose and how work is done there, as part
+  of what every employee starts with. Claude reads that on every turn, so a change holds from the next one; a Codex
+  conversation that is already running is sent the change as office mail. The orchestrator takes on no persona: it
+  is told which manager sits in which category.
+- **Mail stays inside.** Project managers are each other's peers inside one category only (those in no category,
+  among themselves). What crosses from one kind of work to another goes through the orchestrator, or over a direct
+  line you set.
+- **Notes of its own.** `office category vault <name> <folder>` gives a category its own notes folder. Its projects
+  read that folder in the office vault's place, and no project outside the category is given it: sharing it
+  elsewhere, or making it the office vault, is refused. Moving a project in or out swaps what it reads, and the
+  command (in the app: a box you confirm) says which folders. This is what employees are given and told, not a lock:
+  an employee on `bypass` can reach any folder on the Mac through a command. A folder that lies inside one that other
+  projects read is not private either, and the box names who can read it.
+
+Removing a category (`office category remove <name>`) lets nobody go: its projects stay, in no category.
+
 **Old chats tidy themselves.** Nothing is deleted, and everything below can be undone.
 
 - A worker's chat nobody has used for 14 days **goes to sleep**: it is kept whole and moves under one folded line,

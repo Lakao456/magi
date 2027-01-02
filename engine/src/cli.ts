@@ -9,7 +9,7 @@ import { ClaudeAdapter } from './adapters/claude.ts';
 import { CodexAdapter } from './adapters/codex.ts';
 import { isAbsolute, join, resolve } from 'node:path';
 import { officeHome, programFolders } from './config.ts';
-import { Engine, approvalText } from './engine.ts';
+import { Engine, approvalText, sameName } from './engine.ts';
 import type { OfficeEvent } from './engine.ts';
 import { screenSafe } from './handbook.ts';
 import { findClaudeSession, importClaudeSession, listClaudeSessions } from './importer.ts';
@@ -69,6 +69,16 @@ The company
   office conclude <project>                     the project is over: its manager and staff move to the archive
   office reopen <project>                       open a concluded project again; its manager comes back with it
 
+Categories (the kinds of work; an office has none until you make one)
+  office categories                             the categories in your order, and what sits in each
+  office category add <name> [--purpose "..."] [--persona "..."]
+  office category set <name> [--name ..] [--purpose ..] [--persona ..]
+  office category order <name> <name> ...       every category once; the first is home
+  office category move <project> <category|none>  where a project sits; says which notes folder it reads afterwards
+  office category vault <name> <folder|none>    a notes folder of its own, read by its projects in the office vault's place
+  office category remove <name>                 its projects stay, in no category
+  office category template magi                 Melchior, Balthasar and Casper, for an office that has none
+
 Carrying chats over from Claude Code
   office sessions [--days N] [--all]            conversations on this machine, newest first
   office import <session id> <project> <name> [--title "..."] [--manager <name>|owner] [--model M]
@@ -102,7 +112,7 @@ const many = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
 
 /** The options each command understands. One it does not know is a mistake worth naming, never something to skip. */
 const OPTIONS: Record<string, string[]> = {
-  project: ['share', 'brief', 'budget'],
+  project: ['share', 'brief', 'budget'], category: ['name', 'purpose', 'persona'],
   hire: ['vendor', 'tier', 'as', 'title', 'job', 'focus', 'manager', 'model', 'effort', 'permission', 'profile', 'vault-write', 'budget', 'replaces', 'office-code'],
   set: ['title', 'job', 'model', 'effort', 'permission', 'vault-write', 'budget', 'office-code', 'forget-allowed', 'keep', 'asleep'],
   send: ['file'], run: ['watch', 'minutes'], allow: ['always', 'read'], sessions: ['days', 'all'], import: ['title', 'manager', 'model'], unpack: ['keep-folder'],
@@ -123,10 +133,12 @@ const SPANS = ['days', 'minutes'];
  * without its quotes would otherwise go out cut to its first word, and the command would say it went well.
  */
 const WORDS: Record<string, number> = {
-  selftest: 0, status: 0, guards: 0, sessions: 0, run: 0,
+  selftest: 0, status: 0, guards: 0, sessions: 0, run: 0, categories: 0,
   talk: 1, chat: 1, show: 1, allow: 1, end: 1, stop: 1, resume: 1, set: 1, archive: 1, fire: 1, restore: 1, conclude: 1, reopen: 1,
   send: 2, deny: 2, hire: 2, rename: 2, move: 2, share: 2, unshare: 2, pack: 2,
   verdict: 3, project: 3, import: 3, unpack: 3,
+  // "order" names every category there is.
+  category: 21,
 };
 /** What an option looks like. Anything else is text, so a sentence in quotes may start with dashes. */
 const OPTION = /^--[a-z][a-z-]*$/;
@@ -216,6 +228,21 @@ function who(office: Engine, ref: string | undefined): Employee {
   throw new Error(hits.length ? `${hits.length} employees are called ${ref}. Write it as project/name.` : `Nobody here is called "${ref}". "office status" lists everyone.`);
 }
 
+function printCategories(office: Engine) {
+  const all = office.categories();
+  if (!all.length) { console.log('No categories. Make one with "office category add <name>", or the ready-made three with "office category template magi".'); return; }
+  const projects = office.store.projects().filter((p) => p.status === 'active');
+  all.forEach((c, i) => {
+    console.log(`${c.name}${i === 0 ? '  (home)' : ''}${c.purpose ? `  ${c.purpose}` : ''}`);
+    if (c.vault) console.log(`  its own notes: ${c.vault}`);
+    if (c.persona) console.log(`  ${clip(c.persona, 300)}`);
+    const mine = projects.filter((p) => p.categoryId === c.id);
+    console.log(`  ${mine.length ? mine.map((p) => p.name).join(', ') : 'no project yet'}`);
+  });
+  const loose = projects.filter((p) => !p.categoryId);
+  if (loose.length) console.log(`In no category: ${loose.map((p) => p.name).join(', ')}`);
+}
+
 function projectNamed(office: Engine, name: string | undefined) {
   const p = office.store.projects().find((x) => x.name.toLowerCase() === (name ?? '').toLowerCase());
   if (!p) throw new Error(`No project called "${name}".`);
@@ -287,7 +314,8 @@ function printStatus(office: Engine) {
   }
   for (const p of s.projects) {
     if (p.status === 'concluded') continue;
-    console.log(`\n${p.name}  (${p.folder})`);
+    const sits = s.categories.find((c) => c.id === p.categoryId);
+    console.log(`\n${p.name}${sits ? `  [${sits.name}]` : ''}  (${p.folder})`);
     const here = new Set(p.employees.map((e) => e.id));
     const kids = (boss: string | null, depth: number) => {
       for (const e of p.employees.filter((x) => (boss ? x.managerId === boss : !x.managerId || !here.has(x.managerId)))) {
@@ -540,6 +568,56 @@ async function main() {
       const p = office.createProject({ name: pos[1], folder: resolve(pos[2]), extraFolders: (flags.share ?? []).map((d) => resolve(d)), brief: flag('brief') ?? '', dailyCallBudget: limit(flag('budget')) });
       console.log(`Project ${p.name} created. Work folder: ${p.folder}${p.extraFolders.length ? `; shared: ${p.extraFolders.join(', ')}` : ''}`);
       console.log(`It has nobody yet. Give it a manager: office hire "${p.name}" <name> --vendor claude --as manager`);
+
+    } else if (cmd === 'categories') {
+      printCategories(office);
+
+    } else if (cmd === 'category') {
+      const [what, ...words] = pos;
+      const named = (name: string | undefined) => {
+        const c = office.categories().find((x) => sameName(x.name, name ?? ''));
+        if (!c) throw new Error(`No category called "${name}". "office categories" lists them.`);
+        return c;
+      };
+      const takes = (n: number, how: string) => { if (words.length !== n) throw new Error(`Say it like this: office category ${how}`); };
+      const reads = (gains: string[], loses: string[]) => (gains.length ? ` Its employees now read ${gains.join(', ')}.` : '') + (loses.length ? ` They are no longer given ${loses.join(', ')}.` : '');
+      if (what === 'add') {
+        takes(1, 'add <name> [--purpose "..."] [--persona "..."]');
+        const c = office.addCategory({ name: words[0], purpose: flag('purpose'), persona: flag('persona') });
+        console.log(`Category ${c.name} added${c.position === 0 ? ', and it is home' : ''}. Put a project in it: office category move <project> ${asTyped(c.name)}`);
+      } else if (what === 'set') {
+        takes(1, 'set <name> [--name ..] [--purpose ..] [--persona ..]');
+        if (flag('name') === undefined && flag('purpose') === undefined && flag('persona') === undefined) throw new Error('Say what to change: --name, --purpose or --persona.');
+        const c = office.updateCategory(named(words[0]).id, { name: flag('name'), purpose: flag('purpose'), persona: flag('persona') });
+        console.log(`${c.name}: ${c.purpose || 'no purpose written'}. ${c.persona ? `Persona: ${clip(c.persona, 300)}` : 'No persona written.'}`);
+      } else if (what === 'order') {
+        if (!words.length) throw new Error('Name every category once, in the order you want: office category order <name> <name> ...');
+        const all = office.orderCategories(words.map((w) => named(w).id));
+        console.log(`The order is now: ${all.map((c) => c.name).join(', ')}. ${all[0].name} is home.`);
+      } else if (what === 'move') {
+        takes(2, 'move <project> <category|none>');
+        const p = projectNamed(office, words[0]);
+        const to = words[1].toLowerCase() === 'none' ? null : named(words[1]);
+        const plan = office.movePlan(p.id, to?.id ?? null);
+        office.moveProject(p.id, to?.id ?? null);
+        console.log(`${p.name} is ${to ? `in ${to.name}` : 'in no category'} now.${reads(plan.gains, plan.loses)}`);
+      } else if (what === 'vault') {
+        takes(2, 'vault <name> <folder|none>');
+        const c = named(words[0]);
+        const r = office.setCategoryVault(c.id, words[1].toLowerCase() === 'none' ? null : resolve(words[1]));
+        console.log(r.folder ? `${c.name} has its own notes folder: ${r.folder}. ${r.projects.length ? `${r.projects.join(', ')} read it in the office vault's place.` : 'The projects you put there will read it.'} No other project is given it.`
+          : `${c.name} has no notes folder of its own any more.${r.projects.length ? ` ${r.projects.join(', ')} read the office vault again.` : ''}`);
+      } else if (what === 'remove') {
+        takes(1, 'remove <name>');
+        const c = named(words[0]);
+        const plan = office.removePlan(c.id);
+        const r = office.removeCategory(c.id);
+        console.log(`Category ${r.name} removed.${r.projects.length ? ` ${r.projects.join(', ')} ${r.projects.length === 1 ? 'sits' : 'sit'} in no category now.` : ''}${reads(plan.gains, plan.loses)}`);
+      } else if (what === 'template') {
+        takes(1, 'template magi');
+        const made = office.applyCategoryTemplate(words[0]);
+        console.log(`Made ${made.map((c) => `${c.name} (${c.purpose})`).join(', ')}. ${made[0].name} is home. Put projects in them: office category move <project> <category>`);
+      } else throw new Error('Say what to do with a category: add, set, order, move, vault, remove or template. "office help" shows each.');
 
     } else if (cmd === 'share' || cmd === 'unshare') {
       if (!pos[0] || !pos[1]) throw new Error(`Say which project and which folder: office ${cmd} <project> <folder>`);

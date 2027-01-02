@@ -52,7 +52,7 @@ const SHOTS = process.env.MAGI_SHOTS || '';
  * is there to answer one.
  */
 const DRIVE = SHOTS ? '' : process.env.MAGI_DRIVE || '';
-const NEEDS_A_PERSON = new Set(['pickFiles', 'revealItem', 'openItem', 'packChat', 'unpackChat', 'pickFolder', 'chooseVault', 'dropVault', 'connect', 'remote', 'setLoginItem', 'openHome', 'openFolder']);
+const NEEDS_A_PERSON = new Set(['pickFiles', 'revealItem', 'openItem', 'packChat', 'unpackChat', 'pickFolder', 'chooseVault', 'dropVault', 'removeCategory', 'chooseCategoryVault', 'dropCategoryVault', 'connect', 'remote', 'setLoginItem', 'openHome', 'openFolder']);
 const MAC = process.platform === 'darwin';
 /** Started with the Mac, or by anything else that wants the office without its window. */
 const QUIET = process.argv.includes(login.BACKGROUND);
@@ -83,7 +83,10 @@ const PAGE_MAY = new Set(['status', 'chat', 'inbox', 'archivePage', 'steps', 'ma
   // The tidy-up: a chat marked to stay, a chat put to sleep or woken, and asking for the sleeping ones to be sorted.
   'keep', 'rest', 'sortNow',
   // Opening a concluded project again, taking back a message nobody has read, and marking answers as read.
-  'reopen', 'withdraw', 'markAllRead']);
+  'reopen', 'withdraw', 'markAllRead',
+  // Categories: what one is called, what it is for, how work is done there, and their order. Which project sits in
+  // which, and a category's own notes folder, change what employees read: those are DESK actions, with a box.
+  'addCategory', 'setCategory', 'orderCategories', 'categoryTemplate']);
 
 /** Magi's own version. Run from its source folder, Electron would give its own number, so the package is asked. */
 function ownVersion() {
@@ -352,6 +355,88 @@ const DESK = {
     });
     if (sure.response !== 0) return null;
     return ask('vaultSet', [null]);
+  },
+  // A project's category. Where it sits can decide which notes folder its employees read, so the page names the
+  // project and the category and nothing else, and when what is read would change the owner is asked here first.
+  moveProject: async (projectId, categoryId) => {
+    if (!win) return null;
+    const to = categoryId === null || categoryId === undefined ? null : String(categoryId);
+    const plan = await ask('movePlan', [String(projectId), to]);
+    if (plan.gains.length || plan.loses.length) {
+      if (DRIVE) throw new Error('Not in a driven test run: this opens a system dialog, the Finder or Terminal, and nobody is there to answer it.');
+      const sure = await dialog.showMessageBox(win, {
+        type: 'question', buttons: ['Move', 'Cancel'], defaultId: 1, cancelId: 1,
+        message: plan.to ? `Move "${plan.project}" to ${plan.to}?` : `Take "${plan.project}" out of ${plan.from}?`,
+        detail: 'This changes which notes its employees read, from their next turn.'
+          + (plan.gains.length ? `\n\nThey will read everything in:\n${plan.gains.join('\n')}\nSo will anyone you hire or restore into the project later, with the rights they have then.` : '')
+          + (plan.loses.length ? `\n\nThey will no longer be given:\n${plan.loses.join('\n')}` : '')
+          + (plan.writers.length ? `\n\n${names(plan.writers)} may also change files in what they are given (the vault right).` : '')
+          + (plan.free.length ? `\n\n${names(plan.free)} ${plan.free.length === 1 ? 'works' : 'work'} with permissions bypassed: nothing stops a command of theirs from changing or deleting files there.` : '')
+          + (plan.loses.length ? '\n\nAn employee with permissions bypassed can still reach any folder on this Mac through a command: a folder taken away is only left off what they are given and told about.' : ''),
+      });
+      if (sure.response !== 0) return null;
+    }
+    return ask('moveSet', [String(projectId), to, plan.check]);
+  },
+  removeCategory: async (categoryId) => {
+    if (!win) return null;
+    const plan = await ask('categoryRemovePlan', [String(categoryId)]);
+    const all = [...plan.projects, ...plan.later];
+    const sure = await dialog.showMessageBox(win, {
+      type: 'question', buttons: ['Remove', 'Cancel'], defaultId: 1, cancelId: 1,
+      message: `Remove the category "${plan.name}"?`,
+      detail: (all.length ? `${names(all)} ${all.length === 1 ? 'stays, and sits' : 'stay, and sit'} in no category.` : 'No project is in it.')
+        + ' Nobody is let go and no chat is lost. Its persona is no longer part of what their employees are told.'
+        + (plan.gains.length ? `\n\nFrom their next turn their employees will read everything in:\n${plan.gains.join('\n')}` : '')
+        + (plan.loses.length ? `\n\nThey will no longer be given:\n${plan.loses.join('\n')}` : '')
+        + (plan.later.length ? `\n\n${names(plan.later)} concluded. Reopened, ${plan.later.length === 1 ? 'it reads' : 'they read'} no notes folder of this category.` : '')
+        + (plan.writers.length ? `\n\n${names(plan.writers)} may also change files in what they are given (the vault right).` : '')
+        + (plan.free.length ? `\n\n${names(plan.free)} ${plan.free.length === 1 ? 'works' : 'work'} with permissions bypassed: nothing stops a command of theirs from changing or deleting files there.` : ''),
+    });
+    if (sure.response !== 0) return null;
+    return ask('categoryRemove', [String(categoryId), plan.check]);
+  },
+  // A category's own folder of notes, read by its projects in the vault's place. As with the vault, the page passes
+  // no path: the folder comes from the system dialog, and the owner says yes to the real path here.
+  chooseCategoryVault: async (categoryId) => {
+    if (!win) return null;
+    const r = await dialog.showOpenDialog(win, { title: 'Choose the notes folder', message: 'Choose the folder of notes this category\'s projects read', buttonLabel: 'Choose', properties: ['openDirectory'] });
+    if (r.canceled || !r.filePaths[0]) return null;
+    const plan = await ask('categoryVaultPlan', [String(categoryId), r.filePaths[0]]);
+    const sure = await dialog.showMessageBox(win, {
+      type: 'question', buttons: ['Use This Folder', 'Cancel'], defaultId: 1, cancelId: 1,
+      message: `Give ${plan.category} the notes folder "${path.basename(plan.folder)}"?`,
+      detail: `${plan.folder}\n\n`
+        + (plan.projects.length ? `Everyone in ${names(plan.projects)} will be able to read everything in this folder, from their next turn. So will anyone you hire or restore into them later, with the rights they have then.`
+          : `No project in ${plan.category} reads a notes folder yet. Those you make there or move there will read this one.`)
+        + (plan.was.length && plan.projects.length ? `\n\nIt takes the place of ${plan.was.join(', ')} for them.` : '')
+        + `\n\nNo project outside ${plan.category} is given this folder or told about it. That is not a lock: an employee with permissions bypassed can reach any folder on this Mac through a command.`
+        + (plan.seenBy.length ? `\n\nIt is not private as it stands: ${names(plan.seenBy)} ${plan.seenBy.length === 1 ? 'reads' : 'read'} a folder this one lies inside, and so ${plan.seenBy.length === 1 ? 'reads' : 'read'} it too.` : '')
+        + (plan.later.length ? `\n\n${names(plan.later)} concluded. Reopened, ${plan.later.length === 1 ? 'it reads' : 'they read'} neither the old folder nor this one until you share one again from a terminal.` : '')
+        + (plan.overlap.length ? `\n\n${names(plan.overlap)} ${plan.overlap.length === 1 ? 'keeps its' : 'keep their'} own work in a folder that overlaps this one. Where the two overlap, only employees with the vault right will be able to change files with their file tools.` : '')
+        + (plan.writers.length ? `\n\n${names(plan.writers)} may also change files there (the vault right).` : '')
+        + (plan.free.length ? `\n\n${names(plan.free)} ${plan.free.length === 1 ? 'works' : 'work'} with permissions bypassed: nothing stops a command of theirs from changing or deleting files there.` : '')
+        + (plan.projects.length && !plan.writers.length && !plan.free.length ? '\n\nNobody may change files there until you give an employee the vault right or bypassed permissions.' : ''),
+    });
+    if (sure.response !== 0) return null;
+    return ask('categoryVaultSet', [String(categoryId), plan.folder, plan.check]);
+  },
+  dropCategoryVault: async (categoryId) => {
+    if (!win) return null;
+    const plan = await ask('categoryVaultPlan', [String(categoryId), null]);
+    const sure = await dialog.showMessageBox(win, {
+      type: 'question', buttons: ['Stop Using It', 'Cancel'], defaultId: 1, cancelId: 1,
+      message: `Take the notes folder off ${plan.category}?`,
+      detail: `${plan.was.join('\n')}\n\n`
+        + (plan.projects.length ? `${names(plan.projects)} will no longer be given it, from their next turn.` : `No project in ${plan.category} reads it now.`)
+        + (plan.projects.length && plan.next.length ? ` Their employees will read the office vault in its place:\n${plan.next.join('\n')}` : '')
+        + ' Nothing in the folder is changed.'
+        + (plan.next.length && plan.writers.length ? `\n\n${names(plan.writers)} may also change files in the office vault (the vault right).` : '')
+        + (plan.next.length && plan.free.length ? `\n\n${names(plan.free)} ${plan.free.length === 1 ? 'works' : 'work'} with permissions bypassed: nothing stops a command of theirs from changing or deleting files there.` : '')
+        + '\n\nAn employee with permissions bypassed can still reach any folder on this Mac through a command: this takes the folder off what they are given and told about.',
+    });
+    if (sure.response !== 0) return null;
+    return ask('categoryVaultSet', [String(categoryId), null, plan.check]);
   },
   // Sign in to one of the programs: a terminal opens and the program's own sign-in runs there. The app sees none of it.
   connect: async (key) => {

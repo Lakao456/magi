@@ -4,7 +4,7 @@
 // Both are kept short on purpose: every word here is paid for on every employee.
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
-import type { Config, Employee, Message, Project } from './types.ts';
+import type { Category, Config, Employee, Message, Project } from './types.ts';
 
 export interface Neighbours { manager: Employee | null; reports: Employee[]; peers: Employee[]; lines: Employee[] }
 
@@ -13,7 +13,30 @@ const people = (xs: Employee[]) => (xs.length ? xs.map(person).join(', ') : 'non
 
 export const sharedNotesPath = (project: Project) => join(project.folder, 'OFFICE.md');
 
-export function buildHandbook(e: Employee, project: Project, who: Neighbours, allowedNames: string[], config: Config): string {
+/** What an employee is told about the category its project sits in. Sent as mail, too, to a conversation that began before a change. */
+export const categoryLines = (c: Category): string[] => [
+  `This project belongs to the category "${c.name}"${c.purpose ? ` (${c.purpose})` : ''}.`,
+  ...(c.persona ? [`How work is done in ${c.name}: ${c.persona}`] : []),
+];
+
+/** One category as the orchestrator is told of it: the managers whose projects sit there. */
+export interface CategoryMap { name: string; purpose: string; managers: string[] }
+/** Where this employee sits among the categories. `map` and `loose` (managers in no category) are for the orchestrator only. */
+export interface Place { category?: Category | null; map?: CategoryMap[]; loose?: string[] }
+
+function categoriesFor(map: CategoryMap[], loose: string[]): string[] {
+  if (!map.length) return [];
+  return [
+    '',
+    'Categories (the kinds of work, in the owner\'s order; the first is home)',
+    ...map.map((c) => `- ${c.name}${c.purpose ? ` (${c.purpose})` : ''}: ${c.managers.length ? c.managers.join(', ') : 'no project yet'}`),
+    ...(loose.length ? [`- In no category: ${loose.join(', ')}`] : []),
+    '- Managers write to each other inside one category only. What crosses categories goes through you: pass on what the other '
+      + 'side needs, and keep the rest of a category\'s own notes inside it unless the owner says otherwise.',
+  ];
+}
+
+export function buildHandbook(e: Employee, project: Project, who: Neighbours, allowedNames: string[], config: Config, seat: Place = {}): string {
   const manager = who.manager ? person(who.manager) : 'the owner (the human who runs this office)';
   const rights = e.permission === 'read_only'
     ? 'You may read files but not change them.'
@@ -38,6 +61,7 @@ export function buildHandbook(e: Employee, project: Project, who: Neighbours, al
     `You are ${e.name}, ${e.title}, one of the AI employees in the owner's office, working on the project "${project.name}".`,
     ...(place ? [place] : []),
     ...(e.description ? [`Your job: ${e.description}`] : []),
+    ...(seat.category ? categoryLines(seat.category) : []),
     '',
     'How the office works',
     `- Your manager: ${manager}. Your reports: ${people(who.reports)}. Your peers: ${people(who.peers)}.`
@@ -62,6 +86,7 @@ export function buildHandbook(e: Employee, project: Project, who: Neighbours, al
     `- ${rights}`,
     `- Shared notes for this project: ${sharedNotesPath(project)}. Read them before your first task.`,
     ...knowledge(e, project, who),
+    ...(e.tier === 'orchestrator' ? categoriesFor(seat.map ?? [], seat.loose ?? []) : []),
     ...(config.houseRules.length + config.extraRules.length ? ['', 'House rules', ...[...config.houseRules, ...config.extraRules].map((r) => `- ${r}`)] : []),
     ...(project.brief ? ['', `Project brief: ${project.brief}`] : []),
   ];

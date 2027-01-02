@@ -17,14 +17,15 @@ import { emptyUsage } from './adapters/adapter.ts';
 import type { Adapter, SelfTest, TurnRequest, TurnResult } from './adapters/adapter.ts';
 import { ALWAYS_ASK, RULE_UNSAFE, TOOL_NAME, asksOwner, spellings } from './adapters/claude.ts';
 import { loadConfig, toolServerPath, usualHomes } from './config.ts';
-import { UNSEEN, buildHandbook, buildWakeUp, oneLine, screenSafe, sharedNotesPath } from './handbook.ts';
-import type { Neighbours, Target } from './handbook.ts';
+import { UNSEEN, buildHandbook, buildWakeUp, categoryLines, oneLine, screenSafe, sharedNotesPath } from './handbook.ts';
+import type { CategoryMap, Neighbours, Target } from './handbook.ts';
+import { CATEGORY_TEMPLATES } from './templates.ts';
 import { alive, claudeRecord, commandFile, remoteCommand, remoteDone, remotePid } from './remote.ts';
 import type { RemoteMode, RemoteSpec, RemoteState } from './remote.ts';
 import { POLICIES, Store, newId } from './store.ts';
 import { OFFICE, PERMISSIONS, USER, USER_NAME } from './types.ts';
 import type {
-  Approval, Config, Employee, EmployeeStatus, Guard, GuardKind, Item, Message, MessageKind, Permission, Profile, Project,
+  Approval, Category, Config, Employee, EmployeeStatus, Guard, GuardKind, Item, Message, MessageKind, Permission, Profile, Project,
   Proposal, Review, Run, Tier, Usage, Vendor, VendorState,
 } from './types.ts';
 
@@ -51,7 +52,10 @@ export interface EngineOptions {
 
 export interface NewProject {
   name: string; folder: string; extraFolders?: string[]; brief?: string; dailyCallBudget?: number; headcountCap?: number;
+  /** The category it is made in. Left out: none. */
+  categoryId?: string | null;
 }
+export interface NewCategory { name: string; purpose?: string; persona?: string }
 export interface NewEmployee {
   projectId: string; name: string; title: string; description?: string; vendor: Vendor; model?: string; effort?: string;
   managerId?: string | null; profile?: Profile; permission?: Permission; vaultWrite?: boolean; dailyCallBudget?: number;
@@ -78,6 +82,9 @@ const BATCH_BYTES = 256 * 1024;
 const BODY_BYTES = 200_000;
 /** How many sleeping chats whoever sorts is handed at a time: the note, the tool and the check all use the same ones. */
 const SORT_ROUND = 40;
+/** Categories are few: each is a line the orchestrator reads, and a persona is read by everyone in it. */
+const MAX_CATEGORIES = 20;
+const PERSONA_MAX = 2000;
 const DAY_MS = 86_400_000;
 /** How often whoever sorts sleeping chats is handed the list again, when some are still unsorted. */
 const SORT_ASK_DAYS = 7;
@@ -588,8 +595,11 @@ export class Engine extends EventEmitter {
     const extraFolders = [...new Set((p.extraFolders ?? []).map((d) => this.realFolder(d, 'A shared folder', true)))];
     for (const d of extraFolders) this.checkFolder(d, 'A shared folder');
     if (this.store.projects().some((x) => sameName(x.name, name))) throw new Error(`There is already a project called ${name}.`);
+    const categoryId = p.categoryId ?? null;
+    if (categoryId !== null && !this.store.category(categoryId)) throw new Error('No such category.');
+    for (const d of extraFolders) this.notAnothers(d, categoryId, name);
     const project: Project = {
-      id: newId('prj'), name, folder, extraFolders, brief: p.brief ?? '',
+      id: newId('prj'), name, folder, extraFolders, categoryId, brief: p.brief ?? '',
       dailyCallBudget: p.dailyCallBudget ?? 0, headcountCap: p.headcountCap ?? 0, status: 'active', concludedAt: null, createdAt: this.now(),
     };
     // The notes are written before the project exists, so a folder nobody can write in leaves nothing behind.
@@ -649,6 +659,7 @@ export class Engine extends EventEmitter {
       real = this.realFolder(folder, 'A shared folder', true);
       this.checkFolder(real, 'A shared folder');
       if (p.extraFolders.includes(real)) return p;
+      this.notAnothers(real, p.categoryId, p.name);
       this.fenceOrRefuse([p], real, 'share another folder');
       list = [...p.extraFolders, real];
     } else {
@@ -707,10 +718,14 @@ export class Engine extends EventEmitter {
       // Nowhere in the office's own folder: that is where the teams made in the window work, every one of them.
       if (within(real, this.home)) throw new Error(`The vault cannot be inside the office's data folder: ${real}`);
       if (was.length === 1 && was[0] === real) throw new Error(`${real} is the vault already.`);
+      const owned = this.store.categories().find((c) => c.vault === real);
+      if (owned) throw new Error(`${real} is the notes folder of the category ${owned.name}. Take it off the category first.`);
     }
     const gone = was.filter((d) => d !== real);
     const reads = (p: Project) => p.extraFolders.some((d) => was.includes(d));
-    const projects = this.store.projects().filter((p) => p.status === 'active' && (p.id === own.id || (was.length ? reads(p) : p.extraFolders.length === 0)));
+    // A project whose category has notes of its own reads those in the vault's place: a first vault is not handed to it.
+    const apart = (p: Project) => !!this.categoryOf(p)?.vault;
+    const projects = this.store.projects().filter((p) => p.status === 'active' && (p.id === own.id || (was.length ? reads(p) : p.extraFolders.length === 0 && !apart(p))));
     // A project that concluded while it read the old vault loses it: reopened, it must not still read a folder the
     // owner has stopped sharing. It is not given the new one. Nobody works there now, so the owner's yes, which
     // names who reads and who writes, cannot cover whoever comes back with it.
@@ -750,6 +765,262 @@ export class Engine extends EventEmitter {
       this.emitEvent({ type: 'project', project: this.store.project(p.id) });
     }
     return { folder: plan.folder, projects: plan.projects.map((p) => p.name) };
+  }
+
+  // ------------------------------------------------------------------ categories: the kinds of work
+
+  categories(): Category[] { return this.store.categories(); }
+  private categoryOf(p: Project): Category | null { return p.categoryId ? this.store.category(p.categoryId) ?? null : null; }
+
+  /** A category's own notes are for its projects: the folder is not shared with a project that sits anywhere else. */
+  private notAnothers(folder: string, categoryId: string | null, project: string) {
+    const owner = this.store.categories().find((c) => c.vault === folder && c.id !== categoryId);
+    if (owner) throw new Error(`${folder} is the notes folder of the category ${owner.name}, which only its own projects read. Put ${project} in ${owner.name}, or take the folder off the category.`);
+  }
+
+  /** The vault of the whole office: what the orchestrator's own project shares. */
+  private officeVault(): string[] {
+    const chief = this.store.active().find((e) => e.tier === 'orchestrator');
+    return chief ? this.store.project(chief.projectId)?.extraFolders ?? [] : [];
+  }
+
+  /** For the orchestrator's handbook: each category with the managers whose projects sit there, and those in none. */
+  private categoryMap(): { map: CategoryMap[]; loose: string[] } {
+    const all = this.store.categories();
+    if (!all.length) return { map: [], loose: [] };
+    const managers = this.store.active().filter((x) => x.tier === 'manager');
+    const under = (id: string | null) => managers.filter((m) => (this.store.project(m.projectId)?.categoryId ?? null) === id).map((m) => m.name);
+    return { map: all.map((c) => ({ name: c.name, purpose: c.purpose, managers: under(c.id) })), loose: under(null) };
+  }
+
+  private categoryName(v: unknown, except?: string): string {
+    const name = typeof v === 'string' ? oneLine(v, 40).normalize('NFC') : '';
+    if (!name) throw new Error('A category needs a name.');
+    if (this.store.categories().some((c) => c.id !== except && sameName(c.name, name))) throw new Error(`There is already a category called ${name}.`);
+    return name;
+  }
+  private personaText(v: unknown): string {
+    const text = screenSafe(typeof v === 'string' ? v : '').trim();
+    if (Array.from(text).length > PERSONA_MAX) throw new Error(`A persona is at most ${PERSONA_MAX} characters: everyone in the category carries it in every conversation.`);
+    return text;
+  }
+
+  /** A new category, last in the order. Nothing is in it yet. */
+  addCategory(n: NewCategory): Category {
+    return this.store.tx(() => {
+      const all = this.store.categories();
+      if (all.length >= MAX_CATEGORIES) throw new Error(`An office has at most ${MAX_CATEGORIES} categories.`);
+      const c: Category = {
+        id: newId('cat'), name: this.categoryName(n.name), purpose: oneLine(typeof n.purpose === 'string' ? n.purpose : '', 200),
+        persona: this.personaText(n.persona), position: all.length, vault: null, createdAt: this.now(),
+      };
+      this.store.insert('categories', c);
+      this.emitEvent({ type: 'category', category: c });
+      return c;
+    });
+  }
+
+  /** A category's name, purpose and persona. Only what is named changes. */
+  updateCategory(id: string, patch: { name?: string; purpose?: string; persona?: string }): Category {
+    const c = this.need(this.store.category(id), 'category');
+    const next: Partial<Category> = {};
+    if (patch.name !== undefined) { const name = this.categoryName(patch.name, id); if (name !== c.name) next.name = name; }
+    if (patch.purpose !== undefined) { const purpose = oneLine(typeof patch.purpose === 'string' ? patch.purpose : '', 200); if (purpose !== c.purpose) next.purpose = purpose; }
+    if (patch.persona !== undefined) { const persona = this.personaText(patch.persona); if (persona !== c.persona) next.persona = persona; }
+    if (!Object.keys(next).length) return c;
+    this.store.update('categories', id, next);
+    const now = this.store.category(id)!;
+    for (const p of this.store.projects()) if (p.categoryId === id && p.status === 'active') this.tellCategory(p, now);
+    this.emitEvent({ type: 'category', category: now });
+    return now;
+  }
+
+  /**
+   * Claude is handed the handbook with every turn, so what it says about the category is always current. A Codex
+   * conversation has the handbook from its first turn only: one that is running is sent the change.
+   */
+  private tellCategory(p: Project, c: Category | null) {
+    const text = c ? `Office update: ${categoryLines(c).join(' ')}`
+      : 'Office update: this project is no longer in a category. What you were told about how work is done in one no longer applies.';
+    for (const e of this.store.employees(p.id)) if (e.vendor === 'codex') this.tellIfInSession(e.id, text);
+  }
+
+  /** The owner's order, first = home. Every category is named once. */
+  orderCategories(ids: string[]): Category[] {
+    const all = this.store.categories();
+    if (!Array.isArray(ids) || ids.length !== all.length || new Set(ids).size !== ids.length || ids.some((id) => !all.some((c) => c.id === id))) {
+      throw new Error('Name every category once, in the order you want.');
+    }
+    this.store.tx(() => ids.forEach((id, i) => this.store.update('categories', id, { position: i })));
+    this.emitEvent({ type: 'category', category: null });
+    return this.store.categories();
+  }
+
+  /** A ready-made set of categories, for an office that has none. */
+  applyCategoryTemplate(key: string): Category[] {
+    const t = Object.hasOwn(CATEGORY_TEMPLATES, key) ? CATEGORY_TEMPLATES[key] : undefined;
+    if (!t) throw new Error('There is no such template.');
+    if (this.store.categories().length) throw new Error('There are categories already. A template is for an office that has none.');
+    return this.store.tx(() => t.categories.map((c) => this.addCategory(c)));
+  }
+
+  /**
+   * Which notes folders a project stops and starts reading when it sits under `to` and no longer under `from`. A
+   * category with notes of its own is read in the office vault's place; one without reads the office vault.
+   */
+  private vaultSwap(p: Project, from: Category | null, to: Category | null): { gains: string[]; loses: string[] } {
+    if ((from?.vault ?? null) === (to?.vault ?? null)) return { gains: [], loses: [] };
+    const office = this.officeVault();
+    const was = from?.vault ? [from.vault] : office;
+    const next = to?.vault ? [to.vault] : office;
+    // A project that does not read the vault of where it is (it was made without one) reads none where it goes.
+    if (was.length && !was.some((d) => p.extraFolders.includes(d))) return { gains: [], loses: [] };
+    return { gains: next.filter((d) => !p.extraFolders.includes(d)), loses: was.filter((d) => p.extraFolders.includes(d) && !next.includes(d)) };
+  }
+
+  /** Who could change files in folders a project is about to be given: by the vault right, and, apart, by working bypassed. */
+  private whoWrites(staff: Employee[]): { writers: Employee[]; free: Employee[] } {
+    const writers = staff.filter((e) => e.vaultWrite && e.permission !== 'read_only');
+    return { writers, free: staff.filter((e) => e.permission === 'bypass' && !writers.includes(e)) };
+  }
+
+  /** What putting a project in a category (or in none) would change, for the question the owner is asked first. */
+  movePlan(projectId: string, categoryId: string | null) {
+    const project = this.need(this.store.project(projectId), 'project');
+    const to = categoryId === null ? null : this.need(this.store.category(categoryId), 'category');
+    const from = this.categoryOf(project);
+    if (to && this.store.employees(project.id).some((e) => e.tier === 'orchestrator')) throw new Error(`${project.name} is where the orchestrator sits; it stays above the categories.`);
+    if (project.status === 'concluded') throw new Error(`${project.name} has concluded. Reopen it first.`);
+    const { gains, loses } = (from?.id ?? null) === (to?.id ?? null) ? { gains: [], loses: [] } : this.vaultSwap(project, from, to);
+    for (const d of gains) this.fenceOrRefuse([project], d, 'move the project somewhere else');
+    return { project, from, to, gains, loses, ...this.whoWrites(gains.length ? this.store.employees(project.id) : []) };
+  }
+
+  /** Put a project in a category, or in none. Turns that are running keep what they started with. */
+  moveProject(projectId: string, categoryId: string | null): Project {
+    const plan = this.movePlan(projectId, categoryId);
+    const p = plan.project;
+    if ((plan.from?.id ?? null) === (plan.to?.id ?? null)) return p;
+    return this.reseat([p.id], () => {
+      this.store.update('projects', p.id, { categoryId: plan.to?.id ?? null, extraFolders: [...plan.gains, ...p.extraFolders.filter((d) => !plan.loses.includes(d))] });
+      this.tellReads(p, plan.gains, plan.loses);
+      this.tellCategory(p, plan.to);
+      return this.store.project(p.id)!;
+    });
+  }
+
+  /** What removing a category would change. Its projects stay, in no category. */
+  removePlan(id: string) {
+    const category = this.need(this.store.category(id), 'category');
+    const mine = this.store.projects().filter((p) => p.categoryId === id);
+    const swaps = mine.filter((p) => p.status === 'active').map((project) => ({ project, ...this.vaultSwap(project, category, null) }));
+    for (const s of swaps) for (const d of s.gains) this.fenceOrRefuse([s.project], d, 'move that project out of the category first');
+    return {
+      category, swaps, projects: swaps.map((s) => s.project), later: mine.filter((p) => p.status === 'concluded'),
+      gains: [...new Set(swaps.flatMap((s) => s.gains))], loses: [...new Set(swaps.flatMap((s) => s.loses))],
+      ...this.whoWrites(swaps.filter((s) => s.gains.length).flatMap((s) => this.store.employees(s.project.id))),
+    };
+  }
+
+  removeCategory(id: string): { name: string; projects: string[] } {
+    const plan = this.removePlan(id);
+    return this.reseat(plan.projects.map((p) => p.id), () => {
+      for (const s of plan.swaps) {
+        this.store.update('projects', s.project.id, { categoryId: null, extraFolders: [...s.gains, ...s.project.extraFolders.filter((d) => !s.loses.includes(d))] });
+        this.tellReads(s.project, s.gains, s.loses);
+        this.tellCategory(s.project, null);
+      }
+      // A concluded project keeps no folder that was the category's own and is handed no other: nobody works there
+      // now, so the owner's yes cannot cover whoever comes back with it.
+      for (const p of plan.later) this.store.update('projects', p.id, { categoryId: null, extraFolders: p.extraFolders.filter((d) => d !== plan.category.vault) });
+      this.store.removeCategory(id);
+      this.store.categories().forEach((c, i) => { if (c.position !== i) this.store.update('categories', c.id, { position: i }); });
+      return { name: plan.category.name, projects: plan.projects.map((p) => p.name) };
+    });
+  }
+
+  /**
+   * What giving a category a notes folder of its own (or taking it away, null) would change. Its projects read that
+   * folder in the office vault's place, and no project outside the category is given it.
+   */
+  categoryVaultPlan(categoryId: string, folder: string | null) {
+    const category = this.need(this.store.category(categoryId), 'category');
+    const office = this.officeVault();
+    let real: string | null = null;
+    if (folder === null) {
+      if (!category.vault) throw new Error(`${category.name} has no notes folder of its own.`);
+    } else {
+      real = this.realFolder(folder, 'The notes folder', true);
+      this.checkFolder(real, 'The notes folder');
+      if (within(real, this.home)) throw new Error(`The notes folder cannot be inside the office's data folder: ${real}`);
+      if (category.vault === real) throw new Error(`${real} is the notes folder of ${category.name} already.`);
+      if (office.includes(real)) throw new Error(`${real} is the office vault: ${category.name} reads it already, like every category with no notes folder of its own.`);
+      const other = this.store.categories().find((c) => c.id !== category.id && c.vault === real);
+      if (other) throw new Error(`${real} is the notes folder of ${other.name}. A folder is one category's own.`);
+    }
+    const was = category.vault ? [category.vault] : office;
+    const next = real ? [real] : office;
+    const mine = this.store.projects().filter((p) => p.categoryId === category.id);
+    // As with a move: a project that does not read the vault of where it is reads none after the change either.
+    const projects = mine.filter((p) => p.status === 'active' && (!was.length || was.some((d) => p.extraFolders.includes(d))));
+    const later = mine.filter((p) => p.status === 'concluded' && was.some((d) => p.extraFolders.includes(d)));
+    for (const d of next) this.fenceOrRefuse(projects, d, real ? 'choose another folder' : 'keep the notes folder');
+    const target = real;
+    const hits = (dir: string | null) => dir !== null && target !== null && (within(dir, target) || within(target, dir));
+    const overlap = projects.filter((p) => hits(p.folder) || this.store.employees(p.id).some((e) => hits(e.cwd)));
+    // Not private to the category if it lies inside a folder someone outside it reads: said, not refused.
+    const inside = (dir: string | null) => dir !== null && target !== null && within(target, dir);
+    const seenBy = this.store.projects().filter((p) => p.status === 'active' && p.categoryId !== category.id
+      && (inside(p.folder) || p.extraFolders.some(inside) || this.store.employees(p.id).some((e) => inside(e.cwd))));
+    return { category, folder: real, was, next, projects, later, overlap, seenBy, ...this.whoWrites(projects.flatMap((p) => this.store.employees(p.id))) };
+  }
+
+  /** Give a category its own notes folder, or take it away (null). Turns that are running keep what they started with. */
+  setCategoryVault(categoryId: string, folder: string | null): { folder: string | null; projects: string[] } {
+    const plan = this.categoryVaultPlan(categoryId, folder);
+    const kept = (p: Project) => p.extraFolders.filter((d) => !plan.was.includes(d) && !plan.next.includes(d));
+    this.store.tx(() => {
+      this.store.update('categories', plan.category.id, { vault: plan.folder });
+      for (const p of plan.projects) {
+        this.store.update('projects', p.id, { extraFolders: [...plan.next, ...kept(p)] });
+        this.tellReads(p, plan.next.filter((d) => !p.extraFolders.includes(d)), plan.was.filter((d) => p.extraFolders.includes(d) && !plan.next.includes(d)));
+      }
+      for (const p of plan.later) this.store.update('projects', p.id, { extraFolders: kept(p) });
+    });
+    for (const p of plan.projects) this.emitEvent({ type: 'project', project: this.store.project(p.id) });
+    this.emitEvent({ type: 'category', category: this.store.category(plan.category.id) });
+    return { folder: plan.folder, projects: plan.projects.map((p) => p.name) };
+  }
+
+  /** Everyone on a project who is in a conversation is told which folders it reads now, as with any shared folder. */
+  private tellReads(p: Project, gains: string[], loses: string[]) {
+    if (!gains.length && !loses.length) return;
+    for (const e of this.store.employees(p.id)) {
+      const now = gains.length ? `this project may now read ${gains.join(', ')} (${e.vaultWrite ? 'you may edit there' : 'read only for you'}).` : '';
+      const old = loses.length ? `${loses.join(', ')} is no longer shared with this project. Do not use it.` : '';
+      this.tellIfInSession(e.id, `Office update: ${[now, old].filter(Boolean).join(' ')}`);
+    }
+  }
+
+  /**
+   * A change to which project sits where: all of it or none. Managers are peers inside one category, so whoever may
+   * write to different people afterwards is told.
+   */
+  private reseat<T>(moved: string[], change: () => T): T {
+    return this.store.tx(() => {
+      const list = (e: Employee) => this.allowedFor(e).map((a) => a.name).join(', ');
+      const before = new Map(this.store.active().filter((e) => e.sessionId).map((e) => [e.id, list(e)]));
+      const out = change();
+      for (const [id, was] of before) {
+        const e = this.store.employee(id);
+        if (!e || e.status === 'archived') continue;
+        const now = list(e);
+        if (now !== was) this.officeNote(id, `Office update: the owner changed which project sits in which category. You may message only: ${now || 'nobody'}.`);
+      }
+      for (const id of moved) this.emitEvent({ type: 'project', project: this.store.project(id) });
+      this.emitEvent({ type: 'category', category: null });
+      return out;
+    });
   }
 
   /**
@@ -808,6 +1079,8 @@ export class Engine extends EventEmitter {
     if (tier === 'orchestrator') {
       if (chief) throw new Error(`The company already has an orchestrator: ${chief.name}.`);
       if (managerId) throw new Error('The orchestrator reports to the owner.');
+      const sits = this.categoryOf(project);
+      if (sits) throw new Error(`The orchestrator sits above the categories, and ${project.name} is in ${sits.name}. Seat it in a project that is in none.`);
     } else if (tier === 'manager') {
       const other = everyone.find((x) => x.tier === 'manager' && x.projectId === project.id);
       if (other) throw new Error(`${project.name} already has a manager: ${other.name}.`);
@@ -1380,10 +1653,15 @@ export class Engine extends EventEmitter {
   private neighbours(e: Employee): Neighbours {
     const boss = e.managerId ? this.store.employee(e.managerId) : undefined;
     const manager = boss && boss.status !== 'archived' ? boss : null;
+    // Across projects, peers are those in the same category (or, like them, in none): what crosses from one kind of
+    // work to another goes through whoever sits above both.
+    const category = (x: Employee) => this.store.project(x.projectId)?.categoryId ?? null;
+    const mine = category(e);
     return {
       manager,
       reports: this.store.reports(e.id),
-      peers: (manager ? this.store.reports(manager.id) : this.store.employees(e.projectId).filter((x) => !x.managerId)).filter((x) => x.id !== e.id),
+      peers: (manager ? this.store.reports(manager.id) : this.store.employees(e.projectId).filter((x) => !x.managerId))
+        .filter((x) => x.id !== e.id && (x.projectId === e.projectId || category(x) === mine)),
       lines: e.directLines.map((id) => this.store.employee(id)).filter((x): x is Employee => !!x && x.status !== 'archived'),
     };
   }
@@ -1973,7 +2251,8 @@ export class Engine extends EventEmitter {
     const cwd = e.cwd ?? project.folder;
     const team = cwd === project.folder ? [] : [project.folder];
     return {
-      employee: e, handbook: buildHandbook(e, project, who, allowed.map((a) => a.name), this.config), cwd,
+      employee: e, cwd,
+      handbook: buildHandbook(e, project, who, allowed.map((a) => a.name), this.config, { category: this.categoryOf(project), ...(e.tier === 'orchestrator' ? this.categoryMap() : {}) }),
       addDirs: [...team, ...project.extraFolders], writableDirs: [...team, ...(e.vaultWrite ? project.extraFolders : [])],
       toolServerPath: this.toolServer, claudeSettings: this.config.claudeSettings,
       protect: [...this.protect, ...this.protectSealed, ...(e.officeCode ? [] : this.protectCode)],
@@ -2334,6 +2613,7 @@ export class Engine extends EventEmitter {
     return {
       stopped: this.stopped(),
       vendors: (['claude', 'codex'] as Vendor[]).map((v) => ({ ...this.store.vendorState(v), callsToday: this.store.callsSince(since, { vendor: v }) })),
+      categories: this.store.categories(),
       projects: this.store.projects().map((p) => ({
         ...p,
         employees: this.store.employees(p.id).map((e) => {

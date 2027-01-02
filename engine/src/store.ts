@@ -5,7 +5,7 @@ import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import type {
-  Approval, Employee, Guard, Item, Message, MessageState, Project, Proposal, Review, Run, Vendor, VendorState,
+  Approval, Category, Employee, Guard, Item, Message, MessageState, Project, Proposal, Review, Run, Vendor, VendorState,
 } from './types.ts';
 
 const SCHEMA = `
@@ -13,7 +13,10 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, folder TEXT NOT NULL, extra_folders TEXT NOT NULL,
   brief TEXT NOT NULL, daily_call_budget INTEGER NOT NULL, headcount_cap INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'active',
-  concluded_at INTEGER, created_at INTEGER NOT NULL);
+  concluded_at INTEGER, category_id TEXT, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS categories (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, purpose TEXT NOT NULL, persona TEXT NOT NULL, position INTEGER NOT NULL,
+  vault TEXT, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS employees (
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL,
   vendor TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL, manager_id TEXT, profile TEXT NOT NULL,
@@ -123,6 +126,7 @@ export class Store {
     // Columns added after the first release: an older database gains them on open.
     this.ensureColumn('projects', 'status', "TEXT NOT NULL DEFAULT 'active'");
     this.ensureColumn('projects', 'concluded_at', 'INTEGER');
+    this.ensureColumn('projects', 'category_id', 'TEXT');
     this.ensureColumn('employees', 'tier', "TEXT NOT NULL DEFAULT 'worker'");
     this.ensureColumn('employees', 'cwd', 'TEXT');
     this.ensureColumn('employees', 'fork_from', 'TEXT');
@@ -192,6 +196,10 @@ export class Store {
   project(id: string) { return this.row<Project>('SELECT * FROM projects WHERE id = ?', id); }
   projects() { return this.rows<Project>('SELECT * FROM projects ORDER BY created_at'); }
   removeProject(id: string) { this.run('DELETE FROM projects WHERE id = ?', id); }
+  /** The categories, in the owner's order. */
+  categories() { return this.rows<Category>('SELECT * FROM categories ORDER BY position, created_at, rowid'); }
+  category(id: string) { return this.row<Category>('SELECT * FROM categories WHERE id = ?', id); }
+  removeCategory(id: string) { this.run('DELETE FROM categories WHERE id = ?', id); }
   employee(id: string) { return this.row<Employee>('SELECT * FROM employees WHERE id = ?', id); }
   employees(projectId?: string) {
     return projectId

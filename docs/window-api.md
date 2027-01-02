@@ -111,8 +111,9 @@ office writes itself has `fromId: 'office'` and the name `'the office (automatic
 
 ## 3. `call` methods
 
-All 36 names in `PAGE_MAY`. Nothing else in host.ts is reachable from the page (`itemRef`, `projectFolder`,
-`remoteStart`, `packTo`, `packInfo`, `unpackFrom` and `close` are for the main process only).
+All 40 names in `PAGE_MAY`. Nothing else in host.ts is reachable from the page (`itemRef`, `projectFolder`,
+`remoteStart`, `packTo`, `packInfo`, `unpackFrom`, `vaultPlan`, `vaultSet`, `movePlan`, `moveSet`, `categoryRemovePlan`,
+`categoryRemove`, `categoryVaultPlan`, `categoryVaultSet` and `close` are for the main process only).
 
 ### 3.1 Reading
 
@@ -124,7 +125,9 @@ All 36 names in `PAGE_MAY`. Nothing else in host.ts is reachable from the page (
   vendors: [ { vendor, state, detail, until, version, planUse, planResetsAt, checkedAt, callsToday, dailyCap } ],
   totals: { working, waiting, unread, blocked, cut, callsToday, archived,
             asleep, sortable },     sleeping chats; those asleep long enough to be sorted (see `sortNow`)
+  categories: Category[],    in the owner's order; empty until one is made (section 3.6)
   projects: [ { id, name, folder, brief, shared: string[],
+                categoryId,         the category it sits in, or null for none
                 archived,           how many of its people are in the archive (their rows are in `archivePage`, by `projectId`)
                 employees: EmployeeRow[] } ] }
 ```
@@ -140,7 +143,7 @@ All 36 names in `PAGE_MAY`. Nothing else in host.ts is reachable from the page (
 | Field | Meaning |
 |---|---|
 | `employee` | Employee row. |
-| `project` | `{ id, name, folder, brief, shared }` or null. |
+| `project` | `{ id, name, folder, brief, shared, categoryId }` or null. |
 | `chain` | `[{ id, name, title }]` from the top of its reporting line down to itself (at most 12). |
 | `entries` | The chat, oldest first; see below. Its last 200 messages and last 200 turns; there is no paging. |
 | `below` | Ids of its direct reports. |
@@ -273,8 +276,9 @@ only when the project has no manager; the hire is then the project's manager.
 `newProject` spec: `name` is required (at most 80, kept as one line of 60; refused with `There is already a project
 called ...`, concluded ones included). Optional: `folder` (absolute, or starting `~/`; empty = a new folder under
 `<home>/teams/`), `createFolder`, `brief` (at most 4000), `manager` (its name; empty = made from the project name, ending
-`-pm`), `vendor` (default `claude`), `model`, `effort`, `permission` (for the manager) and `shareVault` (anything but
-`false` gives the project the folders in `settings().vault` to read). A `folder` that does not exist is refused with
+`-pm`), `vendor` (default `claude`), `model`, `effort`, `permission` (for the manager), `categoryId` (the category it is
+made in; left out or `null` = none; refused with `No such category.`) and `shareVault` (anything but `false` gives the
+project its vault to read: its category's own folder when the category has one, else the folders in `settings().vault`). A `folder` that does not exist is refused with
 `That folder is not there yet: <folder>` unless `createFolder: true`; the current window matches the start of that
 sentence to offer a second press. Also refused: a folder whose parent is missing, one another project works in, one
 that cannot be written to, the office's own folders, and a manager name that is taken or not allowed.
@@ -295,7 +299,8 @@ that cannot be written to, the office's own folders, and a manager name that is 
   ranges:    { maxConcurrent: [1, 8], vendorDailyCalls: [0, 100000], turnMinutes: [5, 1440], quietMinutes: [0, 720], vaultRoundDays: [0, 365],
                sleepAfterDays: [0, 3650], sortAfterDays: [0, 3650], keepRawDays: [0, 3650] },
   templates: [ { key, title, job, model, permission, vaultWrite } ],     ready-made jobs; model and permission can be null
-  projects:  [ { id, name } ],                    active projects
+  projects:  [ { id, name, categoryId } ],        active projects
+  categoryTemplates: [ { key, name, about, categories: [ { name, purpose, persona } ] } ],     ready-made sets (section 3.6)
   hasOrchestrator, orchestrator,                  boolean; { id, name } or null
   vault: string[],                                folders a new project is given to read: what the orchestrator's project shares.
                                                   Chosen with `desk('chooseVault')`, never by a call
@@ -324,6 +329,51 @@ not valid JSON. Takes effect from the next turn.
 `'signed_out'`, `'limited'`, `'broken'` or `'missing'`; `plan` is `{ utilization, resetsAt, status }`. It sends each
 program one small real message, which counts against that plan, and updates `status().vendors`.
 
+### 3.6 Categories
+
+A category groups projects by the kind of work: a name, a purpose, a persona and a place in the owner's order. A
+project sits in one category or in none. A new office has no categories, and nothing here applies until one is made.
+
+**Category** (in `status().categories[]`, in order):
+
+```
+{ id, name, purpose, persona,
+  position, home,               0-based place in the order; `home` is true for the first (where the window opens)
+  vault,                        its own folder of notes, or null: its projects then read the office vault
+  projects: string[],           ids of its active projects
+  employees, working,           people in those projects (archived left out); how many are in a turn now
+  callsToday,                   turns today in its projects
+  tokensToday: { in, cached, out } }     summed as in `chat().stats`
+```
+
+`name`: one line of at most 40, unique whatever the capitals. `purpose`: one line of at most 200, a short label
+(`Work`). `persona`: at most 2000 characters, how work is done there; line breaks are kept. At most 20 categories.
+
+What a category does:
+
+- **Persona.** Everyone in its projects is told the category's name, purpose and persona in their handbook. Claude
+  reads the handbook on every turn, so a change holds from the next turn; a Codex conversation that is already running
+  is sent the change as office mail. The orchestrator is told which managers sit in which category.
+- **Mail.** Project managers are each other's peers inside one category only (those in no category, among themselves).
+  Across categories mail goes through the orchestrator, or over a direct line the owner sets. Employees whose list of
+  people to write to changes are told.
+- **Vault.** A category may have a notes folder of its own (`vault`). Its projects read that folder in place of the
+  office vault, and no project outside it is given the folder. This is what is given and told, not a lock: an employee
+  with permissions bypassed can reach any folder on the Mac through a command.
+- The project the orchestrator sits in stays in no category. A project made with `shareVault: false` reads no vault,
+  wherever it is moved.
+
+| Method | Arguments | Returns | Notes and refusals |
+|---|---|---|---|
+| `addCategory` | `{ name, purpose?, persona? }` | `{ id, name, purpose, persona, position, vault }` | Added last. Refuses `A category needs a name.`, `There is already a category called <name>.`, `A persona is at most 2000 characters ...`, `An office has at most 20 categories.` |
+| `setCategory` | `categoryId`, `{ name?, purpose?, persona? }` | the same shape | Only what is named changes. Same refusals, and `No such category.` |
+| `orderCategories` | `ids: string[]` | the ids, in the new order | Every category once; the first becomes home. Refuses `Name every category once, in the order you want.` |
+| `categoryTemplate` | `key` | the categories made, same shape | Makes a ready-made set (`settings().categoryTemplates`) in an office that has none. Refuses `There is no such template.` and `There are categories already. A template is for an office that has none.` The one set today is `magi`: Melchior (Work, home), Balthasar (Passion projects and R&D), Casper (Everyday life). |
+
+Moving a project, removing a category and giving a category a vault change what employees read, so they are `desk`
+actions (section 4): `moveProject`, `removeCategory`, `chooseCategoryVault`, `dropCategoryVault`. Every change to a
+category arrives as `changed` with `what: 'category'`; a moved project also as `what: 'project'`.
+
 ## 4. `desk` actions
 
 All 17 keys of `DESK`. "Person" = in `NEEDS_A_PERSON`: refused in a driven test run, because it opens a system
@@ -342,6 +392,10 @@ dialog, the Finder, Terminal or another app (`setLoginItem` opens nothing but is
 | `pickFolder` | none | a path or `null` | yes | Folder dialog (a folder can be made in it). |
 | `chooseVault` | none | `{ folder, projects: string[] }` or `null` | yes | Needs an orchestrator. The app opens the folder dialog, then asks the owner to confirm the real path, who will read it and who may write there. The page passes no path and cannot answer either dialog. The box also names everyone on `bypass`, whose commands nothing holds back. The vault replaces the old one in every open project that read it (what else such a project shares stays); with none before, every open project that shares nothing gets it. A concluded project that read the old one loses it and is not given the new one. Refuses a folder inside the office's data folder, the folder that is the vault already, and a folder that overlaps where a Codex employee works under its sandbox without the vault right (that sandbox cannot close a folder inside the one it opens; the message names them). A concluded project named in the box keeps neither the old folder nor the new one. `null` when the owner backs out. Refuses a folder the office may not share (its own data or program, a folder above them). |
 | `dropVault` | none | `{ folder: null, projects: string[] }` or `null` | yes | Stops sharing the vault, after the owner confirms. Nothing in the folder is changed. Refuses `No vault is shared.` |
+| `moveProject` | `projectId`, `categoryId` or `null` | `{ project, category }` (names; `category` null for none) or `null` | when reads change | Puts a project in a category, or in none. When that changes which notes folder its employees read, the owner is asked first, with the folders, who may write there and who works bypassed; otherwise it is done at once. `null` when cancelled. Refuses `<project> is where the orchestrator sits; it stays above the categories.`, `<project> has concluded. Reopen it first.`, and a folder that would lie open to a Codex sandbox (see `chooseVault`). |
+| `removeCategory` | `categoryId` | `{ name, projects: string[] }` or `null` | yes | After the owner confirms. Its projects stay, in no category; where the category had its own vault they read the office vault in its place. Concluded projects lose the category's folder and are given none. |
+| `chooseCategoryVault` | `categoryId` | `{ folder, projects: string[] }` or `null` | yes | The folder dialog, then a confirmation that names the category's projects, what the folder replaces, who may write there, who works bypassed, and any project outside the category that can read the folder anyway (it lies inside one they read). Refuses the office vault itself, another category's vault, the office's data folder, and a folder a Codex sandbox could not be kept out of. |
+| `dropCategoryVault` | `categoryId` | `{ folder: null, projects: string[] }` or `null` | yes | After the owner confirms: the category's projects read the office vault again. Nothing in the folder is changed. Refuses `<name> has no notes folder of its own.` |
 | `revealItem` | `itemId` | `true` | yes | Shows the file in the Finder. Refuses `That file is not on disk any more.` |
 | `openItem` | `itemId` | `true` | yes | A link opens in the browser. A file is opened as a read-only copy in its usual app, only when `openable`. Refuses a missing, moved or too large file. |
 | `openFolder` | `projectId` | `true` | yes | Shows the project's folder in the Finder. |
@@ -381,7 +435,8 @@ No `live` event is sent once a turn's log has passed 400 entries. Values of `cha
 | `proposal` | the suggester | A suggestion to hire was made or answered. |
 | `item` | the employee | It showed something. |
 | `employee` | the employee, or none | Hired, changed, paused, resumed, archived, restored, unpacked, back from a terminal. |
-| `project` | none | A project was made, changed, concluded or reopened. |
+| `project` | none | A project was made, changed, moved to another category, concluded or reopened. |
+| `category` | none | A category was made, changed, reordered or removed, or its vault was. |
 | `office` | none | `stopAll` or `resumeAll`. Not the same as the event of type `office`. |
 | `config` | none | Settings were saved. |
 | `vendor` | none | A program's state changed (a self-test, a limit, a sign-in). |

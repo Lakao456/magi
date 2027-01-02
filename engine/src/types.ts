@@ -26,11 +26,28 @@ export const USER_NAME = 'owner';
 /** Mail written by code, never by a model. */
 export const OFFICE = 'office';
 
+/**
+ * A kind of work the owner sorts projects under: what it is for, and how work is done there. The first in the order
+ * is home. None exist until the owner makes one.
+ */
+export interface Category {
+  id: string;
+  name: string;             // one line, unique whatever the capitals
+  purpose: string;          // a short label: "Work"
+  persona: string;          // how work is done there; read by everyone in its projects
+  position: number;         // place in the owner's order, from 0
+  /** Its own folder of notes, read by its projects in place of the office vault. null = they read the office vault. */
+  vault: string | null;
+  createdAt: number;
+}
+
 export interface Project {
   id: string;
   name: string;
   folder: string;
   extraFolders: string[];
+  /** The category it sits in, or null for none. */
+  categoryId: string | null;
   brief: string;
   dailyCallBudget: number; // 0 = no cap
   headcountCap: number;    // how many employees a manager may add without asking; 0 = always ask

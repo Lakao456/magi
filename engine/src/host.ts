@@ -17,9 +17,9 @@ import { Engine, approvalText, sameName } from './engine.ts';
 import type { ChatEntry, OfficeEvent } from './engine.ts';
 import { oneLine, screenSafe } from './handbook.ts';
 import { describePack, packChat, unpackChat } from './pack.ts';
-import { TEMPLATES } from './templates.ts';
+import { CATEGORY_TEMPLATES, TEMPLATES } from './templates.ts';
 import { PERMISSIONS, USER, USER_NAME } from './types.ts';
-import type { Approval, Config, Employee, Guard, Item, Message, Permission, Proposal, Review, Run, Vendor } from './types.ts';
+import type { Approval, Category, Config, Employee, Guard, Item, Message, Permission, Proposal, Review, Run, Usage, Vendor } from './types.ts';
 
 /** A yes sooner than this after a request reached the window was not meant for it. The same number the terminal uses. */
 export const READ_MS = 2000;
@@ -95,6 +95,8 @@ const whole = (v: unknown, what: string, min: number, max: number): number => {
   if (!Number.isInteger(n) || n < min || n > max) throw new Error(`${what} must be a whole number from ${min} to ${max}.`);
   return n;
 };
+/** The owner said yes to one set of facts. If they are different now, the yes was to something else. */
+const CHANGED = 'That changed while you were deciding. Try again.';
 const hhmm = (t: number) => new Date(t).toTimeString().slice(0, 5);
 const RANGES = {
   maxConcurrent: [1, 8], vendorDailyCalls: [0, 100_000], turnMinutes: [5, 1440], quietMinutes: [0, 720], vaultRoundDays: [0, 365],
@@ -180,6 +182,28 @@ export class Host {
         // The path that was shown is the one that is shared: a folder swapped for a link in between is refused.
         if (this.vaultPlan(path).folder !== path) throw new Error('That folder changed while you were choosing. Choose it again.');
         return this.office.setVault(this.filePath(path));
+      },
+      // Categories: the kinds of work. What one is called and how work is done there is the page's to set.
+      addCategory: (spec) => this.categoryView(this.office.addCategory({ name: '', ...this.categorySpec(spec) })),
+      setCategory: (c, patch) => this.categoryView(this.office.updateCategory(id(c), this.categorySpec(patch))),
+      orderCategories: (ids) => this.office.orderCategories(Array.isArray(ids) ? ids.map((x) => id(x)) : []).map((c) => c.id),
+      categoryTemplate: (key) => this.office.applyCategoryTemplate(str(key, 'name', 40)).map((c) => this.categoryView(c)),
+      // For the app's main process only: where a project sits, and a category's own notes folder, decide what
+      // employees read. The owner is asked in a box the page cannot drive, and says yes to what that box showed.
+      movePlan: (p, c) => this.movePlan(id(p), c === null ? null : id(c)),
+      moveSet: (p, c, check) => this.moveSet(id(p), c === null ? null : id(c), check),
+      categoryRemovePlan: (c) => this.removePlan(id(c)),
+      categoryRemove: (c, check) => {
+        if (this.removePlan(id(c)).check !== check) throw new Error(CHANGED);
+        return this.office.removeCategory(id(c));
+      },
+      categoryVaultPlan: (c, path) => this.categoryVaultPlan(id(c), path),
+      categoryVaultSet: (c, path, check) => {
+        const plan = this.categoryVaultPlan(id(c), path);
+        // The path that was shown is the one that is shared: a folder swapped for a link in between is refused.
+        if (path !== null && plan.folder !== path) throw new Error('That folder changed while you were choosing. Choose it again.');
+        if (plan.check !== check) throw new Error(CHANGED);
+        return this.office.setCategoryVault(id(c), path === null ? null : this.filePath(path));
       },
     };
   }
@@ -324,13 +348,57 @@ export class Host {
         asleep: employees.filter((e) => e.asleepAt !== null).length,
         sortable: this.office.sortable(this.now()).length,
       },
+      categories: this.categories(since, employees),
       projects: store.projects().filter((p) => p.status === 'active').map((p) => ({
-        id: p.id, name: p.name, folder: p.folder, brief: p.brief, shared: p.extraFolders,
+        id: p.id, name: p.name, folder: p.folder, brief: p.brief, shared: p.extraFolders, categoryId: p.categoryId ?? null,
         /** How many of its people are in the archive: let go by hand or in a tidy-up, and restorable. */
         archived: gone.filter((e) => e.projectId === p.id).length,
         employees: store.employees(p.id).filter((e) => e.status !== 'archived').map((e) => this.row(e, w, since)),
       })),
     };
+  }
+
+  /** The categories in the owner's order, each with what is in it and what it has used today. */
+  private categories(since: number, employees: Employee[]) {
+    const store = this.office.store;
+    const all = store.categories();
+    if (!all.length) return [];
+    const used = new Map<string, { calls: number; in: number; cached: number; out: number }>();
+    const rows = store.rows<{ categoryId: string; usage: Usage | null; errorKind: string | null }>(
+      `SELECT p.category_id AS category_id, r.usage AS usage, r.error_kind AS error_kind FROM runs r JOIN employees e ON e.id = r.employee_id
+       JOIN projects p ON p.id = e.project_id WHERE r.started_at >= ? AND r.counted = 1 AND p.category_id IS NOT NULL`, since);
+    for (const r of rows) {
+      const u = used.get(r.categoryId) ?? { calls: 0, in: 0, cached: 0, out: 0 };
+      // A turn that never began because the program is not on this machine asked nothing of anyone.
+      if (r.errorKind !== 'missing') u.calls++;
+      u.in += (r.usage?.inputTokens ?? 0) + (r.usage?.cacheWrite ?? 0);
+      u.cached += r.usage?.cacheRead ?? 0;
+      u.out += r.usage?.outputTokens ?? 0;
+      used.set(r.categoryId, u);
+    }
+    const projects = store.projects().filter((p) => p.status === 'active');
+    return all.map((c, i) => {
+      const mine = new Set(projects.filter((p) => p.categoryId === c.id).map((p) => p.id));
+      const staff = employees.filter((e) => mine.has(e.projectId));
+      const u = used.get(c.id);
+      return {
+        ...this.categoryView(c), position: i, home: i === 0, projects: [...mine],
+        employees: staff.length, working: staff.filter((e) => e.status === 'working').length,
+        callsToday: u?.calls ?? 0, tokensToday: { in: u?.in ?? 0, cached: u?.cached ?? 0, out: u?.out ?? 0 },
+      };
+    });
+  }
+  private categoryView(c: Category) { return { id: c.id, name: c.name, purpose: c.purpose, persona: c.persona, position: c.position, vault: c.vault }; }
+  private categorySpec(v: unknown): { name?: string; purpose?: string; persona?: string } {
+    const s = obj(v);
+    const out: { name?: string; purpose?: string; persona?: string } = {};
+    if (s.name !== undefined) out.name = str(s.name, 'category name', 200);
+    if (s.purpose !== undefined) out.purpose = typeof s.purpose === 'string' ? s.purpose.slice(0, 2000) : '';
+    if (s.persona !== undefined) {
+      if (typeof s.persona !== 'string' || s.persona.length > 20_000) throw new Error('The window sent a persona the office cannot use.');
+      out.persona = s.persona;
+    }
+    return out;
   }
 
   private approvalView(a: Approval) {
@@ -479,7 +547,7 @@ export class Host {
     const live = this.live.get(e.id);
     return {
       employee: this.row(e, w, since),
-      project: project ? { id: project.id, name: project.name, folder: project.folder, brief: project.brief, shared: project.extraFolders } : null,
+      project: project ? { id: project.id, name: project.name, folder: project.folder, brief: project.brief, shared: project.extraFolders, categoryId: project.categoryId ?? null } : null,
       chain,
       entries: this.moods(e, this.office.chat(id, 200)).map((en) => (en.type === 'turn' ? { ...en, sentTo: en.sentTo.map(you) }
         // A request that was answered: what was asked, in short, and what the owner said to it.
@@ -561,6 +629,34 @@ export class Host {
     const plan = this.office.vaultPlan(path === null ? null : this.filePath(path));
     const names = (list: Array<{ name: string }>) => list.map((x) => x.name);
     return { folder: plan.folder, was: plan.was, projects: names(plan.projects), later: names(plan.later), overlap: names(plan.overlap), writers: names(plan.writers), free: names(plan.free) };
+  }
+
+  /** What moving this project would do, in names, and `check`: the same facts as one string, which comes back with the owner's yes. */
+  private movePlan(projectId: string, categoryId: string | null) {
+    const plan = this.office.movePlan(projectId, categoryId);
+    const names = (list: Array<{ name: string }>) => list.map((x) => x.name);
+    const view = { project: plan.project.name, from: plan.from?.name ?? null, to: plan.to?.name ?? null, gains: plan.gains, loses: plan.loses, writers: names(plan.writers), free: names(plan.free) };
+    return { ...view, check: JSON.stringify(view) };
+  }
+  private moveSet(projectId: string, categoryId: string | null, check: unknown) {
+    if (this.movePlan(projectId, categoryId).check !== check) throw new Error(CHANGED);
+    const p = this.office.moveProject(projectId, categoryId);
+    return { project: p.name, category: p.categoryId ? this.office.store.category(p.categoryId)?.name ?? null : null };
+  }
+  private removePlan(categoryId: string) {
+    const plan = this.office.removePlan(categoryId);
+    const names = (list: Array<{ name: string }>) => list.map((x) => x.name);
+    const view = { name: plan.category.name, projects: names(plan.projects), later: names(plan.later), gains: plan.gains, loses: plan.loses, writers: names(plan.writers), free: names(plan.free) };
+    return { ...view, check: JSON.stringify(view) };
+  }
+  private categoryVaultPlan(categoryId: string, path: unknown) {
+    const plan = this.office.categoryVaultPlan(categoryId, path === null ? null : this.filePath(path));
+    const names = (list: Array<{ name: string }>) => list.map((x) => x.name);
+    const view = {
+      category: plan.category.name, folder: plan.folder, was: plan.was, next: plan.next, projects: names(plan.projects), later: names(plan.later),
+      overlap: names(plan.overlap), seenBy: names(plan.seenBy), writers: names(plan.writers), free: names(plan.free),
+    };
+    return { ...view, check: JSON.stringify(view) };
   }
 
   private filePath(v: unknown): string {
@@ -647,6 +743,8 @@ export class Host {
     const model = this.model(s.model);
     const effort = this.effort(s.effort);
     const permission = this.permission(s.permission, vendor);
+    const category = s.categoryId === undefined || s.categoryId === null || s.categoryId === '' ? null : store.category(str(s.categoryId, 'name', 80));
+    if (category === undefined) throw new Error('No such category.');
     let folder: string;
     /** A folder made here, for this project: taken away again if the project is not made after all. */
     let made: string | null = null;
@@ -671,10 +769,11 @@ export class Host {
     }
     const undo = () => { if (!made) return; try { rmSync(join(made, 'OFFICE.md'), { force: true }); rmdirSync(made); } catch { /* something else is in it by now: it stays */ } };
     // The shared folders (the vault) are the ones the orchestrator's own project has.
+    // A project made in a category that has notes of its own reads those in the vault's place.
     const chief = store.active().find((x) => x.tier === 'orchestrator');
-    const shared = s.shareVault === false || !chief ? [] : store.project(chief.projectId)?.extraFolders ?? [];
+    const shared = s.shareVault === false ? [] : category?.vault ? [category.vault] : chief ? store.project(chief.projectId)?.extraFolders ?? [] : [];
     let project;
-    try { project = this.office.createProject({ name, folder, extraFolders: shared, brief: typeof s.brief === 'string' ? s.brief.trim().slice(0, 4000) : '' }); }
+    try { project = this.office.createProject({ name, folder, extraFolders: shared, categoryId: category?.id ?? null, brief: typeof s.brief === 'string' ? s.brief.trim().slice(0, 4000) : '' }); }
     catch (err) { undo(); throw err; }
     const t = TEMPLATES.manager;
     // The line about the vault is only for a project that has one.
@@ -760,7 +859,9 @@ export class Host {
       /** Ready-made jobs for the hire form. The two that run things are not hired this way. */
       templates: Object.entries(TEMPLATES).filter(([k]) => k !== 'orchestrator' && k !== 'manager')
         .map(([key, t]) => ({ key, title: t.title, job: t.description, model: t.model ?? null, permission: t.permission ?? null, vaultWrite: t.vaultWrite === true })),
-      projects: store.projects().filter((p) => p.status === 'active').map((p) => ({ id: p.id, name: p.name })),
+      projects: store.projects().filter((p) => p.status === 'active').map((p) => ({ id: p.id, name: p.name, categoryId: p.categoryId ?? null })),
+      /** Ready-made sets of categories, with their text, for an office that has none. */
+      categoryTemplates: Object.entries(CATEGORY_TEMPLATES).map(([key, t]) => ({ key, name: t.name, about: t.about, categories: t.categories })),
       hasOrchestrator: store.active().some((e) => e.tier === 'orchestrator'),
       orchestrator: (() => { const c = store.active().find((e) => e.tier === 'orchestrator'); return c ? { id: c.id, name: c.name } : null; })(),
       /** The folders a new project is given to read: those of the orchestrator's own project. */
