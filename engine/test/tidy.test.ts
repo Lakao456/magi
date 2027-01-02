@@ -74,7 +74,7 @@ test('the orchestrator sorts sleeping chats: what the work will come back to sta
   b.office.send(chief.id, 'Anything I should know?');
   await b.office.idle();
   assert.match(seen[0].prompt, /Tidy-up: these 3 chats have been asleep/);
-  assert.match(seen[0].prompt, /"Test\/jai-house" · Set build, Jai house · last used 31 days ago/);
+  assert.match(seen[0].prompt, /\{"chat":"Test\/jai-house","title":"Set build, Jai house","job":"","lastUsedDaysAgo":31,"turns":0\}/);
   assert.deepEqual(JSON.parse(seen[0].toolEnv.OFFICE_SORT).sort(), ['Test/jai-house', 'Test/old-test', 'Test/unsure']);
 
   assert.equal(emp(b, jai.id).keep, true);
@@ -147,9 +147,15 @@ test('the owner has the last word: keep, sleep, wake, and "sort them now"', asyn
   assert.deepEqual([totals.asleep, totals.sortable], [2, 1], 'two asleep; only the one not kept is up for sorting');
 
   assert.deepEqual(host.call('sortNow', []), { asked: ['chief'], chats: 1 });
+  // The list holds titles and jobs the owner did not write, so it is never sent as the owner's own word.
+  const asked = b.office.store.queuedFor(chief.id).filter((m) => /sort_chats/.test(m.body));
+  assert.ok(asked.length > 0 && asked.every((m) => m.fromId === 'office'), 'the office\'s note, every time');
+  assert.equal(asked.at(-1)!.passive, false, 'and this one starts a turn');
   await b.office.idle();
   assert.equal(emp(b, scrap.id).status, 'archived');
   assert.equal(emp(b, bkc.id).status, 'idle', 'what the owner keeps is never let go, whoever names it');
+  assert.deepEqual((host.call('status', []) as { projects: Array<{ name: string; archived: number }> }).projects.map((p) => [p.name, p.archived]), [['Test', 1]],
+    'each project says how many of its people are in the archive');
 
   host.call('rest', [bkc.id, false]);
   assert.equal(emp(b, bkc.id).asleepAt, null);

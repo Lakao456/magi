@@ -328,8 +328,12 @@ const DESK = {
     const sure = await dialog.showMessageBox(win, {
       type: 'question', buttons: ['Share This Folder', 'Cancel'], defaultId: 1, cancelId: 1,
       message: `Let your employees read "${path.basename(plan.folder)}"?`,
-      detail: `${plan.folder}\n\nEveryone in ${names(plan.projects)} will be able to read everything in this folder, from their next turn. `
-        + (plan.writers.length ? `${names(plan.writers)} may also change files there.` : 'Nobody may change files there until you give an employee the vault right.')
+      detail: `${plan.folder}\n\nEveryone in ${names(plan.projects)} will be able to read everything in this folder, from their next turn.`
+        + (plan.later.length ? ` So will ${names(plan.later)}, if reopened.` : '')
+        + (plan.writers.length ? `\n\n${names(plan.writers)} may also change files there (the vault right).` : '')
+        // Said as it is: a bypassed employee's commands are not held back by anything the office sets.
+        + (plan.free.length ? `\n\n${names(plan.free)} ${plan.free.length === 1 ? 'works' : 'work'} with permissions bypassed: nothing stops a command of theirs from changing or deleting files there.` : '')
+        + (!plan.writers.length && !plan.free.length ? '\n\nNobody may change files there until you give an employee the vault right or bypassed permissions.' : '')
         + (plan.was.length ? `\n\nIt takes the place of ${plan.was.join(', ')}.` : ''),
     });
     if (sure.response !== 0) return null;
@@ -341,7 +345,8 @@ const DESK = {
     const sure = await dialog.showMessageBox(win, {
       type: 'question', buttons: ['Stop Sharing', 'Cancel'], defaultId: 1, cancelId: 1,
       message: 'Stop sharing the vault?',
-      detail: `${plan.was.join('\n')}\n\n${names(plan.projects)} will no longer read it, from their next turn. Nothing in the folder is changed.`,
+      detail: `${plan.was.join('\n')}\n\n${names([...plan.projects, ...plan.later])} will no longer read it, from their next turn. Nothing in the folder is changed.`
+        + '\n\nAn employee with permissions bypassed can still reach any folder on this Mac through a command: this takes the folder off what they are given and told about.',
     });
     if (sure.response !== 0) return null;
     return ask('vaultSet', [null]);

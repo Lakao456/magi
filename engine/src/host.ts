@@ -304,6 +304,7 @@ export class Host {
     const since = dayStart(this.now());
     const w = this.waiting();
     const employees = store.active();
+    const gone = store.archived();
     return {
       home: this.office.home,
       stopped: this.office.stopped(),
@@ -318,13 +319,15 @@ export class Host {
         /** Cut off when the office last closed: they wait for a Resume, nothing is wrong with them. */
         cut: employees.filter((e) => e.status === 'interrupted').length,
         callsToday: store.callsSince(since, {}),
-        archived: store.archived().length,
+        archived: gone.length,
         /** Chats out of the way, and how many of those have slept long enough for the orchestrator to sort. */
         asleep: employees.filter((e) => e.asleepAt !== null).length,
         sortable: this.office.sortable(this.now()).length,
       },
       projects: store.projects().filter((p) => p.status === 'active').map((p) => ({
         id: p.id, name: p.name, folder: p.folder, brief: p.brief, shared: p.extraFolders,
+        /** How many of its people are in the archive: let go by hand or in a tidy-up, and restorable. */
+        archived: gone.filter((e) => e.projectId === p.id).length,
         employees: store.employees(p.id).filter((e) => e.status !== 'archived').map((e) => this.row(e, w, since)),
       })),
     };
@@ -555,7 +558,8 @@ export class Host {
   /** What choosing this vault (or none) would do, in names: for the question the app asks before it is done. */
   private vaultPlan(path: unknown) {
     const plan = this.office.vaultPlan(path === null ? null : this.filePath(path));
-    return { folder: plan.folder, was: plan.was, projects: plan.projects.map((p) => p.name), writers: plan.writers.map((e) => e.name) };
+    const names = (list: Array<{ name: string }>) => list.map((x) => x.name);
+    return { folder: plan.folder, was: plan.was, projects: names(plan.projects), later: names(plan.later), writers: names(plan.writers), free: names(plan.free) };
   }
 
   private filePath(v: unknown): string {

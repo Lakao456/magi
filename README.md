@@ -227,8 +227,10 @@ project shares is offered to each new project made in the window.
 
 With an orchestrator, one vault for the whole office can also be chosen in the window (Settings > Company). It takes
 the place of the old one in every project that shared it; when there was none, every active project gets it. A project
-that shares a folder of its own, or was made without the vault, is left as it is. Turns that are running keep what
-they started with.
+that shares a folder of its own, or was made without the vault, is left as it is. A project that concluded while it
+shared the old vault follows the change too, so reopening it never brings back a folder you stopped sharing. Turns
+that are running keep what they started with. The box you confirm names who may write there, and, apart, everyone on
+`bypass`: their commands reach files anywhere, whatever is or is not shared.
 
 **Old chats tidy themselves.** Nothing is deleted, and everything below can be undone.
 

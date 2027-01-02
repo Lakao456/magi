@@ -25,6 +25,8 @@ test('the vault is chosen for the orchestrator\'s project and everyone who share
   const plan = b.office.vaultPlan(notes);
   assert.deepEqual(plan.projects.map((p) => p.name).sort(), ['Second', 'Test']);
   assert.deepEqual(plan.writers.map((e) => e.name).sort(), ['chief', 'pm'], 'the question names who may write there');
+  b.hire('runner', 'codex', chief, { permission: 'bypass' });
+  assert.deepEqual(b.office.vaultPlan(notes).free.map((e) => e.name), ['runner'], 'and, apart, who works with permissions bypassed: nothing holds their commands back');
   assert.deepEqual(shared(b, 'Test'), [], 'asking what it would do changes nothing');
   assert.deepEqual(b.office.setVault(notes).projects.sort(), ['Second', 'Test']);
   assert.deepEqual(shared(b, 'Test'), [notes]);
@@ -39,9 +41,13 @@ test('the vault is chosen for the orchestrator\'s project and everyone who share
   assert.deepEqual(b.office.store.project(out.id)!.extraFolders, []);
   assert.deepEqual(b.office.store.project(apart.id)!.extraFolders, [own]);
 
+  // A project that concluded while it shared the vault follows it: reopened, it does not still read the old folder.
+  const second = b.office.store.projects().find((p) => p.name === 'Second')!;
+  b.office.store.update('projects', second.id, { status: 'concluded', concludedAt: b.clock.t });
+  assert.deepEqual(b.office.vaultPlan(null).later.map((p) => p.name), ['Second'], 'the question names it');
   b.office.setVault(null);
   assert.deepEqual(shared(b, 'Test'), []);
-  assert.deepEqual(shared(b, 'Second'), []);
+  assert.deepEqual(shared(b, 'Second'), [], 'taken from the concluded project too');
   assert.deepEqual(b.office.store.project(apart.id)!.extraFolders, [own]);
   b.office.close();
 });

@@ -65,7 +65,7 @@ export interface VendorRow {
   vendor: Vendor; state: VendorState; detail: string | null; until: number | null; version: string | null;
   planUse: number | null; planResetsAt: number | null; checkedAt: number | null; callsToday: number; dailyCap: number;
 }
-export interface Project { id: string; name: string; folder: string; brief: string; shared: string[]; employees: Employee[] }
+export interface Project { id: string; name: string; folder: string; brief: string; shared: string[]; archived?: number; employees: Employee[] }
 export interface Totals { working: number; waiting: number; unread: number; blocked: number; cut: number; callsToday: number; archived: number; asleep?: number; sortable?: number }
 export interface Status { home: string; defaultPermission: Permission; stopped: boolean; vendors: VendorRow[]; totals: Totals; projects: Project[] }
 

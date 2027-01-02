@@ -124,7 +124,9 @@ All 36 names in `PAGE_MAY`. Nothing else in host.ts is reachable from the page (
   vendors: [ { vendor, state, detail, until, version, planUse, planResetsAt, checkedAt, callsToday, dailyCap } ],
   totals: { working, waiting, unread, blocked, cut, callsToday, archived,
             asleep, sortable },     sleeping chats; those asleep long enough to be sorted (see `sortNow`)
-  projects: [ { id, name, folder, brief, shared: string[], employees: EmployeeRow[] } ] }
+  projects: [ { id, name, folder, brief, shared: string[],
+                archived,           how many of its people are in the archive (their rows are in `archivePage`, by `projectId`)
+                employees: EmployeeRow[] } ] }
 ```
 
 - `vendors` is always claude then codex. `state`: `'unknown'`, `'ok'`, `'signed_out'`, `'limited'`, `'broken'` or
@@ -244,7 +246,7 @@ letter; not `user`, `owner`, `office`, `you` or `me`; free in its project (a wor
 | `restore` | `employeeId` | `{ id, name, was }` | `name` differs from `was` when someone took the name meanwhile. Restoring a manager reopens its project; a worker of a concluded project is refused until then. |
 | `keep` | `employeeId`, `on: boolean`, `note?` | `{ keep, keepNote }` | Marks a chat to stay whatever a tidy-up says, or takes the mark away. Not for someone archived. `note` is kept as one line of 200; without one it reads `Kept by you.` |
 | `rest` | `employeeId`, `asleep: boolean` | `{ asleepAt }` | Puts an idle worker to sleep, or wakes it. Refused for a manager or the orchestrator (`... does not sleep`), for someone mid-turn, with mail waiting, or with its chat in a terminal. |
-| `sortNow` | none | `{ asked: string[], chats: number }` | Asks whoever sorts (the orchestrator; without one, each project's manager for its own) to say now which sleeping chats stay and which are archived. It is a message from the owner, so it starts their turn. Refuses `No chat has slept long enough to be sorted yet (N days unused).` and `There is nobody to sort them ...`. |
+| `sortNow` | none | `{ asked: string[], chats: number }` | Asks whoever sorts (the orchestrator; without one, each project's manager for its own) to say now which sleeping chats stay and which are archived. It arrives as the office's own mail and starts their turn. Refuses `No chat has slept long enough to be sorted yet (N days unused).` and `There is nobody to sort them ...`. |
 | `stop` | `employeeId` | `true` | Cuts its turn now and pauses it; its mail goes back in the queue. Does nothing while its chat is in a terminal. |
 | `pause` | `employeeId` | `true` | Idle: paused at once. Mid-turn: paused when the turn ends (`statusNote` starts `Pauses when`). Does nothing while its chat is in a terminal. |
 | `resume` | `employeeId` | `true` | Back to `idle` from `paused`, `interrupted` or `blocked`. Refused while its chat is in a terminal. |
@@ -338,7 +340,7 @@ dialog, the Finder, Terminal or another app (`setLoginItem` opens nothing but is
 | `copyItem` | `itemId` | `true` | no | Copies the item's `text`, or else its `ref`. |
 | `pickFiles` | none | `string[]` | yes | Open dialog, several files. Absolute paths, at most 20; empty when cancelled. |
 | `pickFolder` | none | a path or `null` | yes | Folder dialog (a folder can be made in it). |
-| `chooseVault` | none | `{ folder, projects: string[] }` or `null` | yes | Needs an orchestrator. The app opens the folder dialog, then asks the owner to confirm the real path, who will read it and who may write there. The page passes no path and cannot answer either dialog. The vault replaces the old one in every project that shared it; with none before, every active project gets it. `null` when the owner backs out. Refuses a folder the office may not share (its own data or program, a folder above them). |
+| `chooseVault` | none | `{ folder, projects: string[] }` or `null` | yes | Needs an orchestrator. The app opens the folder dialog, then asks the owner to confirm the real path, who will read it and who may write there. The page passes no path and cannot answer either dialog. The box also names everyone on `bypass`, whose commands nothing holds back. The vault replaces the old one in every project that shared it, concluded ones included; with none before, every active project gets it. `null` when the owner backs out. Refuses a folder the office may not share (its own data or program, a folder above them). |
 | `dropVault` | none | `{ folder: null, projects: string[] }` or `null` | yes | Stops sharing the vault, after the owner confirms. Nothing in the folder is changed. Refuses `No vault is shared.` |
 | `revealItem` | `itemId` | `true` | yes | Shows the file in the Finder. Refuses `That file is not on disk any more.` |
 | `openItem` | `itemId` | `true` | yes | A link opens in the browser. A file is opened as a read-only copy in its usual app, only when `openable`. Refuses a missing, moved or too large file. |
