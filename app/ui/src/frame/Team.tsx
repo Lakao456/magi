@@ -1,12 +1,13 @@
 // The team panel: the pages, then everyone by project, then how much of each program has been used today.
 // The top and the foot stay put; only the list of people scrolls. Rows never reorder themselves under the pointer.
-import { Archive, ChevronDown, ChevronRight, Ellipsis, Inbox, Network, PanelLeft, Plus, Search, Settings as Gear, X } from 'lucide-react';
+import { Archive, ChevronDown, ChevronRight, Ellipsis, Inbox, ListChecks, Moon, Network, PanelLeft, Pin, PinOff, Plus, Search, Settings as Gear, Sun, X } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { IconButton, StateDot, Tip, toneText } from '@/components/bits';
 import type { Employee, Project, VendorRow } from '@/lib/types';
 import { effortName, modelName, stateOf, vendorName, type StateKey } from '@/lib/words';
 import { cn } from '@/lib/utils';
-import { asksIn, fold, openChat, openForm, openTab, setFilter, togglePanel, usedBy, useEveryone, useOffice } from '@/store';
+import { call } from '@/lib/office';
+import { asksIn, attempt, fold, openChat, openForm, openTab, refresh, setFilter, toast, togglePanel, usedBy, useEveryone, useOffice } from '@/store';
 
 /** The state a folded project shows: the most pressing one among its people. */
 function worst(list: Employee[]): { key: StateKey; word: string } | null {
@@ -33,8 +34,8 @@ function tree(list: Employee[], closed: string[]) {
 }
 
 /** One line of the panel. The name takes the room; a state word and the row's own buttons follow. */
-function Row({ active = false, depth = 0, icon, label, sub, hint, state, twist, actions, onClick, test = 'row', name }: {
-  active?: boolean; depth?: number; icon?: ReactNode; label: string; sub?: string; hint?: string; state?: { key: StateKey; word: string } | null;
+function Row({ active = false, depth = 0, icon, label, sub, hint, state, twist, actions, onClick, test = 'row', name, dim = false }: {
+  active?: boolean; depth?: number; icon?: ReactNode; label: string; sub?: string; hint?: string; state?: { key: StateKey; word: string } | null; dim?: boolean;
   twist?: { open: boolean; label: string; onToggle: () => void } | null; actions?: ReactNode; onClick: () => void; test?: string; name?: string;
 }) {
   return (
@@ -49,7 +50,7 @@ function Row({ active = false, depth = 0, icon, label, sub, hint, state, twist, 
         : twist === null ? <span className="size-5 shrink-0" /> : null}
       <button type="button" title={hint} onClick={onClick} className="flex h-full min-w-0 flex-1 items-center gap-2 rounded-md px-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring">
         {icon}
-        <span className="min-w-0 truncate">{label}</span>
+        <span className={cn('min-w-0 truncate', dim && 'opacity-60')}>{label}</span>
         {sub && <span className="min-w-0 shrink-[2] truncate text-xs font-normal text-muted-foreground">{sub}</span>}
         {state && (
           <span className={cn('ml-auto flex shrink-0 items-center gap-1.5 pl-1 text-xs font-normal', toneText(state.key))} data-test="row-state">
@@ -80,20 +81,44 @@ const Heading = ({ children, action }: { children: ReactNode; action?: ReactNode
   </div>
 );
 
+/** The two marks of the tidy-up, set by hand: this chat stays whatever a tidy-up says, and this chat is out of the way. */
+const keepIt = (e: Employee) => attempt(async () => {
+  await call('keep', e.id, !e.keep);
+  toast(e.keep ? `${e.name} is no longer marked to keep.` : `${e.name} is kept: no tidy-up lets it go.`);
+  refresh();
+});
+const restIt = (e: Employee, asleep: boolean) => attempt(async () => { await call('rest', e.id, asleep); refresh(); });
+
 function PersonRow({ e, depth, kids, closed, active, showProject = false }: { e: Employee; depth: number; kids: boolean; closed: string[]; active: string; showProject?: boolean }) {
   const st = stateOf(e);
   const shut = closed.includes(`e:${e.id}`);
+  const asleep = e.asleepAt != null;
+  const about = `${e.title ? `${e.title}. ` : ''}${vendorName(e.vendor)} ${modelName(e.model)}${e.effort ? `, ${effortName(e.effort).toLowerCase()} effort` : ''}`;
   return (
-    <Row name={e.name} label={e.name} sub={showProject ? e.project : undefined} depth={depth} active={active === `chat:${e.id}`} onClick={() => openChat(e.id)}
-      hint={`${e.title ? `${e.title}. ` : ''}${vendorName(e.vendor)} ${modelName(e.model)}${e.effort ? `, ${effortName(e.effort).toLowerCase()} effort` : ''}`}
+    <Row name={e.name} label={e.name} sub={showProject ? e.project : undefined} depth={depth} active={active === `chat:${e.id}`} onClick={() => openChat(e.id)} dim={asleep}
+      hint={`${about}${asleep ? '. Asleep: kept whole, and writing to it wakes it' : ''}${e.keep ? `. Kept${e.keepNote ? ` (${e.keepNote})` : ''}` : ''}`}
       state={st.word ? { key: st.key, word: st.word } : null}
       twist={kids ? { open: !shut, label: `${shut ? 'Show' : 'Hide'} who works under ${e.name}`, onToggle: () => fold(`e:${e.id}`) } : null}
-      actions={<RowButton test="add" label={`Hire someone under ${e.name}`} onClick={() => openForm({ kind: 'hire', under: e })}><Plus className="size-3.5" /></RowButton>} />
+      actions={<>
+        {e.tier === 'worker' && (
+          <RowButton test="keep" label={e.keep ? `Stop keeping ${e.name}: a tidy-up may let it go` : `Keep ${e.name}: no tidy-up lets it go`} onClick={() => keepIt(e)}>
+            {e.keep ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
+          </RowButton>
+        )}
+        {e.tier === 'worker' && (asleep
+          ? <RowButton test="wake" label={`Wake ${e.name}`} onClick={() => restIt(e, false)}><Sun className="size-3.5" /></RowButton>
+          : <RowButton test="sleep" label={`Put ${e.name} to sleep: out of the way until it is written to`} onClick={() => restIt(e, true)}><Moon className="size-3.5" /></RowButton>)}
+        <RowButton test="add" label={`Hire someone under ${e.name}`} onClick={() => openForm({ kind: 'hire', under: e })}><Plus className="size-3.5" /></RowButton>
+      </>} />
   );
 }
 
-function ProjectRows({ p, closed, active }: { p: Project; closed: string[]; active: string }) {
+function ProjectRows({ p, closed, active, sortable }: { p: Project; closed: string[]; active: string; sortable: number }) {
   const staff = p.employees.filter((e) => e.tier !== 'orchestrator');
+  // Chats asleep with nothing to say and nobody under them are gathered under one folded line, out of the way.
+  const resting = staff.filter((e) => e.asleepAt != null && e.status === 'idle' && !e.waiting && !e.unread && !e.queued && !staff.some((x) => x.managerId === e.id));
+  const awake = staff.filter((e) => !resting.includes(e));
+  const restOpen = closed.includes(`z:${p.id}`);
   // The orchestrator's own project has nobody else in it: it is shown under "Company", not here.
   if (!staff.length && p.employees.length) return null;
   const open = !closed.includes(p.id);
@@ -109,7 +134,22 @@ function ProjectRows({ p, closed, active }: { p: Project; closed: string[]; acti
             ? <RowButton test="add" label={`Hire someone into ${p.name}`} onClick={() => openForm({ kind: 'hire', projectId: p.id, projectName: p.name })}><Plus className="size-3.5" /></RowButton>
             : <RowButton test="add" label={`Give ${p.name} a manager`} onClick={() => openForm({ kind: 'hire', projectId: p.id, projectName: p.name, asManager: true })}><Plus className="size-3.5" /></RowButton>}
         </>} />
-      {open && tree(staff, closed).map(({ e, depth, kids }) => <PersonRow key={e.id} e={e} depth={depth + 1} kids={kids} closed={closed} active={active} />)}
+      {open && tree(awake, closed).map(({ e, depth, kids }) => <PersonRow key={e.id} e={e} depth={depth + 1} kids={kids} closed={closed} active={active} />)}
+      {open && resting.length > 0 && (
+        <>
+          <Row test="row-asleep" name={`${p.name} asleep`} label="Asleep" sub={String(resting.length)} depth={1} dim onClick={() => fold(`z:${p.id}`)}
+            hint="Chats nobody has used for a while. Each is kept whole; writing to one wakes it."
+            twist={{ open: restOpen, label: `${restOpen ? 'Hide' : 'Show'} the sleeping chats of ${p.name}`, onToggle: () => fold(`z:${p.id}`) }}
+            actions={sortable > 0 && (
+              <RowButton test="sort-now" label="Ask for the sleeping chats to be sorted now: which stay, which are archived" onClick={() => attempt(async () => {
+                const r = await call<{ asked: string[]; chats: number }>('sortNow');
+                toast(`${r.asked.join(' and ')} ${r.asked.length === 1 ? 'is' : 'are'} sorting ${r.chats} sleeping ${r.chats === 1 ? 'chat' : 'chats'}.`);
+                refresh();
+              })}><ListChecks className="size-3.5" /></RowButton>
+            )} />
+          {restOpen && resting.map((e) => <PersonRow key={e.id} e={e} depth={2} kids={false} closed={closed} active={active} />)}
+        </>
+      )}
       {open && !staff.length && <div className="py-1 pl-9 text-xs text-muted-foreground">Nobody here yet.</div>}
     </>
   );
@@ -190,7 +230,7 @@ export function Team() {
             {/* Whoever runs the whole company sits above the projects, not inside one. */}
             {chiefs.length > 0 && <><Heading>Company</Heading>{chiefs.map((e) => <PersonRow key={e.id} e={e} depth={0} kids={false} closed={closed} active={active} />)}</>}
             <Heading action={<RowButton test="add-project" label="New project" onClick={() => openForm({ kind: 'project' })}><Plus className="size-3.5" /></RowButton>}>Projects</Heading>
-            {status.projects.map((p) => <ProjectRows key={p.id} p={p} closed={closed} active={active} />)}
+            {status.projects.map((p) => <ProjectRows key={p.id} p={p} closed={closed} active={active} sortable={t?.sortable ?? 0} />)}
           </>
         ))}
       </div>

@@ -39,6 +39,9 @@ interface Patch {
   turnMinutes?: Typed;
   quietMinutes?: Typed;
   vaultRoundDays?: Typed;
+  sleepAfterDays?: Typed;
+  sortAfterDays?: Typed;
+  keepRawDays?: Typed;
 }
 /** Save one change. False when the office refused it (it has said why by then). */
 type Save = (patch: Patch) => Promise<boolean>;
@@ -132,6 +135,15 @@ function ConnectionRow({ c, used }: { c: Connection; used: boolean }) {
 
 // ------------------------------------------------------------------ the company
 
+/** Choosing the vault, or dropping it: the app asks in its own dialogs, and answers null when the owner backs out. */
+const vault = (action: 'chooseVault' | 'dropVault') => attempt(async () => {
+  const r = await desk<{ folder: string | null; projects: string[] } | null>(action);
+  if (!r) return;
+  toast(r.folder ? `${r.projects.length === 1 ? r.projects[0] : `${r.projects.length} projects`} may now read ${r.folder}.` : 'The vault is no longer shared.');
+  refresh();
+  await loadSettings();
+});
+
 function Company({ st, status }: { st: Settings; status: Status | null }) {
   const sharing = useMemo(() => (status?.projects ?? []).filter((p) => (p.shared ?? []).length > 0), [status]);
   const boss = st.orchestrator;
@@ -147,7 +159,14 @@ function Company({ st, status }: { st: Settings; status: Status | null }) {
           </Row>}
         <div>
           <Row name="Shared notes (the vault)" note={st.anyShared ? 'Folders of notes that projects may read, beside their own folder.'
-            : 'None. A vault is a folder of notes, an Obsidian vault for example, that a project may read beside its own folder.'} />
+            : 'None. A vault is a folder of notes, an Obsidian vault for example, that a project may read beside its own folder.'}>
+            {boss && (
+              <span className="flex gap-1.5">
+                {st.vault.length > 0 && <Button size="sm" variant="ghost" data-test="drop-vault" onClick={() => vault('dropVault')}>Stop sharing</Button>}
+                <Button size="sm" variant="outline" data-test="choose-vault" onClick={() => vault('chooseVault')}>{st.vault.length ? 'Change…' : 'Choose…'}</Button>
+              </span>
+            )}
+          </Row>
           {sharing.length > 0 && (
             <ul className="flex flex-col gap-1.5 px-3 pb-3">
               {sharing.map((p) => (
@@ -160,7 +179,9 @@ function Company({ st, status }: { st: Settings; status: Status | null }) {
           )}
         </div>
       </Rows>
-      <Foot>Sharing is set from a terminal, so nothing in this window can widen what employees read: <code className="font-mono text-foreground">{'office share <project> <folder>'}</code>.</Foot>
+      <Foot>{boss ? 'The vault is chosen in a system dialog, and you confirm the folder there: nothing in this window can widen what employees read by itself. Any other folder is shared from a terminal: '
+        : 'With an orchestrator, one vault is chosen here for every project. Without one, sharing is set from a terminal: '}
+        <code className="font-mono text-foreground">{'office share <project> <folder>'}</code>.</Foot>
     </Section>
   );
 }
@@ -372,6 +393,15 @@ function Limits({ st, save }: { st: Settings; save: Save }) {
             <Num value={st.vaultRoundDays} label="Vault tidy-up, in days" onCommit={(n) => save({ vaultRoundDays: n })} />
           </Row>
         )}
+        <Row name="Put unused chats to sleep after" note="In days, 0 for never. A sleeping chat is kept whole and moves out of the way; writing to it wakes it.">
+          <Num value={st.sleepAfterDays} label="Put unused chats to sleep after, in days" onCommit={(n) => save({ sleepAfterDays: n })} />
+        </Row>
+        <Row name="Sort sleeping chats after" note={`In days, 0 for never. ${st.hasOrchestrator ? 'The orchestrator' : 'Each project\u2019s manager'} then says which to keep and which to archive. Anything archived can be restored.`}>
+          <Num value={st.sortAfterDays} label="Sort sleeping chats after, in days" onCommit={(n) => save({ sortAfterDays: n })} />
+        </Row>
+        <Row name="Keep a turn's raw output for" note="In days, 0 for good. What a turn did and said is always kept; this is only what its program printed.">
+          <Num value={st.keepRawDays} label="Keep a turn's raw output for, in days" onCommit={(n) => save({ keepRawDays: n })} />
+        </Row>
       </Rows>
     </Section>
   );

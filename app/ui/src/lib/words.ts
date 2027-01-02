@@ -82,7 +82,7 @@ export interface StateWord { key: StateKey; label: string; word: string }
  * What to call the state an employee is in. `word` is what the team panel shows beside the name: nothing at all when
  * there is nothing to say. Waiting and resume wait for the owner, blocked has stopped, the rest is calm.
  */
-export function stateOf(e: Pick<Employee, 'status' | 'remote' | 'waiting' | 'unread' | 'notOpened' | 'queued'>): StateWord {
+export function stateOf(e: Pick<Employee, 'status' | 'remote' | 'waiting' | 'unread' | 'notOpened' | 'queued'> & Pick<Partial<Employee>, 'asleepAt' | 'keep'>): StateWord {
   if (e.status === 'archived') return { key: 'gone', label: 'Left the office', word: '' };
   if (e.remote) return e.remote.mode === 'remote' ? { key: 'remote', label: 'On Remote Control', word: 'On remote' } : { key: 'remote', label: 'Open in Terminal', word: 'In Terminal' };
   if (e.status === 'blocked') return { key: 'blocked', label: 'Stopped', word: 'Stopped' };
@@ -92,6 +92,8 @@ export function stateOf(e: Pick<Employee, 'status' | 'remote' | 'waiting' | 'unr
   // An answer you have not read yet. Nothing to decide, so it does not ask for attention the same way.
   if (e.unread > 0) return { key: 'new', label: 'New answer', word: 'New' };
   if (e.status === 'paused') return { key: 'paused', label: 'Paused', word: 'Paused' };
+  // Out of the way after a while without use. Nothing is wrong and nothing is lost: writing to it wakes it.
+  if (e.asleepAt != null && !e.queued) return { key: 'idle', label: e.keep ? 'Asleep, and kept' : 'Asleep', word: e.keep ? 'Kept' : 'Asleep' };
   if (e.notOpened) return { key: 'idle', label: 'Not opened yet', word: '' };
   return { key: 'idle', label: e.queued ? 'In the queue' : 'At rest', word: e.queued ? 'Queued' : '' };
 }

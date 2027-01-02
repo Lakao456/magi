@@ -7,7 +7,7 @@
 // Nothing here talks to a model directly: that is the adapters' job.
 import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { accessSync, appendFileSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, appendFileSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 import type { Server, Socket } from 'node:net';
@@ -74,6 +74,9 @@ const DUPLICATE_WINDOW_MS = 10 * 60_000;
 const SOCKET_PATH_BYTES = 103;
 /** The most waiting mail one turn is woken with. */
 const BATCH_BYTES = 256 * 1024;
+const DAY_MS = 86_400_000;
+/** How often whoever sorts sleeping chats is handed the list again, when some are still unsorted. */
+const SORT_ASK_DAYS = 7;
 /**
  * Whether two names are the same name. Letter case apart, and however the accents are spelled: "é" can be one character
  * or an "e" with a mark after it, and the two look identical on every screen.
@@ -175,6 +178,7 @@ export class Engine extends EventEmitter {
   private door: Server | null = null;
   private asking = new Map<string, Socket>();   // by approval id: the session waiting for the owner's answer
   private callers = new Set<Socket>();          // every open connection, so close() can end them all
+  private tidiedAt = 0;                         // the last hourly tidy-up (see tidy)
   private remoteTrouble = new Set<string>();    // terminal chats whose files could not be read, told once
   private configOver: Partial<Config>;
   private protect: string[] = [];
@@ -642,6 +646,48 @@ export class Engine extends EventEmitter {
   }
 
   /**
+   * The vault is the folders the orchestrator's own project shares. What choosing a new one (or none) would change:
+   * the projects that share the old one get the new one; when there was none, every active project does. A project
+   * that shares something else, or opted out of the old one, is left as it is.
+   */
+  vaultPlan(folder: string | null): { folder: string | null; was: string[]; projects: Project[]; writers: Employee[] } {
+    const chief = this.store.active().find((e) => e.tier === 'orchestrator');
+    if (!chief) throw new Error('The vault is what the orchestrator\'s project shares. Add an orchestrator first.');
+    const own = this.need(this.store.project(chief.projectId), 'project');
+    const was = own.extraFolders;
+    let real: string | null = null;
+    if (folder === null) {
+      if (!was.length) throw new Error('No vault is shared.');
+    } else {
+      real = this.realFolder(folder, 'The vault', true);
+      this.checkFolder(real, 'The vault');
+    }
+    const same = (list: string[]) => list.length === was.length && list.every((d) => was.includes(d));
+    const projects = this.store.projects().filter((p) => p.status === 'active'
+      && (p.id === own.id || (was.length ? same(p.extraFolders) : p.extraFolders.length === 0)));
+    const writers = real === null ? [] : projects.flatMap((p) => this.store.employees(p.id))
+      .filter((e) => e.status !== 'archived' && e.vaultWrite && e.permission !== 'read_only');
+    return { folder: real, was, projects, writers };
+  }
+
+  /** Choose the vault, or stop sharing it (null). Turns that are running keep what they started with. */
+  setVault(folder: string | null): { folder: string | null; projects: string[] } {
+    const plan = this.vaultPlan(folder);
+    const list = plan.folder ? [plan.folder] : [];
+    this.store.tx(() => { for (const p of plan.projects) this.store.update('projects', p.id, { extraFolders: list }); });
+    const gone = plan.was.filter((d) => d !== plan.folder);
+    for (const p of plan.projects) {
+      for (const e of this.store.employees(p.id)) {
+        const now = plan.folder ? `this project may now read ${plan.folder} (${e.vaultWrite ? 'you may edit there' : 'read only for you'}).` : '';
+        const old = gone.length ? `${gone.join(', ')} is no longer shared with this project. Do not use it.` : '';
+        if (now || old) this.tellIfInSession(e.id, `Office update: ${[now, old].filter(Boolean).join(' ')}`);
+      }
+      this.emitEvent({ type: 'project', project: this.store.project(p.id) });
+    }
+    return { folder: plan.folder, projects: plan.projects.map((p) => p.name) };
+  }
+
+  /**
    * Seat an orchestrator above the project managers. It sits in a small project of its own (`folder` holds its
    * notes), and every manager who reported straight to the owner reports to it from now on.
    */
@@ -719,7 +765,8 @@ export class Engine extends EventEmitter {
       // The orchestrator and the managers keep the vault; a worker writes there only when the hire says so.
       permission, vaultWrite: n.vaultWrite ?? tier !== 'worker', status: 'idle', statusNote: null, sessionId: null,
       sessionTurns: 0, dailyCallBudget: n.dailyCallBudget ?? 0, failStreak: 0, directLines: n.directLines ?? [],
-      tier, cwd, forkFrom: n.forkFrom ?? null, archivedAt: null, allow: [], officeCode: n.officeCode ?? false, createdAt: this.now(),
+      tier, cwd, forkFrom: n.forkFrom ?? null, archivedAt: null, allow: [], officeCode: n.officeCode ?? false,
+      asleepAt: null, keep: false, keepNote: null, createdAt: this.now(),
     };
     this.store.insert('employees', e);
     const boss = e.managerId ? this.nameOf(e.managerId) : USER_NAME;
@@ -827,7 +874,8 @@ export class Engine extends EventEmitter {
    * Settings the owner changes from the window. Written into config.json beside whatever else is there (house rules,
    * a guard hook), and used from the next turn on. Turns that are running keep what they started with.
    */
-  setConfig(patch: Partial<Pick<Config, 'defaultModels' | 'defaultPermission' | 'maxConcurrent' | 'vendorDailyCalls' | 'vaultRoundDays' | 'callTimeoutMs' | 'quietTimeoutMs'>>): Config {
+  setConfig(patch: Partial<Pick<Config, 'defaultModels' | 'defaultPermission' | 'maxConcurrent' | 'vendorDailyCalls' | 'vaultRoundDays' | 'callTimeoutMs' | 'quietTimeoutMs'
+    | 'sleepAfterDays' | 'sortAfterDays' | 'keepRawDays'>>): Config {
     const path = join(this.home, 'config.json');
     let file: Record<string, unknown> = {};
     if (existsSync(path)) {
@@ -881,6 +929,165 @@ export class Engine extends EventEmitter {
     if (now - last < days * 86_400_000) return [];
     this.store.setMeta(key, String(now));
     return [`a vault round is due (the last one was ${Math.floor((now - last) / 86_400_000)} days ago). Deal with this turn's mail first. Then do the round, or hand it to an employee, or say in your answer when you will: see "Keeping the vault" in your instructions.`];
+  }
+
+  // ------------------------------------------------------------------ chats that rest, and the tidy-up
+
+  /** When someone was last written to, wrote, worked, or was brought back by the owner. */
+  lastUsed(e: Employee): number {
+    return Math.max(e.createdAt, this.store.lastUsed(e.id), Number(this.store.meta(`used:${e.id}`)) || 0);
+  }
+
+  private wake(id: string) {
+    const e = this.store.employee(id);
+    if (e && e.asleepAt !== null) this.setEmployee(id, { asleepAt: null });
+  }
+
+  /**
+   * The housekeeping nobody should have to do by hand, run about once an hour and never a turn by itself:
+   * the raw output of old turns is removed, chats nobody has used for a while go to sleep, and whoever sorts
+   * sleeping chats finds the list with their next mail.
+   */
+  tidy(now = this.now()): { asleep: string[]; asked: string[] } {
+    if (this.role !== 'owner' || this.dead) return { asleep: [], asked: [] };
+    this.pruneRuns(now);
+    const asleep: string[] = [];
+    const days = this.config.sleepAfterDays;
+    if (days > 0) {
+      for (const e of this.store.active()) {
+        if (e.tier !== 'worker' || e.status !== 'idle' || e.asleepAt !== null) continue;
+        if (this.live.has(e.id) || this.remoteOf(e.id) || this.store.queuedFor(e.id).some((m) => !m.passive)) continue;
+        if (now - this.lastUsed(e) < days * DAY_MS) continue;
+        this.setEmployee(e.id, { asleepAt: now });
+        asleep.push(e.name);
+      }
+    }
+    const asked: string[] = [];
+    for (const [judge, list] of this.sortJudges(now)) {
+      const key = `sortAsk:${judge.id}`;
+      if (now - (Number(this.store.meta(key)) || 0) < SORT_ASK_DAYS * DAY_MS) continue;
+      this.store.setMeta(key, String(now));
+      // Passive: it is read with the mail of a turn that happens anyway. The office starts no turn for a tidy-up.
+      this.officeNote(judge.id, this.sortBrief(list, now));
+      asked.push(judge.name);
+    }
+    return { asleep, asked };
+  }
+
+  /**
+   * What a turn's program printed (stream.jsonl) and what it was handed (prompt.txt) are debugging aids, and they are
+   * most of what an office weighs. After a while they go. What the turn did (steps.json) and said (the database) stays.
+   */
+  private pruneRuns(now: number) {
+    const days = this.config.keepRawDays;
+    if (!(days > 0)) return;
+    let names: string[];
+    try { names = readdirSync(join(this.home, 'runs')); } catch { return; }
+    const busy = new Set([...this.live.values()].map((l) => l.runId));
+    for (const name of names) {
+      if (busy.has(name)) continue;
+      const run = this.store.run_(name);
+      // A folder with no turn on record is not the office's to judge, and a turn still marked as running is not over.
+      if (!run || run.status === 'running' || now - (run.endedAt ?? run.startedAt) < days * DAY_MS) continue;
+      const dir = join(this.home, 'runs', name);
+      // Only a real folder of the office's own: one swapped for a link would have files removed somewhere else.
+      try { if (!lstatSync(dir).isDirectory()) continue; } catch { continue; }
+      for (const f of ['stream.jsonl', 'prompt.txt']) { try { rmSync(join(dir, f), { force: true }); } catch { /* next time */ } }
+    }
+  }
+
+  /**
+   * Sleeping chats that have gone unused long enough to be sorted: kept, or let go. Never a manager or the
+   * orchestrator, never one marked to keep, one with people under it, or one that is busy in any way.
+   */
+  sortable(now = this.now(), projectId?: string): Employee[] {
+    const days = this.config.sortAfterDays;
+    if (!(days > 0)) return [];
+    return this.store.active().filter((e) => e.tier === 'worker' && e.asleepAt !== null && !e.keep && e.status === 'idle'
+      && (!projectId || e.projectId === projectId) && !this.live.has(e.id) && !this.remoteOf(e.id)
+      && !this.store.reports(e.id).length && !this.store.queuedFor(e.id).length && now - this.lastUsed(e) >= days * DAY_MS);
+  }
+
+  /** The name a chat is sorted by: its project and its own name, which together are one chat and no other. */
+  private sortName(e: Employee): string { return `${oneLine(this.store.project(e.projectId)?.name ?? '', 80)}/${e.name}`; }
+
+  /** Who sorts which chats: the orchestrator sorts them all; without one, each project's manager sorts its own. */
+  private sortJudges(now: number): Array<[Employee, Employee[]]> {
+    const all = this.sortable(now);
+    if (!all.length) return [];
+    const staff = this.store.active();
+    const top = staff.find((e) => e.tier === 'orchestrator');
+    if (top) return [[top, all]];
+    const out: Array<[Employee, Employee[]]> = [];
+    for (const m of staff.filter((e) => e.tier === 'manager')) {
+      const own = all.filter((e) => e.projectId === m.projectId);
+      if (own.length) out.push([m, own]);
+    }
+    return out;
+  }
+
+  /** The chats this employee may sort right now, by the name they are sorted under. Empty for anyone who is not asked. */
+  private sortList(e: Employee, now = this.now()): Map<string, Employee> {
+    const mine = e.tier === 'worker' ? undefined : this.sortJudges(now).find(([judge]) => judge.id === e.id);
+    return new Map((mine?.[1] ?? []).map((c) => [this.sortName(c), c]));
+  }
+
+  private sortBrief(list: Employee[], now: number): string {
+    const ago = (e: Employee) => Math.floor((now - this.lastUsed(e)) / DAY_MS);
+    const rows = [...list].sort((a, b) => this.lastUsed(a) - this.lastUsed(b)).slice(0, 40).map((e) => {
+      const about = oneLine(e.description, 160);
+      return `- "${this.sortName(e)}" · ${oneLine(e.title, 80)} · last used ${ago(e)} days ago · ${this.store.runsOf(e.id, 500).length} turns${about ? ` · ${about}` : ''}`;
+    });
+    return [
+      `Tidy-up: ${list.length === 1 ? 'this chat has' : `these ${list.length} chats have`} been asleep and unused for over ${this.config.sortAfterDays} days.`
+        + ' Deal with your other mail first. Then sort them with the sort_chats tool, in one call:',
+      '- keep: the ones the work will come back to (a location, a character, a pipeline that is still part of the project), with a few words why. They stay asleep, whole, and are not asked about again.',
+      '- let_go: the rest. They are archived. Nothing is deleted, and the owner can restore any of them.',
+      'Leave out any you cannot judge: they are asked about again in a week. Say in your answer what you sorted, in a line or two.',
+      '',
+      ...rows,
+      ...(list.length > rows.length ? [`(and ${list.length - rows.length} more, in the next round)`] : []),
+    ].join('\n');
+  }
+
+  /** The owner asks for the sorting now: whoever sorts gets the list as real mail, so they start on it. */
+  sortNow(): { asked: string[]; chats: number } {
+    const now = this.now();
+    const judges = this.sortJudges(now);
+    if (!judges.length) {
+      if (this.sortable(now).length) throw new Error('There is nobody to sort them: hire an orchestrator, or a manager for the project.');
+      throw new Error(`No chat has slept long enough to be sorted yet (${this.config.sortAfterDays} days unused).`);
+    }
+    for (const [judge, list] of judges) {
+      this.store.setMeta(`sortAsk:${judge.id}`, String(now));
+      this.addMessage({ fromId: USER, toId: judge.id, kind: 'instruction', body: this.sortBrief(list, now) });
+    }
+    this.kick();
+    return { asked: judges.map(([j]) => j.name), chats: judges.reduce((n, [, l]) => n + l.length, 0) };
+  }
+
+  /** The owner's own word on one chat: it stays, whatever a tidy-up would say (or that word taken back). */
+  keepEmployee(id: string, on: boolean, note = ''): Employee {
+    const e = this.need(this.store.employee(id), 'employee');
+    if (e.status === 'archived') throw new Error(`${e.name} has left the office. Restore them first.`);
+    this.setEmployee(id, { keep: on, keepNote: on ? oneLine(note, 200) || 'Kept by you.' : null });
+    return this.store.employee(id)!;
+  }
+
+  /** The owner puts a chat to sleep, or wakes it. Waking counts as using it, so it is not put straight back. */
+  restEmployee(id: string, asleep: boolean): Employee {
+    const e = this.need(this.store.employee(id), 'employee');
+    if (e.status === 'archived') throw new Error(`${e.name} has left the office. Restore them first.`);
+    if (asleep) {
+      if (e.tier !== 'worker') throw new Error(`${e.name} ${e.tier === 'manager' ? 'manages a project' : 'is the orchestrator'} and does not sleep. Conclude the project to close it.`);
+      if (e.status !== 'idle' || this.live.has(id) || this.remoteOf(id)) throw new Error(`${e.name} is busy. Let the work end first.`);
+      if (this.store.queuedFor(id).some((m) => !m.passive)) throw new Error(`${e.name} has mail waiting. It is read first.`);
+      this.setEmployee(id, { asleepAt: this.now() });
+    } else {
+      this.store.setMeta(`used:${id}`, String(this.now()));
+      this.setEmployee(id, { asleepAt: null });
+    }
+    return this.store.employee(id)!;
   }
 
   /**
@@ -946,7 +1153,7 @@ export class Engine extends EventEmitter {
     const l = this.live.get(id);
     if (l) { l.reason = 'archive'; l.abort.abort(); }
     for (const m of this.store.queuedFor(id)) this.store.setMessage(m.id, { state: 'dropped', note: `Not delivered: ${e.name} has left.` });
-    this.setEmployee(id, { status: 'archived', statusNote: null, archivedAt: this.now() });
+    this.setEmployee(id, { status: 'archived', statusNote: null, archivedAt: this.now(), asleepAt: null });
     if (!concluding) this.tellNeighbours(e, `Office update: ${e.name} (${e.title}) has left. Do not message them.`);
   }
 
@@ -991,7 +1198,9 @@ export class Engine extends EventEmitter {
     const old = e.managerId ? this.store.employee(e.managerId) : undefined;
     const fallback = e.tier === 'manager' ? everyone.find((x) => x.tier === 'orchestrator') : everyone.find((x) => x.tier === 'manager' && x.projectId === e.projectId);
     const managerId = old && old.status !== 'archived' ? old.id : e.managerId === null ? null : fallback?.id ?? null;
-    this.setEmployee(id, { status: 'idle', statusNote: null, archivedAt: null, name, managerId, failStreak: 0 });
+    // Brought back by the owner: that counts as using it, so the next tidy-up does not put it straight back to sleep.
+    this.store.setMeta(`used:${id}`, String(this.now()));
+    this.setEmployee(id, { status: 'idle', statusNote: null, archivedAt: null, name, managerId, failStreak: 0, asleepAt: null });
     const back = this.store.employee(id)!;
     if (name !== e.name) this.tellIfInSession(id, `Office update: you are back in the office, and your name is now ${name}: someone else took ${e.name} while you were away.`);
     this.tellNeighbours(back, `Office update: ${back.name} (${back.title}) is back and reports to ${managerId ? this.nameOf(managerId) : USER_NAME}. You may message them.`);
@@ -1121,6 +1330,8 @@ export class Engine extends EventEmitter {
     };
     this.store.addMessage(full);
     this.emitEvent({ type: 'message', message: full });
+    // Real mail wakes a sleeping chat. The office's own notices do not: they wait, as they do for everyone.
+    if (!full.passive && full.toId !== USER && full.state === 'queued') this.wake(full.toId);
     return full;
   }
 
@@ -1533,6 +1744,10 @@ export class Engine extends EventEmitter {
   }
 
   private sweep(now: number) {
+    if (now - this.tidiedAt >= 3_600_000) {
+      this.tidiedAt = now;
+      try { this.tidy(now); } catch (err) { this.emitEvent({ type: 'engine.error', error: `The hourly tidy-up failed: ${err}` }); }
+    }
     for (const v of Object.keys(this.adapters) as Vendor[]) {
       const s = this.store.vendorState(v);
       if (s.state === 'limited' && s.until !== null && s.until <= now) {
@@ -1653,7 +1868,7 @@ export class Engine extends EventEmitter {
         text: '', sessionId: e.sessionId, usage: null, startedAt: now, endedAt: null });
       for (const m of batch) this.store.setMessage(m.id, { state: 'delivered', runId, deliveredAt: now, attempts: m.attempts + 1 });
     });
-    this.setEmployee(e.id, { status: 'working', statusNote: null });
+    this.setEmployee(e.id, { status: 'working', statusNote: null, asleepAt: null });
 
     // Whoever last asked for something gets the final answer. Reports, answers and notes never do.
     const asks = batch.filter((m) => REPLY_AS[m.kind] && m.fromId !== OFFICE);
@@ -1672,12 +1887,15 @@ export class Engine extends EventEmitter {
     const prompt = buildWakeUp({ batch, nameOf: (id) => this.nameOf(id), target, retry: !fresh && !!e.sessionId && batch.some((m) => m.deliveredAt !== null), fresh,
       reminders: this.reminders(e, project, now) });
 
+    const sorting = this.sortList(e, now);
     const abort = new AbortController();
     const req: TurnRequest = {
       ...this.desk(e, project, who, allowed), prompt, sessionId: e.sessionId, forkFrom: e.forkFrom, runDir,
       toolEnv: {
         OFFICE_EMPLOYEE: e.name, OFFICE_ALLOWED: JSON.stringify(allowed.map((a) => a.name)), OFFICE_OUTBOX: outbox,
         ...(asksOwner(e) && this.door ? { OFFICE_SOCKET: this.socketPath, OFFICE_RUN: runId } : {}),
+        // Only whoever sorts sleeping chats is given the tool for it, with the chats it may name.
+        ...(sorting.size ? { OFFICE_SORT: JSON.stringify([...sorting.keys()]) } : {}),
       },
       timeoutMs: this.config.callTimeoutMs, quietMs: this.config.quietTimeoutMs, signal: abort.signal,
       onEvent: (ev) => {
@@ -1898,6 +2116,23 @@ export class Engine extends EventEmitter {
             threadId: asked?.threadId ?? trigger?.threadId ?? newId('thr'), createdAt: this.now(), decidedAt: null };
           this.store.insert('reviews', review);
           this.emitEvent({ type: 'review', review });
+        } else if (o.type === 'sort') {
+          // Which sleeping chats stay and which go. Only whoever the office asks may say, and only about the chats
+          // the office itself would list for them: a line can name nobody else. What goes can always be brought back.
+          const open = this.sortList(e);
+          const named = (v: unknown) => (Array.isArray(v) ? v : []).slice(0, 200)
+            .map((x) => (typeof x === 'object' && x !== null ? x as Record<string, unknown> : {}))
+            .map((x) => ({ chat: open.get(String(x.chat)), why: oneLine(typeof x.why === 'string' ? x.why : '', 200) }))
+            .filter((x): x is { chat: Employee; why: string } => !!x.chat);
+          for (const { chat, why } of named(o.keep)) {
+            if (!open.delete(this.sortName(chat))) continue;
+            this.setEmployee(chat.id, { keep: true, keepNote: `${e.name}: ${why || 'still needed'}` });
+          }
+          for (const { chat, why } of named(o.let_go)) {
+            if (!open.delete(this.sortName(chat))) continue;
+            try { this.archive(chat.id); } catch { continue; }
+            this.setEmployee(chat.id, { statusNote: `Let go in a tidy-up by ${e.name}${why ? `: ${why}` : ''}. Restore brings the chat back whole.` });
+          }
         }
       } catch (err) {
         this.emitEvent({ type: 'engine.error', error: `A line ${e.name} wrote to the office could not be used and was skipped: ${err}` });

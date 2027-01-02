@@ -8,6 +8,7 @@
 //   OFFICE_OUTBOX    the file to append to
 //   OFFICE_SOCKET    only for employees who ask before acting: where the office listens for such requests
 //   OFFICE_RUN       the turn this session belongs to
+//   OFFICE_SORT      only for whoever sorts sleeping chats: JSON list of the chats it may name
 import { appendFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { createInterface } from 'node:readline';
@@ -77,6 +78,28 @@ const TOOLS = [
   },
 ];
 
+// Sleeping chats that have gone unused for a long time are sorted by one employee (the orchestrator, or a project's
+// manager). Only that session is given the list, and the engine checks every name again.
+let SORT = [];
+try { SORT = JSON.parse(process.env.OFFICE_SORT || '[]'); } catch { /* stays empty: the tool is not offered */ }
+if (Array.isArray(SORT) && SORT.length) {
+  const entry = {
+    type: 'object', required: ['chat'],
+    properties: { chat: { type: 'string', enum: SORT }, why: { type: 'string', description: 'a few words' } },
+  };
+  TOOLS.push({
+    name: 'sort_chats',
+    description: 'Sort chats that have been asleep and unused for a long time. keep: the ones the work will come back to '
+      + '(a location, a character, a pipeline that is still part of the project); they stay asleep, whole, and are not asked about again. '
+      + 'let_go: the rest; they are archived, nothing is deleted, and the owner can restore any of them. '
+      + 'Leave out any you cannot judge. Then say in your answer what you sorted.',
+    inputSchema: {
+      type: 'object',
+      properties: { keep: { type: 'array', items: entry }, let_go: { type: 'array', items: entry } },
+    },
+  });
+}
+
 // Claude Code calls this one itself, before a step that needs the owner's yes. The model never sees it.
 // The question goes to the office over a connection opened from here, and the answer comes back on that same
 // connection, so nothing an employee can write to disk can stand in for the owner's answer.
@@ -136,6 +159,18 @@ function call(name, a) {
     if (!a.name || !a.title || !a.job || !a.brief) return text('A name, a title, the job and a hand-off brief are all needed.', true);
     write({ type: 'suggest', name: a.name, title: a.title, job: a.job, brief: a.brief, files: a.files || [], why: a.why || '' });
     return text('Suggested to the owner. Say so in your answer, and carry on with what is yours. Do not wait for the hire.');
+  }
+  if (name === 'sort_chats') {
+    if (!Array.isArray(SORT) || !SORT.length) return text('There is nothing to sort right now.', true);
+    const pick = (v) => (Array.isArray(v) ? v : []).filter((x) => x && typeof x === 'object' && typeof x.chat === 'string');
+    const keep = pick(a.keep), letGo = pick(a.let_go);
+    const unknown = [...keep, ...letGo].map((x) => x.chat).filter((c) => !SORT.includes(c));
+    if (unknown.length) return text(`Not sorted: ${unknown.join(', ')} ${unknown.length === 1 ? 'is' : 'are'} not on the list. The chats you may name: ${SORT.join(', ')}.`, true);
+    if (!keep.length && !letGo.length) return text('Name at least one chat under keep or let_go.', true);
+    const both = keep.map((x) => x.chat).filter((c) => letGo.some((y) => y.chat === c));
+    if (both.length) return text(`${both.join(', ')} ${both.length === 1 ? 'is' : 'are'} under both keep and let_go. Choose one.`, true);
+    write({ type: 'sort', keep: keep.map((x) => ({ chat: x.chat, why: String(x.why || '') })), let_go: letGo.map((x) => ({ chat: x.chat, why: String(x.why || '') })) });
+    return text(`Noted: ${keep.length} kept, ${letGo.length} let go. It takes effect when your turn ends. Say in your answer which, in a line or two.`);
   }
   return text(`Unknown tool ${name}`, true);
 }

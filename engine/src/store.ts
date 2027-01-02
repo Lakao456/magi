@@ -34,6 +34,7 @@ CREATE INDEX IF NOT EXISTS messages_thread ON messages (thread_id);
 CREATE INDEX IF NOT EXISTS messages_origin_run ON messages (origin_run_id);
 CREATE INDEX IF NOT EXISTS messages_run ON messages (run_id);
 CREATE INDEX IF NOT EXISTS messages_from ON messages (from_id, seq);
+CREATE INDEX IF NOT EXISTS messages_to ON messages (to_id, seq);
 CREATE TABLE IF NOT EXISTS runs (
   seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, employee_id TEXT NOT NULL, vendor TEXT NOT NULL,
   status TEXT NOT NULL, error_kind TEXT, error TEXT, text TEXT NOT NULL, session_id TEXT, usage TEXT,
@@ -60,7 +61,7 @@ CREATE TABLE IF NOT EXISTS vendor_state (
 `;
 
 const JSON_FIELDS = new Set(['extraFolders', 'files', 'directLines', 'usage', 'allow', 'input']);
-const BOOL_FIELDS = new Set(['vaultWrite', 'present', 'auto', 'passive', 'officeCode', 'counted']);
+const BOOL_FIELDS = new Set(['vaultWrite', 'present', 'auto', 'passive', 'officeCode', 'counted', 'keep']);
 const snake = (s: string) => s.replace(/[A-Z]/g, (c) => '_' + c.toLowerCase());
 const camel = (s: string) => s.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
 
@@ -126,6 +127,9 @@ export class Store {
     this.ensureColumn('employees', 'archived_at', 'INTEGER');
     this.ensureColumn('employees', 'allow', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('employees', 'office_code', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('employees', 'asleep_at', 'INTEGER');
+    this.ensureColumn('employees', 'keep', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('employees', 'keep_note', 'TEXT');
     this.ensureColumn('runs', 'counted', 'INTEGER NOT NULL DEFAULT 1');
     this.journalPath = join(dir, 'journal.jsonl');
   }
@@ -180,6 +184,18 @@ export class Store {
       : this.rows<Employee>("SELECT * FROM employees WHERE status != 'archived' ORDER BY created_at, rowid");
   }
   /** Everyone still employed, in every project. */
+  /**
+   * When this employee was last written to, last wrote, or last worked. The office's own notices do not count, and
+   * neither does history that came in with a packed chat. Each is the newest row of an index, not a count.
+   */
+  lastUsed(id: string): number {
+    const newest = (sql: string, ...params: SqlValue[]) => this.rows<{ t: number }>(sql, ...params)[0]?.t ?? 0;
+    return Math.max(
+      newest('SELECT started_at AS t FROM runs WHERE employee_id = ? AND counted = 1 ORDER BY started_at DESC LIMIT 1', id),
+      newest("SELECT created_at AS t FROM messages WHERE to_id = ? AND from_id != 'office' ORDER BY seq DESC LIMIT 1", id),
+      newest('SELECT created_at AS t FROM messages WHERE from_id = ? ORDER BY seq DESC LIMIT 1', id),
+    );
+  }
   active() { return this.rows<Employee>("SELECT * FROM employees WHERE status != 'archived' ORDER BY created_at, rowid"); }
   archived() { return this.rows<Employee>("SELECT * FROM employees WHERE status = 'archived' ORDER BY archived_at DESC, rowid DESC"); }
   reports(managerId: string) {

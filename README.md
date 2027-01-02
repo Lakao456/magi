@@ -186,8 +186,10 @@ What the window is built not to do:
 - **What it can change is a short list.** Send, answer, stop, pause, resume, let a worker go, restore; hire, start a
   project, change its name and brief, end it; rename a person or move a worker under someone else in its project; seat
   the one orchestrator; an employee's model, effort and permission; the settings above. Letting an employee change the
-  office's own program (`--office-code`) and what a project may read beside its own folder (`office share`) stay in
-  the terminal, and a project's folder never changes.
+  office's own program (`--office-code`) stays in the terminal, and a project's folder never changes. What employees
+  may read beside their project's folder is widened in one way only: Settings > Company > "Choose…" opens the Mac's
+  own folder dialog for the vault, then asks you to confirm the folder, who will read it and who may write there. The
+  page cannot pass a folder or answer those dialogs. Any other folder is shared from a terminal (`office share`).
 - **Files are opened by the office, not by the page.** The page names an item by its id, never by a path. Only pictures
   and clips are displayed; documents of safe kinds can be opened, and anything that could run is only shown in its
   folder. A file is judged by where its name really leads, so a link named like a picture that points at a program is
@@ -222,6 +224,30 @@ shared until you say so, from a terminal: `office project add ... --share <folde
 `office share <project> <folder>` later (`office unshare` takes it away). Everyone on the project may read there;
 writing is a right of its own (`--vault-write`, which managers and the orchestrator have). What the orchestrator's
 project shares is offered to each new project made in the window.
+
+With an orchestrator, one vault for the whole office can also be chosen in the window (Settings > Company). It takes
+the place of the old one in every project that shared it; when there was none, every active project gets it. A project
+that shares a folder of its own, or was made without the vault, is left as it is. Turns that are running keep what
+they started with.
+
+**Old chats tidy themselves.** Nothing is deleted, and everything below can be undone.
+
+- A worker's chat nobody has used for 14 days **goes to sleep**: it is kept whole and moves under one folded line,
+  "Asleep", in its project. Writing to it wakes it (so does a colleague's message; an office notice does not).
+  Managers and the orchestrator do not sleep, and nobody with mail waiting or a turn running is put away.
+- A chat asleep and unused for 30 days is **sorted**: the orchestrator (without one, each project's manager for its
+  own project) gets the list with its next turn and says, with a reason for each, which chats the work will come back
+  to and which can go. A chat it keeps is marked **Kept** and no later tidy-up touches it: it stays asleep until it
+  is written to. A chat it lets go moves to the Archive with the reason, and Restore brings it back with the
+  conversation it had. The office never starts a turn for this by itself; the button on the "Asleep" line asks for
+  the sorting now.
+- You can mark any chat to keep, put one to sleep or wake it from its row in the window, or with
+  `office set <who> --keep on|off` and `--asleep on|off`. A chat you mark is never let go by a tidy-up.
+- What each turn did and said is kept for good. Only the raw output its program printed is removed, 14 days after
+  the turn ended.
+
+The three numbers are on the Settings page and in `config.json` (`sleepAfterDays`, `sortAfterDays`, `keepRawDays`;
+0 turns that part off).
 
 - `office archive <who>` lets a worker go. Its whole chat moves to the **archive**, its reports move up one level, mail
   it never read is dropped. `office hire ... --replaces <name>` does that and seats a new employee at the same desk.
@@ -439,7 +465,8 @@ Adding a vendor means writing one adapter file.
 }
 ```
 
-The limits (`maxConcurrent`, `vendorDailyCalls`, `callTimeoutMs`, `quietTimeoutMs`, `vaultRoundDays`) and what a new
+The limits (`maxConcurrent`, `vendorDailyCalls`, `callTimeoutMs`, `quietTimeoutMs`, `vaultRoundDays`), the tidy-up
+(`sleepAfterDays`, `sortAfterDays`, `keepRawDays`) and what a new
 employee starts with (`defaultModels`, `defaultPermission`) are also on the window's Settings page.
 
 `claudeSettings` is handed to every Claude session, lean or with your own setup, so a guard hook you put here is never

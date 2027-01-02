@@ -68,6 +68,11 @@ export interface Employee {
   allow: string[];
   /** The owner has said this employee works on the office's own program and may change its files. Off for everyone else. */
   officeCode: boolean;
+  /** Set by the office when a chat has gone unused for a while: kept whole, out of the way. Real mail wakes it. */
+  asleepAt: number | null;
+  /** Never let go in a tidy-up, however long it sleeps: the work will come back to it. Set by whoever sorts, or by the owner. */
+  keep: boolean;
+  keepNote: string | null;
   createdAt: number;
 }
 
@@ -221,6 +226,12 @@ export interface Config {
   defaultPermission: Permission;
   /** How often a manager or the orchestrator is reminded to go through the vault, in days. 0 = never. */
   vaultRoundDays: number;
+  /** A worker's chat nobody has used for this many days goes to sleep: kept whole, out of the way. 0 = never. */
+  sleepAfterDays: number;
+  /** A sleeping chat unused for this many days is put to the orchestrator: keep it, or let it go (archived, restorable). 0 = never asked. */
+  sortAfterDays: number;
+  /** What a turn's program printed is kept this many days, then removed. What the turn did and said stays. 0 = kept for good. */
+  keepRawDays: number;
   houseRules: string[];
   /** Your own rules, added after the house rules (set in config.json). */
   extraRules: string[];

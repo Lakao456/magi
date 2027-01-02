@@ -52,7 +52,7 @@ const SHOTS = process.env.MAGI_SHOTS || '';
  * is there to answer one.
  */
 const DRIVE = SHOTS ? '' : process.env.MAGI_DRIVE || '';
-const NEEDS_A_PERSON = new Set(['pickFiles', 'revealItem', 'openItem', 'packChat', 'unpackChat', 'pickFolder', 'connect', 'remote', 'setLoginItem', 'openHome', 'openFolder']);
+const NEEDS_A_PERSON = new Set(['pickFiles', 'revealItem', 'openItem', 'packChat', 'unpackChat', 'pickFolder', 'chooseVault', 'dropVault', 'connect', 'remote', 'setLoginItem', 'openHome', 'openFolder']);
 const MAC = process.platform === 'darwin';
 /** Started with the Mac, or by anything else that wants the office without its window. */
 const QUIET = process.argv.includes(login.BACKGROUND);
@@ -77,8 +77,11 @@ const PAGE_MAY = new Set(['status', 'chat', 'inbox', 'archivePage', 'steps', 'ma
   'stop', 'pause', 'resume', 'stopAll', 'resumeAll', 'set', 'archive', 'restore', 'selfTest',
   'rename', 'hire', 'newProject', 'proposal', 'settings', 'setSettings', 'connections', 'capabilities', 'remoteEnd',
   // A project's name and brief, its end, a worker's place in it, and the one orchestrator. What a project may read
-  // beside its own folder is not among them: that is set from a terminal.
+  // beside its own folder is not among them: the vault is chosen in a system dialog (DESK.chooseVault), and any
+  // other folder is shared from a terminal.
   'programs', 'setProject', 'conclude', 'move', 'orchestrator',
+  // The tidy-up: a chat marked to stay, a chat put to sleep or woken, and asking for the sleeping ones to be sorted.
+  'keep', 'rest', 'sortNow',
   // Opening a concluded project again, taking back a message nobody has read, and marking answers as read.
   'reopen', 'withdraw', 'markAllRead']);
 
@@ -237,6 +240,9 @@ ipcMain.handle('office:call', (e, method, args) => answer(() => {
   return ask(method, Array.isArray(args) ? args : []);
 }));
 
+/** A list of names as a sentence reads it: "A", "A and B", "A, B and C". @param {string[]} list */
+const names = (list) => (list.length < 2 ? list.join('') : `${list.slice(0, -1).join(', ')} and ${list.at(-1)}`);
+
 /** @type {Record<string, (...args: any[]) => unknown>} */
 const DESK = {
   state: () => office,
@@ -311,6 +317,34 @@ const DESK = {
     if (!win) return null;
     const r = await dialog.showOpenDialog(win, { title: 'Choose the project\'s folder', properties: ['openDirectory', 'createDirectory'] });
     return r.canceled ? null : r.filePaths[0] ?? null;
+  },
+  // The vault: a folder of notes that projects may read beside their own. It widens what employees read, so the
+  // page passes nothing: the folder comes from the system dialog, and the owner says yes to the real path here.
+  chooseVault: async () => {
+    if (!win) return null;
+    const r = await dialog.showOpenDialog(win, { title: 'Choose the vault', message: 'Choose the folder of notes your projects may read', buttonLabel: 'Choose', properties: ['openDirectory'] });
+    if (r.canceled || !r.filePaths[0]) return null;
+    const plan = await ask('vaultPlan', [r.filePaths[0]]);
+    const sure = await dialog.showMessageBox(win, {
+      type: 'question', buttons: ['Share This Folder', 'Cancel'], defaultId: 1, cancelId: 1,
+      message: `Let your employees read "${path.basename(plan.folder)}"?`,
+      detail: `${plan.folder}\n\nEveryone in ${names(plan.projects)} will be able to read everything in this folder, from their next turn. `
+        + (plan.writers.length ? `${names(plan.writers)} may also change files there.` : 'Nobody may change files there until you give an employee the vault right.')
+        + (plan.was.length ? `\n\nIt takes the place of ${plan.was.join(', ')}.` : ''),
+    });
+    if (sure.response !== 0) return null;
+    return ask('vaultSet', [plan.folder]);
+  },
+  dropVault: async () => {
+    if (!win) return null;
+    const plan = await ask('vaultPlan', [null]);
+    const sure = await dialog.showMessageBox(win, {
+      type: 'question', buttons: ['Stop Sharing', 'Cancel'], defaultId: 1, cancelId: 1,
+      message: 'Stop sharing the vault?',
+      detail: `${plan.was.join('\n')}\n\n${names(plan.projects)} will no longer read it, from their next turn. Nothing in the folder is changed.`,
+    });
+    if (sure.response !== 0) return null;
+    return ask('vaultSet', [null]);
   },
   // Sign in to one of the programs: a terminal opens and the program's own sign-in runs there. The app sees none of it.
   connect: async (key) => {

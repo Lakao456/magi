@@ -56,6 +56,9 @@ export const DEFAULTS: Config = {
   },
   defaultPermission: 'bypass',
   vaultRoundDays: 7,
+  sleepAfterDays: 14,
+  sortAfterDays: 30,
+  keepRawDays: 14,
   houseRules: [
     'Write in plain English and keep it short.',
     'Never open, print, copy or move login or token files.',

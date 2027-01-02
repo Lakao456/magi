@@ -82,6 +82,8 @@ office writes itself has `fromId: 'office'` and the name `'the office (automatic
 | `officeCode` | boolean | May change the office's own program. Never set from the window. |
 | `vaultWrite` | boolean | May write to the project's shared folders. False when the project shares none or it is `read_only`. |
 | `archivedAt`, `sessionTurns` | number or null, number | Turns in its current conversation. |
+| `asleepAt` | number or null | Set while the chat is asleep: unused for a while, kept whole, out of the way. Mail from a person or a colleague wakes it; an office notice does not. Workers only. |
+| `keep`, `keepNote` | boolean, string or null | Marked to stay: no tidy-up lets it go. `keepNote` says who marked it and why (`<name>: <why>`, or `Kept by you.`). |
 | `notOpened` | boolean | A chat carried over from outside that has not had a turn here yet. |
 | `queued` | number | Messages waiting for it. |
 | `limit` | string or null | Set when mail waits and a daily limit holds it: `<who> reached today's limit of N turns`. |
@@ -120,7 +122,8 @@ All 36 names in `PAGE_MAY`. Nothing else in host.ts is reachable from the page (
 { home, defaultPermission,   the data folder; what a new employee may do when the hire does not say
   stopped,                   true while "Stop all" is in force
   vendors: [ { vendor, state, detail, until, version, planUse, planResetsAt, checkedAt, callsToday, dailyCap } ],
-  totals: { working, waiting, unread, blocked, cut, callsToday, archived },
+  totals: { working, waiting, unread, blocked, cut, callsToday, archived,
+            asleep, sortable },     sleeping chats; those asleep long enough to be sorted (see `sortNow`)
   projects: [ { id, name, folder, brief, shared: string[], employees: EmployeeRow[] } ] }
 ```
 
@@ -182,6 +185,7 @@ employee record (`id, projectId, name, title, description, vendor, model, effort
 vaultWrite, status, statusNote, sessionId, sessionTurns, dailyCallBudget, failStreak, directLines, tier, cwd,
 forkFrom, archivedAt, allow, officeCode, createdAt`) plus `project` (name), `reportedTo` (name, `'you'` for the
 owner), `turns`, `lastActiveAt`, `lastWords` (text of its last turn that said anything, or null) and `projectEnded`.
+When a tidy-up let it go, `statusNote` says who decided and why (`Let go in a tidy-up by <name>: <why>. ...`).
 `projects` are the concluded ones: `{ id, name, folder, extraFolders, brief, dailyCallBudget, headcountCap, status,
 concludedAt, createdAt }`.
 
@@ -238,6 +242,9 @@ letter; not `user`, `owner`, `office`, `you` or `me`; free in its project (a wor
 | `move` | `employeeId`, `managerId` or `null` | `true` | `null` or `''` = straight under the owner. Workers only; the manager must be current, in the same project, and not below it. |
 | `archive` | `employeeId` | `true` | Lets a worker go. Refused for the orchestrator, for a manager (`Conclude the project ...`), and while its chat is in a terminal. Its reports move up one level; mail still queued for it is dropped. |
 | `restore` | `employeeId` | `{ id, name, was }` | `name` differs from `was` when someone took the name meanwhile. Restoring a manager reopens its project; a worker of a concluded project is refused until then. |
+| `keep` | `employeeId`, `on: boolean`, `note?` | `{ keep, keepNote }` | Marks a chat to stay whatever a tidy-up says, or takes the mark away. Not for someone archived. `note` is kept as one line of 200; without one it reads `Kept by you.` |
+| `rest` | `employeeId`, `asleep: boolean` | `{ asleepAt }` | Puts an idle worker to sleep, or wakes it. Refused for a manager or the orchestrator (`... does not sleep`), for someone mid-turn, with mail waiting, or with its chat in a terminal. |
+| `sortNow` | none | `{ asked: string[], chats: number }` | Asks whoever sorts (the orchestrator; without one, each project's manager for its own) to say now which sleeping chats stay and which are archived. It is a message from the owner, so it starts their turn. Refuses `No chat has slept long enough to be sorted yet (N days unused).` and `There is nobody to sort them ...`. |
 | `stop` | `employeeId` | `true` | Cuts its turn now and pauses it; its mail goes back in the queue. Does nothing while its chat is in a terminal. |
 | `pause` | `employeeId` | `true` | Idle: paused at once. Mid-turn: paused when the turn ends (`statusNote` starts `Pauses when`). Does nothing while its chat is in a terminal. |
 | `resume` | `employeeId` | `true` | Back to `idle` from `paused`, `interrupted` or `blocked`. Refused while its chat is in a terminal. |
@@ -280,19 +287,22 @@ that cannot be written to, the office's own folders, and a manager name that is 
   maxConcurrent:    { claude, codex },            turns running at once, per program
   vendorDailyCalls: { claude, codex },            turns a day, 0 = no limit
   turnMinutes, quietMinutes, vaultRoundDays,      longest turn; cut a silent turn after (0 = never); vault round (0 = never)
+  sleepAfterDays, sortAfterDays, keepRawDays,     an unused chat sleeps after; a sleeping one is sorted after; a turn's raw output is kept for (each 0 = never)
   vendors:   [ { vendor, models: string[], levels: Permission[] } ],
   efforts:   [ 'low', 'medium', 'high', 'xhigh' ],     permissions: [ 'read_only', 'edit', 'edit_run', 'bypass' ],
-  ranges:    { maxConcurrent: [1, 8], vendorDailyCalls: [0, 100000], turnMinutes: [5, 1440], quietMinutes: [0, 720], vaultRoundDays: [0, 365] },
+  ranges:    { maxConcurrent: [1, 8], vendorDailyCalls: [0, 100000], turnMinutes: [5, 1440], quietMinutes: [0, 720], vaultRoundDays: [0, 365],
+               sleepAfterDays: [0, 3650], sortAfterDays: [0, 3650], keepRawDays: [0, 3650] },
   templates: [ { key, title, job, model, permission, vaultWrite } ],     ready-made jobs; model and permission can be null
   projects:  [ { id, name } ],                    active projects
   hasOrchestrator, orchestrator,                  boolean; { id, name } or null
-  vault: string[],                                folders a new project is given to read
+  vault: string[],                                folders a new project is given to read: what the orchestrator's project shares.
+                                                  Chosen with `desk('chooseVault')`, never by a call
   anyShared }                                     whether any active project shares a folder
 ```
 
 **`setSettings(patch)`** returns `settings()` again. `patch` may hold `defaultModels` (per vendor, `model` and/or
 `effort`), `defaultPermission`, `maxConcurrent` and `vendorDailyCalls` (per vendor), `turnMinutes`, `quietMinutes`,
-`vaultRoundDays`. Numbers may be sent as numbers or as strings of digits. Refuses `<Field> must be a whole number from
+`vaultRoundDays`, `sleepAfterDays`, `sortAfterDays`, `keepRawDays`. Numbers may be sent as numbers or as strings of digits. Refuses `<Field> must be a whole number from
 <min> to <max>.`, a silent-turn time longer than the longest turn, `Nothing to change.`, and a `config.json` that is
 not valid JSON. Takes effect from the next turn.
 
@@ -328,6 +338,8 @@ dialog, the Finder, Terminal or another app (`setLoginItem` opens nothing but is
 | `copyItem` | `itemId` | `true` | no | Copies the item's `text`, or else its `ref`. |
 | `pickFiles` | none | `string[]` | yes | Open dialog, several files. Absolute paths, at most 20; empty when cancelled. |
 | `pickFolder` | none | a path or `null` | yes | Folder dialog (a folder can be made in it). |
+| `chooseVault` | none | `{ folder, projects: string[] }` or `null` | yes | Needs an orchestrator. The app opens the folder dialog, then asks the owner to confirm the real path, who will read it and who may write there. The page passes no path and cannot answer either dialog. The vault replaces the old one in every project that shared it; with none before, every active project gets it. `null` when the owner backs out. Refuses a folder the office may not share (its own data or program, a folder above them). |
+| `dropVault` | none | `{ folder: null, projects: string[] }` or `null` | yes | Stops sharing the vault, after the owner confirms. Nothing in the folder is changed. Refuses `No vault is shared.` |
 | `revealItem` | `itemId` | `true` | yes | Shows the file in the Finder. Refuses `That file is not on disk any more.` |
 | `openItem` | `itemId` | `true` | yes | A link opens in the browser. A file is opened as a read-only copy in its usual app, only when `openable`. Refuses a missing, moved or too large file. |
 | `openFolder` | `projectId` | `true` | yes | Shows the project's folder in the Finder. |

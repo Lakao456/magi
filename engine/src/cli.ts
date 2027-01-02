@@ -59,6 +59,8 @@ The company
               (nothing said: acts without asking, on Opus; "--as runner" is Sonnet for small repeated work)
   office set <who> [--title ..] [--job ..] [--model ..] [--effort ..] [--permission ..] [--vault-write on|off] [--budget N]
                    [--office-code on|off]       may this employee change the office's own program (off for everyone at first)
+                   [--keep on|off]              this chat stays, whatever a tidy-up would say
+                   [--asleep on|off]            put a chat out of the way, or wake it (real mail wakes it too)
   office rename <who> <new name>                a new name; the chat and the conversation stay
   office move <who> <manager|owner>             change who a worker reports to
   office archive <who>                          let a worker go; its chat moves to the archive
@@ -102,7 +104,7 @@ const many = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
 const OPTIONS: Record<string, string[]> = {
   project: ['share', 'brief', 'budget'],
   hire: ['vendor', 'tier', 'as', 'title', 'job', 'focus', 'manager', 'model', 'effort', 'permission', 'profile', 'vault-write', 'budget', 'replaces', 'office-code'],
-  set: ['title', 'job', 'model', 'effort', 'permission', 'vault-write', 'budget', 'office-code', 'forget-allowed'],
+  set: ['title', 'job', 'model', 'effort', 'permission', 'vault-write', 'budget', 'office-code', 'forget-allowed', 'keep', 'asleep'],
   send: ['file'], run: ['watch', 'minutes'], allow: ['always', 'read'], sessions: ['days', 'all'], import: ['title', 'manager', 'model'], unpack: ['keep-folder'],
 };
 /**
@@ -287,7 +289,7 @@ function printStatus(office: Engine) {
     const kids = (boss: string | null, depth: number) => {
       for (const e of p.employees.filter((x) => (boss ? x.managerId === boss : !x.managerId || !here.has(x.managerId)))) {
         const mark = e.tier === 'orchestrator' ? 'ORCHESTRATOR ' : e.tier === 'manager' ? 'MANAGER ' : '';
-        const state = e.forkFrom && !e.sessionId && e.status === 'idle' ? 'not opened' : e.status;
+        const state = e.forkFrom && !e.sessionId && e.status === 'idle' ? 'not opened' : e.asleepAt !== null && e.status === 'idle' ? (e.keep ? 'asleep, kept' : 'asleep') : e.status;
         console.log(`${'  '.repeat(depth + 1)}${e.name.padEnd(20)} ${state.padEnd(11)} ${mark}${clip(e.title, 44)}  (${e.vendor} ${e.model}${e.effort ? `/${e.effort}` : ''})`
           + (e.queued ? `  mail ${e.queued}` : '') + (e.callsToday ? `  turns today ${e.callsToday}` : '') + (e.contextTokens ? `  context ${e.contextTokens}` : '')
           + (e.reviewsWaiting ? `  reviews ${e.reviewsWaiting}` : '')
@@ -610,10 +612,17 @@ async function main() {
       if (flag('budget')) patch.dailyCallBudget = limit(flag('budget'));
       if (flag('forget-allowed')) patch.allow = [];
       if (flag('office-code')) patch.officeCode = onOff('office-code', flag('office-code')!);
-      if (!Object.keys(patch).length) throw new Error('Nothing to change. See "office help".');
-      const now = office.updateEmployee(e.id, patch);
-      console.log(`${now.name}: ${now.title} (${now.vendor} ${now.model}${now.effort ? `/${now.effort}` : ''}; ${now.permission}${now.vaultWrite && now.permission !== 'read_only' ? '; may edit shared folders' : ''}${now.officeCode ? "; MAY CHANGE THE OFFICE'S OWN PROGRAM" : ''}). `
-        + 'A model or job change applies from the next turn; the job text only reaches a conversation that has not started yet.');
+      // Resting and keeping are the tidy-up's two marks; they are set on their own, with or without other changes.
+      const rest: string[] = [];
+      if (flag('keep')) { const k = office.keepEmployee(e.id, onOff('keep', flag('keep')!)); rest.push(k.keep ? 'kept: no tidy-up lets this chat go' : 'no longer marked to keep'); }
+      if (flag('asleep')) { const a = office.restEmployee(e.id, onOff('asleep', flag('asleep')!)); rest.push(a.asleepAt !== null ? 'asleep: out of the way until it gets mail' : 'awake'); }
+      if (rest.length) console.log(`${e.name}: ${rest.join('; ')}.`);
+      if (!Object.keys(patch).length && !rest.length) throw new Error('Nothing to change. See "office help".');
+      if (Object.keys(patch).length) {
+        const now = office.updateEmployee(e.id, patch);
+        console.log(`${now.name}: ${now.title} (${now.vendor} ${now.model}${now.effort ? `/${now.effort}` : ''}; ${now.permission}${now.vaultWrite && now.permission !== 'read_only' ? '; may edit shared folders' : ''}${now.officeCode ? "; MAY CHANGE THE OFFICE'S OWN PROGRAM" : ''}). `
+          + 'A model or job change applies from the next turn; the job text only reaches a conversation that has not started yet.');
+      }
 
     } else if (cmd === 'rename') {
       const e = who(office, pos[0]);

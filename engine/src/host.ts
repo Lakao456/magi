@@ -98,6 +98,7 @@ const whole = (v: unknown, what: string, min: number, max: number): number => {
 const hhmm = (t: number) => new Date(t).toTimeString().slice(0, 5);
 const RANGES = {
   maxConcurrent: [1, 8], vendorDailyCalls: [0, 100_000], turnMinutes: [5, 1440], quietMinutes: [0, 720], vaultRoundDays: [0, 365],
+  sleepAfterDays: [0, 3650], sortAfterDays: [0, 3650], keepRawDays: [0, 3650],
 } as const satisfies Record<string, readonly [number, number]>;
 
 export class Host {
@@ -140,6 +141,9 @@ export class Host {
       set: (e, patch) => this.set(id(e), patch),
       rename: (e, name) => this.office.renameEmployee(id(e), str(name, 'name', 40)).name,
       archive: (e) => { this.office.archive(id(e)); return true; },
+      keep: (e, on, note) => { const x = this.office.keepEmployee(id(e), on === true, typeof note === 'string' ? note.slice(0, 200) : ''); return { keep: x.keep, keepNote: x.keepNote }; },
+      rest: (e, asleep) => { const x = this.office.restEmployee(id(e), asleep === true); return { asleepAt: x.asleepAt }; },
+      sortNow: () => this.office.sortNow(),
       restore: (e) => { const was = this.office.store.employee(id(e))?.name ?? ''; const back = this.office.restore(id(e)); return { id: back.id, name: back.name, was }; },
       reopen: (p) => { const x = this.office.reopenProject(id(p)); return { id: x.id, name: x.name }; },
       withdraw: (m) => { this.office.withdraw(id(m)); return true; },
@@ -168,6 +172,15 @@ export class Host {
       packTo: (e, path) => packChat(this.office, id(e), this.filePath(path)),
       packInfo: (path) => describePack(this.filePath(path)),
       unpackFrom: (path, project, keepFolder) => this.unpackFrom(this.filePath(path), id(project), typeof keepFolder === 'string' && keepFolder.length <= 300 ? keepFolder : null),
+      // For the app's main process only: the vault widens what employees read, so its folder comes from a system
+      // dialog the page cannot drive, and the owner says yes to the path as the disk resolves it.
+      vaultPlan: (path) => this.vaultPlan(path),
+      vaultSet: (path) => {
+        if (path === null) return this.office.setVault(null);
+        // The path that was shown is the one that is shared: a folder swapped for a link in between is refused.
+        if (this.vaultPlan(path).folder !== path) throw new Error('That folder changed while you were choosing. Choose it again.');
+        return this.office.setVault(this.filePath(path));
+      },
     };
   }
 
@@ -271,6 +284,8 @@ export class Host {
       id: e.id, projectId: e.projectId, name: e.name, title: e.title, description: e.description, vendor: e.vendor, model: e.model,
       effort: e.effort, managerId: e.managerId, manager: e.managerId ? this.office.nameOf(e.managerId) : USER_NAME, tier: e.tier,
       status: e.status, statusNote: e.statusNote, permission: e.permission, profile: e.profile, officeCode: e.officeCode,
+      /** Asleep: unused for a while, kept whole and out of the way; real mail wakes it. Keep: never let go in a tidy-up. */
+      asleepAt: e.asleepAt, keep: e.keep, keepNote: e.keepNote,
       vaultWrite: e.vaultWrite && shared > 0 && e.permission !== 'read_only', archivedAt: e.archivedAt, sessionTurns: e.sessionTurns,
       /** A chat carried over from outside that has not had a turn here yet. */
       notOpened: !!e.forkFrom && !e.sessionId && e.status === 'idle',
@@ -304,6 +319,9 @@ export class Host {
         cut: employees.filter((e) => e.status === 'interrupted').length,
         callsToday: store.callsSince(since, {}),
         archived: store.archived().length,
+        /** Chats out of the way, and how many of those have slept long enough for the orchestrator to sort. */
+        asleep: employees.filter((e) => e.asleepAt !== null).length,
+        sortable: this.office.sortable(this.now()).length,
       },
       projects: store.projects().filter((p) => p.status === 'active').map((p) => ({
         id: p.id, name: p.name, folder: p.folder, brief: p.brief, shared: p.extraFolders,
@@ -534,6 +552,12 @@ export class Host {
     if (v !== 'claude' && v !== 'codex') throw new Error('Say which program the employee runs on: Claude or Codex.');
     return v;
   }
+  /** What choosing this vault (or none) would do, in names: for the question the app asks before it is done. */
+  private vaultPlan(path: unknown) {
+    const plan = this.office.vaultPlan(path === null ? null : this.filePath(path));
+    return { folder: plan.folder, was: plan.was, projects: plan.projects.map((p) => p.name), writers: plan.writers.map((e) => e.name) };
+  }
+
   private filePath(v: unknown): string {
     let p = str(v, 'file name', 2000).trim();
     // "~" is the owner's home folder, as it is everywhere else on a Mac.
@@ -720,6 +744,8 @@ export class Host {
       home: this.office.home,
       defaultModels: c.defaultModels, defaultPermission: c.defaultPermission, maxConcurrent: c.maxConcurrent, vendorDailyCalls: c.vendorDailyCalls,
       turnMinutes: Math.round(c.callTimeoutMs / 60_000), quietMinutes: Math.round(c.quietTimeoutMs / 60_000), vaultRoundDays: c.vaultRoundDays,
+      /** Housekeeping: days until an unused chat sleeps, days until a sleeping one is sorted, days a turn's raw output is kept. 0 = never. */
+      sleepAfterDays: c.sleepAfterDays, sortAfterDays: c.sortAfterDays, keepRawDays: c.keepRawDays,
       vendors: VENDORS.map((v) => ({ vendor: v, models: [...new Set([c.defaultModels[v].model, ...MODELS[v]])], levels: LEVELS[v] })),
       efforts: EFFORTS, permissions: PERMISSIONS,
       /** What each number may be, so the window can say it beside the field and not only after a mistake. */
@@ -767,6 +793,9 @@ export class Host {
     if (p.turnMinutes !== undefined) next.callTimeoutMs = whole(p.turnMinutes, 'Longest turn, in minutes,', ...RANGES.turnMinutes) * 60_000;
     if (p.quietMinutes !== undefined) next.quietTimeoutMs = whole(p.quietMinutes, 'Cut a silent turn after, in minutes,', ...RANGES.quietMinutes) * 60_000;
     if (p.vaultRoundDays !== undefined) next.vaultRoundDays = whole(p.vaultRoundDays, 'Vault tidy-up, in days,', ...RANGES.vaultRoundDays);
+    if (p.sleepAfterDays !== undefined) next.sleepAfterDays = whole(p.sleepAfterDays, 'Days until an unused chat sleeps', ...RANGES.sleepAfterDays);
+    if (p.sortAfterDays !== undefined) next.sortAfterDays = whole(p.sortAfterDays, 'Days until a sleeping chat is sorted', ...RANGES.sortAfterDays);
+    if (p.keepRawDays !== undefined) next.keepRawDays = whole(p.keepRawDays, 'Days a turn\'s raw output is kept', ...RANGES.keepRawDays);
     // A turn is cut at its longest anyway, so a longer silence than that would never be reached.
     const longest = next.callTimeoutMs ?? c.callTimeoutMs;
     const silence = next.quietTimeoutMs ?? c.quietTimeoutMs;

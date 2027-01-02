@@ -31,6 +31,10 @@ export interface Employee {
   /** May change the office's own program. */
   officeCode?: boolean;
   archivedAt: number | null;
+  /** Asleep: unused for a while, kept whole and out of the way. Keep: no tidy-up lets this chat go. */
+  asleepAt?: number | null;
+  keep?: boolean;
+  keepNote?: string | null;
   sessionTurns: number;
   notOpened: boolean;
   queued: number;
@@ -62,7 +66,7 @@ export interface VendorRow {
   planUse: number | null; planResetsAt: number | null; checkedAt: number | null; callsToday: number; dailyCap: number;
 }
 export interface Project { id: string; name: string; folder: string; brief: string; shared: string[]; employees: Employee[] }
-export interface Totals { working: number; waiting: number; unread: number; blocked: number; cut: number; callsToday: number; archived: number }
+export interface Totals { working: number; waiting: number; unread: number; blocked: number; cut: number; callsToday: number; archived: number; asleep?: number; sortable?: number }
 export interface Status { home: string; defaultPermission: Permission; stopped: boolean; vendors: VendorRow[]; totals: Totals; projects: Project[] }
 
 export interface Message {
@@ -111,6 +115,8 @@ export interface Inbox {
 export interface ArchivedEmployee {
   id: string; projectId: string; name: string; title: string; vendor: Vendor; model: string; tier: Tier; archivedAt: number | null;
   project: string; reportedTo: string; turns: number; lastActiveAt: number | null; lastWords: string | null; projectEnded: boolean;
+  /** Why it was let go, when a tidy-up did it. */
+  statusNote?: string | null;
 }
 export interface ArchivedProject { id: string; name: string; folder: string; brief: string; concludedAt: number | null; createdAt: number }
 export interface Archive { employees: ArchivedEmployee[]; projects: ArchivedProject[] }
@@ -125,6 +131,9 @@ export interface Settings {
   turnMinutes: number;
   quietMinutes: number;
   vaultRoundDays: number;
+  sleepAfterDays: number;
+  sortAfterDays: number;
+  keepRawDays: number;
   vendors: Array<{ vendor: Vendor; models: string[]; levels: Permission[] }>;
   efforts: string[];
   permissions: Permission[];

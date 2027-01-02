@@ -90,7 +90,7 @@ const writer = hire(sceneTeam.id, 'writer', 'Shot list writer', 'claude', lead.i
 hire(sceneTeam.id, 'critic', 'Critic', 'codex', lead.id, { permission: 'read_only' });
 const continuity = hire(sceneTeam.id, 'continuity', 'Continuity checker', 'claude', lead.id, { effort: 'low' });
 const relightPm = hire(relight.id, 'relight-pm', 'Project lead · Relight', 'codex', orchestrator.id, { tier: 'manager' });
-hire(relight.id, 'grader', 'Grade matcher', 'claude', relightPm.id);
+const grader = hire(relight.id, 'grader', 'Grade matcher', 'claude', relightPm.id);
 const temp = hire(relight.id, 'temp', 'Plate sorter', 'claude', relightPm.id);
 const toolsPm = hire(tools.id, 'tools-pm', 'Project lead · Tools', 'claude', orchestrator.id, { tier: 'manager' });
 const dev = hire(tools.id, 'dev', 'Pipeline developer', 'claude', toolsPm.id, { profile: 'full', permission: 'edit_run' });
@@ -142,6 +142,8 @@ const escape = w(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Es
 const buttons = `[...document.querySelectorAll('${w('.card.ask .btn', `${ASK} :is([data-test="yes"], [data-test="always"], [data-test="no"])`)}')].map((b) => b.textContent + (b.disabled ? ' (off)' : ' (on)')).join(', ')`;
 /** Every permission card on the page: whether it is in a tab that is showing, and whether its yes can be pressed. */
 const cards = `[...document.querySelectorAll('${ASK}')].map((c) => (c.offsetParent === null ? 'hidden' : 'shown') + ':' + (c.querySelector('${YES}').disabled ? 'off' : 'on')).join(' ')`;
+const graderRow = `[...document.querySelectorAll('[data-test="tree"] [data-test="row"]')].find((r) => r.dataset.name === 'grader')`;
+const graderNow = `__office.S.status.projects.flatMap((p) => p.employees).find((e) => e.name === 'grader')`;
 const dockTab = (tab: string) => w(`__office.S.dock.tab = '${tab}'; __office.act.render();`, `__office.setDockTab('${tab}');`);
 const widths = `[document.querySelector('${w('.left', '[data-test="left"]')}').offsetWidth, document.querySelector('${w('.dock', '[data-test="dock"]')}').offsetWidth]`;
 const panels = (leftOpen: boolean, dockOpen: boolean, lw: number, dw: number) => w(
@@ -203,6 +205,15 @@ const plan = [
     { js: `document.querySelector('[data-test="caps-show"]')?.click(); 0`, wait: 2500 },
     { js: `document.querySelector('[data-test="cap-group"] [data-test="set-row"]')?.click(); document.querySelector('[data-test="cap-group"]')?.scrollIntoView({ block: 'start' }); 0`, wait: 600, shot: '14g-what-employees-can-use' },
     { js: `({ capGroups: document.querySelectorAll('[data-test="cap-group"]').length, capItems: document.querySelectorAll('[data-test="cap-list"] [data-test="cap-item"]').length, capFilter: document.querySelectorAll('[data-test="cap-filter"]').length })` },
+    // The vault is chosen from here, in a system dialog this run cannot answer: the button is there, and that is all.
+    { js: `({ vaultButton: document.querySelectorAll('[data-test="choose-vault"]').length })` },
+    // A chat put to sleep moves under one folded line in its project. There it can be marked to stay, and woken.
+    { js: `__office.call('rest', ${JSON.stringify(grader.id)}, true).then(() => __office.act.refresh()).then(() => 0)`, wait: 900 },
+    { js: `document.querySelector('[data-test="row-asleep"] button[aria-expanded]')?.click(); 0`, wait: 500 },
+    { js: `${graderRow}?.querySelector('[data-test="keep"]')?.click(); 0`, wait: 900, shot: '14h-asleep' },
+    { js: `(() => { const g = ${graderNow}; return { asleep: [document.querySelectorAll('[data-test="row-asleep"]').length, g.asleepAt != null, g.keep, ${graderRow}?.querySelector('[data-test="row-state"]')?.textContent ?? ''].join() }; })()` },
+    { js: `${graderRow}?.querySelector('[data-test="wake"]')?.click(); 0`, wait: 900 },
+    { js: `({ awake: [document.querySelectorAll('[data-test="row-asleep"]').length, ${graderNow}.asleepAt == null].join() })` },
   ] : []),
   { js: `${open(lead.id)}`, wait: 600 },
   { js: `__office.call('stopAll').then(() => 0)`, wait: 900, shot: '15-stopped' },
@@ -263,6 +274,9 @@ if (!(Number(fact('graph')) >= 9) || fact('picked') !== 'true') problems.push(`t
 if (fact('banner') !== '1') problems.push(`a signed-out program was not said at the top of the window (${fact('banner')})`);
 if (fact('pageErrors') !== '') problems.push(`the page reported errors: ${fact('pageErrors')}`);
 if (ui && (fact('capGroups') !== '4' || fact('capItems') !== '13' || fact('capFilter') !== '1')) problems.push(`what employees can use is not shown as lists (${fact('capGroups')} groups, ${fact('capItems')} connectors in the open one, ${fact('capFilter')} filter)`);
+if (ui && fact('vaultButton') !== '1') problems.push(`the settings page does not offer to choose the vault (${fact('vaultButton')})`);
+if (ui && fact('asleep') !== '1,true,true,Kept') problems.push(`a chat put to sleep is not gathered under its project's sleeping line, or could not be marked to stay (${fact('asleep')})`);
+if (ui && fact('awake') !== '0,true') problems.push(`a sleeping chat was not woken from its row (${fact('awake')})`);
 // The new window's graph has an empty place under each manager, and one for a new project.
 if (ui && fact('slots') !== 'hire,hire,hire,project') problems.push(`the team graph's empty places are not all there (${fact('slots')})`);
 const looked = out.find((x): x is { unreadAfterLooking: number } => typeof x === 'object' && x !== null && 'unreadAfterLooking' in x);

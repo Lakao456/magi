@@ -28,6 +28,7 @@ export function ArchivePage() {
                       </div>
                       <div className="text-xs text-muted-foreground">{[e.project, e.reportedTo && `reported to ${e.reportedTo}`, plural(e.turns, 'turn')].filter(Boolean).join(', ')}</div>
                       {e.projectEnded && <div className="text-xs text-waiting">{e.tier === 'manager' ? 'Its project has ended. Restoring it opens the project again.' : 'Its project has ended. Restore its manager first.'}</div>}
+                      {e.statusNote && <div className="text-xs text-muted-foreground" data-test="left-note">{e.statusNote}</div>}
                       {e.lastWords && <p className="selectable line-clamp-3 break-words whitespace-pre-wrap text-muted-foreground">{clip(e.lastWords, 700)}</p>}
                       <div className="-ml-2 flex gap-1 pt-0.5">
                         <Button size="sm" variant="ghost" onClick={() => openChat(e.id)}>Read the chat</Button>

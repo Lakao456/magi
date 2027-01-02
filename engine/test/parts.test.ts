@@ -20,7 +20,7 @@ const tmp = () => mkdtempSync(join(tmpdir(), 'office-parts-'));
 const employee = (over: Partial<Employee> = {}): Employee => ({
   id: 'emp_1', projectId: 'prj_1', name: 'writer', title: 'Writer', description: '', vendor: 'claude', model: 'sonnet', effort: 'medium',
   managerId: null, profile: 'lean', permission: 'edit', vaultWrite: false, status: 'idle', statusNote: null, sessionId: null,
-  sessionTurns: 0, dailyCallBudget: 0, failStreak: 0, directLines: [], tier: 'worker', cwd: null, forkFrom: null, archivedAt: null, allow: [], officeCode: false, createdAt: 0, ...over,
+  sessionTurns: 0, dailyCallBudget: 0, failStreak: 0, directLines: [], tier: 'worker', cwd: null, forkFrom: null, archivedAt: null, allow: [], officeCode: false, asleepAt: null, keep: false, keepNote: null, createdAt: 0, ...over,
 });
 
 const request = (over: Partial<TurnRequest> = {}): TurnRequest => ({
