@@ -107,8 +107,10 @@ export async function packChat(office: Engine, employeeId: string, dest: string)
   const file = sessionId ? findRecord(e.vendor, sessionId) : null;
   // The program's own record of the conversation can be gone (cleaned up, or made on another machine). What was said
   // here is still worth keeping, so the chat is packed without it, and whoever packs is told what is missing.
-  const lost = !!e.sessionId && !file;
   const bytes = file ? wholeLines(file, statSync(file).size) : 0;
+  // A record with no whole line in it (empty, or cut off in its first line) is no record: nothing could carry on from it.
+  const kept = !!file && bytes > 0;
+  const lost = !!e.sessionId && !kept;
 
   const runs = office.store.runsOf(e.id, 100_000).filter((r) => r.status !== 'running');
   const index = new Map(runs.map((r, i) => [r.id, i]));
@@ -120,7 +122,7 @@ export async function packChat(office: Engine, employeeId: string, dest: string)
     format: FORMAT, version: VERSION, packedAt: Date.now(),
     employee: { name: e.name, title: e.title, description: e.description, vendor: e.vendor, model: e.model, effort: e.effort, tier: e.tier },
     project: project?.name ?? '',
-    record: file && sessionId ? { vendor: e.vendor, id: sessionId, cwd: e.cwd ?? project?.folder ?? null, bytes, name: basename(file) } : null,
+    record: file && kept && sessionId ? { vendor: e.vendor, id: sessionId, cwd: e.cwd ?? project?.folder ?? null, bytes, name: basename(file) } : null,
     mail,
     runs: runs.map((r) => ({ status: r.status, error: r.error, text: r.text, startedAt: r.startedAt, endedAt: r.endedAt, usage: r.usage })),
   };
@@ -145,7 +147,7 @@ export async function packChat(office: Engine, employeeId: string, dest: string)
     rmSync(part, { force: true });
     throw err;
   }
-  return { file: dest, bytes: statSync(dest).size, turns: runs.length, record: !!file, lost };
+  return { file: dest, bytes: statSync(dest).size, turns: runs.length, record: kept, lost };
 }
 
 const text = (v: unknown, max: number) => (typeof v === 'string' ? v.slice(0, max) : '');
@@ -166,7 +168,8 @@ function checkHead(raw: unknown): PackHead {
     }
     const name = text(r.name, 200);
     if (e.vendor === 'codex' && !(ROLLOUT.test(name) && name.endsWith(`-${r.id}.jsonl`))) throw new Error('The packed chat\'s Codex record has a name this office cannot place.');
-    record = { vendor: e.vendor, id: r.id, cwd: typeof r.cwd === 'string' ? r.cwd.slice(0, 2000) : null, bytes: Math.floor(r.bytes), name };
+    // A record of no bytes (packed before that was caught) is no record: the chat is unpacked as words only.
+    if (Math.floor(r.bytes) > 0) record = { vendor: e.vendor, id: r.id, cwd: typeof r.cwd === 'string' ? r.cwd.slice(0, 2000) : null, bytes: Math.floor(r.bytes), name };
   }
   const now = Date.now();
   const runs: PackedRun[] = (Array.isArray(o.runs) ? o.runs : []).slice(0, 100_000).map((r: Record<string, unknown>) => ({
@@ -350,8 +353,8 @@ export async function unpackChat(office: Engine, file: string, as: { projectId: 
     const ids = seen.runs.map(() => newId('run'));
     seen.runs.forEach((r, i) => office.store.insert('runs', {
       id: ids[i], employeeId: e.id, vendor: e.vendor, status: r.status, errorKind: null, error: r.error, text: r.text, sessionId: null,
-      usage: null, startedAt: r.startedAt, endedAt: r.endedAt ?? r.startedAt,
-    } satisfies Run));
+      usage: null, startedAt: r.startedAt, endedAt: r.endedAt ?? r.startedAt, counted: false,
+    }));
     for (const m of seen.mail) {
       const msg: Message = {
         id: newId('msg'), fromId: m.from === 'owner' ? USER : e.id, toId: m.from === 'owner' ? e.id : USER, kind: m.kind as MessageKind, body: m.body, files: m.files,

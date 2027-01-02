@@ -82,22 +82,10 @@ Keeping a chat, or moving it to another machine
   office selftest                               one small real call to Claude and to Codex
 
 <who> is project/name, or just the name when only one employee has it.
+A message, a reason or a name of more than one word goes in quotes. After a bare -- nothing is read as an option,
+so a word that starts with dashes can be sent: office send dev -- --watch
 Tiers: the orchestrator stays for good, a manager until its project concludes, workers come and go.
 Data folder: ${officeHome()}`;
-
-function parse(argv: string[]) {
-  const pos: string[] = [];
-  const flags: Record<string, string[]> = {};
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (!a.startsWith('--')) { pos.push(a); continue; }
-    const key = a.slice(2);
-    const next = argv[i + 1];
-    if (next === undefined || next.startsWith('--')) (flags[key] ??= []).push('true');
-    else { (flags[key] ??= []).push(next); i++; }
-  }
-  return { pos, flags, flag: (k: string) => flags[k]?.[0] };
-}
 
 /** One backslash. */
 const BS = String.fromCharCode(92);
@@ -117,6 +105,84 @@ const OPTIONS: Record<string, string[]> = {
   set: ['title', 'job', 'model', 'effort', 'permission', 'vault-write', 'budget', 'office-code', 'forget-allowed'],
   send: ['file'], run: ['watch', 'minutes'], allow: ['always', 'read'], sessions: ['days', 'all'], import: ['title', 'manager', 'model'], unpack: ['keep-folder'],
 };
+/**
+ * The options that are switches: said bare they mean yes, and the word after one is not its value. These are the ones
+ * read below as a plain yes. Every other option needs a value, and is refused without one: it is never taken to say "true".
+ */
+const SWITCHES: Record<string, string[]> = { set: ['forget-allowed'], run: ['watch'], allow: ['always', 'read'], sessions: ['all'] };
+/** Said bare or with a value: "office hire --vault-write" is a yes, and so is "--vault-write on", as "office set" writes it. */
+const BARE_OR_VALUE: Record<string, string[]> = { hire: ['vault-write'] };
+/** The options that may be said several times, a value each time. Any other is said once: of two, one would go unread. */
+const REPEATED = ['share', 'file'];
+/** The options whose value is a length of time, in days or minutes: a number above zero. */
+const SPANS = ['days', 'minutes'];
+/**
+ * Every command, with the most plain words it reads. A word too many is refused, never dropped: a message typed
+ * without its quotes would otherwise go out cut to its first word, and the command would say it went well.
+ */
+const WORDS: Record<string, number> = {
+  selftest: 0, status: 0, guards: 0, sessions: 0, run: 0,
+  talk: 1, chat: 1, show: 1, allow: 1, end: 1, stop: 1, resume: 1, set: 1, archive: 1, fire: 1, restore: 1, conclude: 1, reopen: 1,
+  send: 2, deny: 2, hire: 2, rename: 2, move: 2, share: 2, unshare: 2, pack: 2,
+  verdict: 3, project: 3, import: 3, unpack: 3,
+};
+/** What an option looks like. Anything else is text, so a sentence in quotes may start with dashes. */
+const OPTION = /^--[a-z][a-z-]*$/;
+/** What a table holds under a name, and never what every object carries: "toString" is not a template. */
+const own = <T>(table: Record<string, T>, key: string): T | undefined => (Object.hasOwn(table, key) ? table[key] : undefined);
+
+/** The words after the command, sorted into plain words and options. Whatever is wrong with an option is said here. */
+function parse(cmd: string, argv: string[]) {
+  const pos: string[] = [];
+  // Made with nothing in it, so that "--constructor" is an option nobody has and not something found on every object.
+  const flags: Record<string, string[]> = Object.create(null);
+  const known = own(OPTIONS, cmd) ?? [];
+  const switches = own(SWITCHES, cmd) ?? [];
+  const either = own(BARE_OR_VALUE, cmd) ?? [];
+  let dashed: string | undefined;   // the first word that starts with dashes and was still read as text
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    // A bare "--" ends the options: everything after it is text, whatever it starts with.
+    if (a === '--') { pos.push(...argv.slice(i + 1)); break; }
+    if (!OPTION.test(a)) { if (/^--\S+$/.test(a)) dashed ??= a; pos.push(a); continue; }
+    const key = a.slice(2);
+    if (!known.includes(key)) throw new Error(`"office ${cmd}" has no option --${key}. "office help" lists what it takes.`);
+    const next = argv[i + 1];
+    const given = next !== undefined && next !== '--' && !OPTION.test(next);
+    let value = 'true';
+    if (switches.includes(key)) { /* a yes; the next word is not this option's */ }
+    else if (given) { value = next; i++; }
+    else if (!either.includes(key)) throw new Error(`--${key} needs a value.`);
+    if (flags[key] && !REPEATED.includes(key) && !switches.includes(key)) throw new Error(`--${key} is given more than once. Say it once.`);
+    if (SPANS.includes(key) && !(Number(value) > 0 && Number.isFinite(Number(value)))) throw new Error(`--${key} is a number above zero. "${value}" is not one.`);
+    (flags[key] ??= []).push(value);
+  }
+  return { pos, flags, dashed, flag: (k: string): string | undefined => flags[k]?.[0] };
+}
+
+/** Text as it is typed so that it arrives as one word: in double quotes, or single ones where a shell would read something inside double. */
+const inQuotes = (s: string) => (/["$`\\]/.test(s) ? `'${s.split("'").join(`'${BS}''`)}'` : `"${s}"`);
+const asTyped = (s: string) => (/^[\w@%+=:,.\/-]+$/.test(s) ? s : inQuotes(s));
+
+/** More plain words than the command reads: refused with what to type instead. The words are never joined here, nor dropped. */
+function checkWords(cmd: string, pos: string[], dashed: string | undefined) {
+  const max = WORDS[cmd];
+  if (pos.length <= max) return;
+  const count = `"office ${cmd}" takes ${max ? many(max, 'word') : 'no words'}, got ${pos.length}: ${clip(pos.join(' '), 200)}.`;
+  // Which of the two was meant cannot be told from here, so the line covers both and suggests no command to paste.
+  if (dashed) throw new Error(`${count} "${dashed}" was read as a word, not an option: an option is written --name value in small letters, and a text of more than one word goes in quotes.`);
+  const rest = (from: number) => inQuotes(pos.slice(from).join(' '));
+  if (cmd === 'send') throw new Error(`Put the message in quotes: office send ${asTyped(pos[0])} ${rest(1)}`);
+  if (cmd === 'deny') throw new Error(`Put the reason in quotes: office deny ${asTyped(pos[0])} ${rest(1)}`);
+  if (cmd === 'verdict') throw new Error(`Put the comment in quotes: office verdict ${asTyped(pos[0])} ${asTyped(pos[1])} ${rest(2)}`);
+  throw new Error(`${count} ${max ? 'A name or a text of more than one word goes in quotes.' : '"office help" shows how it is written.'}`);
+}
+
+/** "on" or "off" and nothing else: a word that is neither is named, not quietly taken for off. */
+function onOff(name: string, v: string): boolean {
+  if (v !== 'on' && v !== 'off') throw new Error(`Say --${name} on or --${name} off.`);
+  return v === 'on';
+}
 /** A daily limit: a whole number, 0 for none. */
 function limit(v: string | undefined): number {
   if (v === undefined) return 0;
@@ -445,12 +511,14 @@ async function talk(office: Engine, first: Employee | null) {
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
-  const { pos, flags, flag } = parse(rest);
   if (!cmd || cmd === 'help' || cmd === '--help') { console.log(HELP); return; }
 
-  for (const k of Object.keys(flags)) {
-    if (!(OPTIONS[cmd] ?? []).includes(k)) throw new Error(`"office ${cmd}" has no option --${k}. "office help" lists what it takes.`);
-  }
+  // Whatever is wrong with how the command was typed is said before the office is opened. A mistyped command then
+  // makes no data folder, and a refused one has changed nothing.
+  if (!Object.hasOwn(WORDS, cmd)) { console.error(`There is no command "${cmd}". "office help" lists them all.`); process.exitCode = 2; return; }
+  const { pos, flags, flag, dashed } = parse(cmd, rest);
+  if (cmd === 'project' && pos[0] !== 'add') { console.error('Say what to do with a project: office project add <name> <folder>'); process.exitCode = 2; return; }
+  checkWords(cmd, pos, dashed);
   const owner = cmd === 'run' || cmd === 'talk';
   const office = new Engine({ home: officeHome(), role: owner ? 'owner' : 'client', adapters: { claude: new ClaudeAdapter(), codex: new CodexAdapter() }, program: programFolders() });
 
@@ -493,7 +561,7 @@ async function main() {
       const project = projectNamed(office, pos[0]);
       const tier = (flag('tier') ?? (flag('as') === 'orchestrator' ? 'orchestrator' : flag('as') === 'manager' ? 'manager' : 'worker')) as Tier;
       if (!TIERS.includes(tier)) throw new Error('A tier is orchestrator, manager or worker.');
-      const tpl = flag('as') ? TEMPLATES[flag('as')!] : tier !== 'worker' ? TEMPLATES[tier] : undefined;
+      const tpl = flag('as') ? own(TEMPLATES, flag('as')!) : tier !== 'worker' ? TEMPLATES[tier] : undefined;
       if (flag('as') && !tpl) throw new Error(`No template "${flag('as')}". There are: ${Object.keys(TEMPLATES).join(', ')}.`);
       const vendor = flag('vendor') as Vendor;
       if (vendor !== 'claude' && vendor !== 'codex') throw new Error('Say --vendor claude or --vendor codex.');
@@ -505,11 +573,12 @@ async function main() {
       checkEffort(flag('effort'));
       if (flag('profile') !== undefined && flag('profile') !== 'lean' && flag('profile') !== 'full') throw new Error('Say --profile lean or --profile full.');
       if (flag('vault-write') !== undefined && flag('vault-write') !== 'true' && flag('vault-write') !== 'on') throw new Error('--vault-write takes no value here: leave it out for no.');
+      const officeCode = flag('office-code') ? onOff('office-code', flag('office-code')!) : false;
       const common = {
         name: pos[1], vendor, description: [flag('job') ?? tpl?.description, flag('focus')].filter(Boolean).join(' ') || undefined, permission,
         model: flag('model') ?? (vendor === 'claude' ? tpl?.model : undefined), effort: flag('effort'),
         profile: flag('profile') as Profile | undefined, vaultWrite: flag('vault-write') ? true : tpl?.vaultWrite, dailyCallBudget: limit(flag('budget')),
-        officeCode: flag('office-code') === 'on',
+        officeCode,
       };
       let e: Employee;
       if (flag('replaces')) {
@@ -537,10 +606,10 @@ async function main() {
         checkLevel(e.vendor, flag('permission') as Permission);
         patch.permission = flag('permission') as Permission;
       }
-      if (flag('vault-write')) { if (!['on', 'off'].includes(flag('vault-write')!)) throw new Error('Say --vault-write on or --vault-write off.'); patch.vaultWrite = flag('vault-write') === 'on'; }
+      if (flag('vault-write')) patch.vaultWrite = onOff('vault-write', flag('vault-write')!);
       if (flag('budget')) patch.dailyCallBudget = limit(flag('budget'));
       if (flag('forget-allowed')) patch.allow = [];
-      if (flag('office-code')) { if (!['on', 'off'].includes(flag('office-code')!)) throw new Error('Say --office-code on or --office-code off.'); patch.officeCode = flag('office-code') === 'on'; }
+      if (flag('office-code')) patch.officeCode = onOff('office-code', flag('office-code')!);
       if (!Object.keys(patch).length) throw new Error('Nothing to change. See "office help".');
       const now = office.updateEmployee(e.id, patch);
       console.log(`${now.name}: ${now.title} (${now.vendor} ${now.model}${now.effort ? `/${now.effort}` : ''}; ${now.permission}${now.vaultWrite && now.permission !== 'read_only' ? '; may edit shared folders' : ''}${now.officeCode ? "; MAY CHANGE THE OFFICE'S OWN PROGRAM" : ''}). `
@@ -645,7 +714,15 @@ async function main() {
 
     } else if (cmd === 'run') {
       office.on('event', (ev: OfficeEvent) => printEvent(office, ev));
-      process.on('SIGINT', () => { console.log('\nClosing. Turns still running are cut; their mail stays queued.'); office.close(); process.exit(130); });
+      // Every signal that ends this program closes the office first, or the vendor programs it started would run on
+      // with no one to hear them: Ctrl-C, a plain "kill", and the terminal window being closed.
+      for (const [sig, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]] as const) {
+        process.on(sig, () => {
+          try { console.log('\nClosing. Turns still running are cut; their mail stays queued.'); } catch { /* the terminal is gone */ }
+          office.close();
+          process.exit(code);
+        });
+      }
       if (flag('watch')) { office.loop(); console.log('The office is open. Ctrl-C closes it.'); await new Promise(() => {}); }
       await office.idle(Number(flag('minutes') ?? 60) * 60_000);
       const s = office.status();
@@ -686,7 +763,8 @@ async function main() {
       else { office.resumeAll(); console.log('The office may run again.'); }
 
     } else {
-      console.error(cmd === 'project' ? 'Say what to do with a project: office project add <name> <folder>' : `There is no command "${cmd}". "office help" lists them all.`);
+      // Not reached while every command in WORDS has a branch above. One added there without a branch still says so.
+      console.error(`There is no command "${cmd}". "office help" lists them all.`);
       process.exitCode = 2;
     }
   } finally {

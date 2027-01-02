@@ -384,7 +384,7 @@ you ──► mail ──► guards ──► queue ──► one turn per emplo
 | Round cap | Two employees going back and forth on one task (3 rounds) | The next message is held; you allow two more rounds or end it |
 | Chain limit | One task passed along too many times (8) | Held; you allow or end |
 | Burst | More than 12 messages between two employees in 10 minutes | Held |
-| Duplicate | An employee sends another the same message again within 10 minutes | Delivered once. What you send yourself is always delivered, even twice |
+| Duplicate | An employee sends another the same message again in the same task within 10 minutes (same kind, words and files) | Delivered once. A turn's final answer and what you send yourself are always delivered, even twice |
 | Daily limits | Turns per employee, per project, per vendor | You are asked once: the mail waits until tomorrow, or you allow 10 more. A turn that never started (the program is not installed) is not counted |
 | Failures | Two failed tries per message; three failed turns in a row | You are asked; the employee is paused |
 | Turn time | A turn longer than 3 hours, or silent for 30 minutes | Cut and tried again once; then you are asked |

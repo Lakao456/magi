@@ -5,17 +5,19 @@
 //            -> the final answer is routed to whoever asked
 //
 // Nothing here talks to a model directly: that is the adapters' job.
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { accessSync, appendFileSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, appendFileSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 import type { Server, Socket } from 'node:net';
+import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { emptyUsage } from './adapters/adapter.ts';
 import type { Adapter, SelfTest, TurnRequest, TurnResult } from './adapters/adapter.ts';
 import { ALWAYS_ASK, RULE_UNSAFE, TOOL_NAME, asksOwner, spellings } from './adapters/claude.ts';
 import { loadConfig, toolServerPath, usualHomes } from './config.ts';
-import { UNSEEN, buildHandbook, buildWakeUp, oneLine, sharedNotesPath } from './handbook.ts';
+import { UNSEEN, buildHandbook, buildWakeUp, oneLine, screenSafe, sharedNotesPath } from './handbook.ts';
 import type { Neighbours, Target } from './handbook.ts';
 import { alive, claudeRecord, commandFile, remoteCommand, remoteDone, remotePid } from './remote.ts';
 import type { RemoteMode, RemoteSpec, RemoteState } from './remote.ts';
@@ -63,6 +65,15 @@ const SENDABLE = new Set<string>(['instruction', 'report', 'question', 'answer',
 const REPLY_AS: Record<string, MessageKind> = { instruction: 'report', question: 'answer', review_request: 'verdict' };
 const REPLY_WORD: Record<string, string> = { report: 'a report', answer: 'an answer', verdict: 'a verdict' };
 const DUPLICATE_WINDOW_MS = 10 * 60_000;
+/** The longest path a socket may have, in bytes, on the strictest system this runs on (a Mac: 104 with its closing zero). */
+const SOCKET_PATH_BYTES = 103;
+/** The most waiting mail one turn is woken with. */
+const BATCH_BYTES = 256 * 1024;
+/**
+ * Whether two names are the same name. Letter case apart, and however the accents are spelled: "é" can be one character
+ * or an "e" with a mark after it, and the two look identical on every screen.
+ */
+export const sameName = (a: string, b: string) => a.normalize('NFC').toLowerCase() === b.normalize('NFC').toLowerCase();
 const NAME = /^[a-z][a-z0-9_-]{0,23}$/i;
 const RESERVED = new Set([USER, USER_NAME, OFFICE, 'you', 'me']);
 const VENDOR_NAME: Record<Vendor, string> = { claude: 'Claude', codex: 'Codex' };
@@ -136,6 +147,11 @@ export function within(child: string, parent: string): boolean {
 function pidAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch (err) { return (err as NodeJS.ErrnoException).code === 'EPERM'; }
 }
+/** When a process started, as the system prints it; '' when it cannot be asked. */
+function pidBorn(pid: number): string {
+  try { return execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] }).trim(); }
+  catch { return ''; }
+}
 
 export class Engine extends EventEmitter {
   readonly home: string;
@@ -153,6 +169,8 @@ export class Engine extends EventEmitter {
   private dead = false;
   private door: Server | null = null;
   private asking = new Map<string, Socket>();   // by approval id: the session waiting for the owner's answer
+  private callers = new Set<Socket>();          // every open connection, so close() can end them all
+  private remoteTrouble = new Set<string>();    // terminal chats whose files could not be read, told once
   private configOver: Partial<Config>;
   private protect: string[] = [];
   private protectCode: string[] = [];
@@ -193,10 +211,15 @@ export class Engine extends EventEmitter {
   // ------------------------------------------------------------------ asking the owner before a step
 
   get socketPath() {
-    return process.platform === 'win32'
-      ? `\\\\.\\pipe\\magi-${createHash('sha1').update(this.home).digest('hex').slice(0, 12)}`
-      : join(this.home, 'office.sock');
+    if (process.platform === 'win32') return `\\\\.\\pipe\\magi-${createHash('sha1').update(this.home).digest('hex').slice(0, 12)}`;
+    return this.socketAway ?? join(this.home, 'office.sock');
   }
+  /**
+   * A socket's whole path may be about a hundred bytes and no more. A data folder with a long path of its own would
+   * leave the office unable to take any request, so its socket goes in a folder made for it in the temp folder instead:
+   * a new one at every start, which only this user can open. Every session is told the path, so nothing else needs it.
+   */
+  private socketAway: string | null = null;
 
   /** The office's own files. No employee's file tools may touch them: the database, the settings, other people's turns. */
   private protectRules(): string[] {
@@ -245,7 +268,7 @@ export class Engine extends EventEmitter {
    */
   private checkFolder(real: string, what: string, mayHoldCode = false) {
     if (within(this.home, real)) throw new Error(`${what} cannot be the office's data folder or a folder above it: ${real}`);
-    if (within(real, join(this.home, 'runs'))) throw new Error(`${what} cannot be inside the office's own records: ${real}`);
+    for (const own of ['runs', 'remote']) if (within(real, join(this.home, own))) throw new Error(`${what} cannot be inside the office's own records: ${real}`);
     for (const other of usualHomes()) {
       if (spellings(other).some((o) => spellings(this.home).includes(o))) continue;
       for (const root of spellings(other)) {
@@ -274,6 +297,8 @@ export class Engine extends EventEmitter {
       try { now = realpathSync.native(stored); } catch { throw new Error(`${what} is not there any more: ${stored}. Put it back where it was, then resume.`); }
       // Letter case apart (the disk's own spelling may differ from the one on record), the path must not have moved.
       if (now.toLowerCase() !== stored.toLowerCase()) throw new Error(`${what} now leads somewhere else: ${stored} is ${now}. Put it back as it was.`);
+      // A file of the same name is not the folder: a turn started there fails twice before anyone is told why.
+      if (!statSync(now).isDirectory()) throw new Error(`${what} is not a folder any more: ${stored}. Put the folder back, then resume.`);
       return now;
     };
     try {
@@ -293,7 +318,12 @@ export class Engine extends EventEmitter {
    * tool server opened, and the answer goes back on the same one, so only this process can give it.
    */
   private listen() {
-    if (process.platform !== 'win32') rmSync(this.socketPath, { force: true });
+    if (process.platform !== 'win32') {
+      if (Buffer.byteLength(join(this.home, 'office.sock')) > SOCKET_PATH_BYTES) {
+        try { this.socketAway = join(mkdtempSync(join(tmpdir(), 'magi-')), 's'); } catch { /* said below: the in-home path is tried and refused */ }
+      }
+      rmSync(this.socketPath, { force: true });
+    }
     const server = createServer((sock) => this.onAsk(sock));
     server.on('error', (err) => {
       this.door = null;
@@ -309,12 +339,17 @@ export class Engine extends EventEmitter {
     sock.setEncoding('utf8');
     sock.on('error', () => { /* the session went away; its request expires */ });
     const refuse = (message: string) => { try { sock.end(JSON.stringify({ behavior: 'deny', message }) + '\n'); } catch { /* gone */ } };
+    this.callers.add(sock);
+    const slow = setTimeout(() => sock.destroy(), 15_000);
+    slow.unref();
+    sock.on('close', () => { clearTimeout(slow); this.callers.delete(sock); });
     const onData = (d: string) => {
       buf += d;
       if (buf.length > 8_000_000) { sock.destroy(); return; }
       const nl = buf.indexOf('\n');
       if (nl < 0) return;
       sock.off('data', onData);
+      clearTimeout(slow);
       try {
         if (this.dead) return refuse('The office is closing.');
         const q = JSON.parse(buf.slice(0, nl)) as { run?: string; tool?: string; input?: unknown };
@@ -374,8 +409,18 @@ export class Engine extends EventEmitter {
         : 'The owner did not answer in time, so this was not allowed. Say in your final answer what you need.';
     try { sock.end(JSON.stringify({ behavior: a.state === 'allowed' ? 'allow' : 'deny', message }) + '\n'); } catch { /* the session is gone */ }
     const e = this.store.employee(a.employeeId);
-    if (e?.status === 'working') this.setEmployee(e.id, { statusNote: null });
+    if (e?.status === 'working') this.setEmployee(e.id, { statusNote: this.turnNote(e, a.runId) });
     this.emitEvent({ type: 'approval', approval: a });
+  }
+
+  /**
+   * The line beside an employee in the middle of a turn, once one request is answered: the oldest request that still
+   * waits for the owner, else the pause that was asked for, else nothing.
+   */
+  private turnNote(e: Employee, runId: string): string | null {
+    const open = this.store.openApprovals(runId);
+    if (open.length) return `Waiting for your yes or no. ${approvalSummary(open[0])}`.slice(0, 300);
+    return this.pauseAfter.has(e.id) ? 'Pauses when this turn ends.' : null;
   }
 
   /** Decisions made in another window, and requests nobody answered. */
@@ -395,15 +440,18 @@ export class Engine extends EventEmitter {
   private get stopPath() { return join(this.home, 'STOP'); }
 
   private lock() {
-    if (existsSync(this.lockPath)) {
-      const pid = Number(readFileSync(this.lockPath, 'utf8').trim());
-      if (pid && pid !== process.pid && pidAlive(pid)) {
-        this.store.close();
-        throw new Error(`The office is already running in another program (process ${pid}), and that one runs the turns. `
-          + 'Beside it you can still use "office send", "office status", "office chat" and the other commands. To run turns here, close that one first.');
-      }
+    // Looked at and taken in one step: the database lets one starter through at a time.
+    const holder = this.store.tx(() => {
+      const other = this.runningElsewhere();
+      if (other) return other;
+      writeFileSync(this.lockPath, `${process.pid}\n${pidBorn(process.pid)}\n`);
+      return 0;
+    });
+    if (holder) {
+      this.store.close();
+      throw new Error(`The office is already running in another program (process ${holder}), and that one runs the turns. `
+        + 'Beside it you can still use "office send", "office status", "office chat" and the other commands. To run turns here, close that one first.');
     }
-    writeFileSync(this.lockPath, String(process.pid));
   }
 
   /** After a crash or a forced quit: nothing is lost and nothing re-runs by itself. */
@@ -414,8 +462,15 @@ export class Engine extends EventEmitter {
       this.store.update('runs', run.id, { status: 'interrupted', errorKind: 'stopped', error: 'The office closed while this turn was running.', endedAt: now });
       for (const m of this.store.messagesOfRun(run.id)) if (m.state === 'delivered') this.requeue(m, false);
     }
+    // Nothing is running when an office starts, so mail still marked as being read belongs to a turn that is over,
+    // whatever that turn's record says. It goes back in the queue, and its reader waits for the owner like any cut turn.
+    const cut = new Set<string>();
+    for (const m of this.store.rows<Message>("SELECT * FROM messages WHERE state = 'delivered' AND to_id != ? ORDER BY seq", USER)) {
+      this.requeue(m, false);
+      cut.add(m.toId);
+    }
     for (const e of this.store.employees()) {
-      if (e.status === 'working') {
+      if (e.status === 'working' || (e.status === 'idle' && cut.has(e.id))) {
         this.setEmployee(e.id, { status: 'interrupted', statusNote: 'The office closed mid-turn. Its mail is back in the queue; resume to run it again.' });
       }
     }
@@ -434,7 +489,10 @@ export class Engine extends EventEmitter {
     this.dead = true;
     for (const sock of this.asking.values()) sock.destroy();
     this.asking.clear();
+    for (const sock of this.callers) sock.destroy();
+    this.callers.clear();
     if (this.door) { this.door.close(); this.door = null; if (process.platform !== 'win32') rmSync(this.socketPath, { force: true }); }
+    if (this.socketAway) { rmSync(dirname(this.socketAway), { recursive: true, force: true }); this.socketAway = null; }
     if (this.role === 'owner') {
       // Turns still running are recorded as interrupted by the next start.
       rmSync(this.lockPath, { force: true });
@@ -452,8 +510,14 @@ export class Engine extends EventEmitter {
   }
 
   resumeAll() {
+    // Whatever is called STOP in the data folder stops the office, so it goes first: if it cannot be taken away,
+    // nothing else is changed and the owner is told what is in the way.
+    let stop = null;
+    try { stop = lstatSync(this.stopPath); } catch { /* nothing there */ }
+    if (stop?.isDirectory()) {
+      try { rmdirSync(this.stopPath); } catch { throw new Error(`There is a folder called STOP in ${this.home}, and it is not empty. Move it away, then resume.`); }
+    } else if (stop) rmSync(this.stopPath, { force: true });
     this.store.setMeta('stopped', '0');
-    rmSync(this.stopPath, { force: true });
     for (const e of this.store.employees()) if (e.status === 'interrupted') this.setEmployee(e.id, { status: 'idle', statusNote: null });
     this.emitEvent({ type: 'office', stopped: false });
     this.kick();
@@ -462,7 +526,7 @@ export class Engine extends EventEmitter {
   // ------------------------------------------------------------------ projects and employees
 
   createProject(p: NewProject): Project {
-    const name = typeof p.name === 'string' ? p.name.trim() : '';
+    const name = typeof p.name === 'string' ? p.name.trim().normalize('NFC') : '';
     if (!name) throw new Error('A project needs a name.');
     if (typeof p.folder !== 'string' || !p.folder) throw new Error('A project needs a folder to work in.');
     for (const [what, n] of [['A project\'s daily limit', p.dailyCallBudget ?? 0], ['A project\'s headcount', p.headcountCap ?? 0]] as const) {
@@ -480,7 +544,7 @@ export class Engine extends EventEmitter {
     // Shared folders are fenced off with permission rules, so they are stored as the real path and may not hold rule characters.
     const extraFolders = [...new Set((p.extraFolders ?? []).map((d) => this.realFolder(d, 'A shared folder', true)))];
     for (const d of extraFolders) this.checkFolder(d, 'A shared folder');
-    if (this.store.projects().some((x) => x.name.toLowerCase() === name.toLowerCase())) throw new Error(`There is already a project called ${name}.`);
+    if (this.store.projects().some((x) => sameName(x.name, name))) throw new Error(`There is already a project called ${name}.`);
     const project: Project = {
       id: newId('prj'), name, folder, extraFolders, brief: p.brief ?? '',
       dailyCallBudget: p.dailyCallBudget ?? 0, headcountCap: p.headcountCap ?? 0, status: 'active', concludedAt: null, createdAt: this.now(),
@@ -514,10 +578,10 @@ export class Engine extends EventEmitter {
   updateProject(id: string, patch: { name?: string; brief?: string }): Project {
     const p = this.need(this.store.project(id), 'project');
     const next: Partial<Project> = {};
-    const name = patch.name?.trim();
+    const name = patch.name?.trim().normalize('NFC');
     if (name !== undefined && name !== p.name) {
       if (!name) throw new Error('A project needs a name.');
-      if (this.store.projects().some((x) => x.id !== id && x.name.toLowerCase() === name.toLowerCase())) throw new Error(`There is already a project called ${name}.`);
+      if (this.store.projects().some((x) => x.id !== id && sameName(x.name, name))) throw new Error(`There is already a project called ${name}.`);
       next.name = name;
     }
     if (patch.brief !== undefined && patch.brief !== p.brief) next.brief = patch.brief;
@@ -599,7 +663,8 @@ export class Engine extends EventEmitter {
    *   manager       runs one project, reports to the orchestrator (or to the owner if there is none), stays until the project concludes
    *   worker        does the work, reports to someone in its own project, comes and goes
    */
-  addEmployee(n: NewEmployee): Employee {
+  addEmployee(n: NewEmployee): Employee { return this.store.tx(() => this.addEmployeeNow(n)); }
+  private addEmployeeNow(n: NewEmployee): Employee {
     const project = this.need(this.store.project(n.projectId), 'project');
     if (project.status === 'concluded') throw new Error(`${project.name} has concluded. Reopen it by restoring its manager.`);
     const tier = n.tier ?? 'worker';
@@ -975,7 +1040,7 @@ export class Engine extends EventEmitter {
 
   /** "project/name" for someone employed now. */
   find(projectName: string, employeeName: string): Employee {
-    const project = this.need(this.store.projects().find((p) => p.name.toLowerCase() === projectName.toLowerCase()), `project "${projectName}"`);
+    const project = this.need(this.store.projects().find((p) => sameName(p.name, projectName)), `project "${projectName}"`);
     return this.need(this.store.employees(project.id).find((e) => e.name.toLowerCase() === employeeName.toLowerCase()), `employee "${employeeName}" in ${project.name}`);
   }
 
@@ -995,7 +1060,8 @@ export class Engine extends EventEmitter {
   send(toId: string, body: string, opts: { kind?: MessageKind; files?: string[] } = {}): Message {
     const e = this.need(this.store.employee(toId), 'employee');
     if (e.status === 'archived') throw new Error(`${e.name} has left the office. Restore them from the archive first.`);
-    if (!body.trim()) throw new Error('The message is empty.');
+    // Characters that show as nothing count as nothing: such a message would cost a turn and arrive as an empty bubble.
+    if (!screenSafe(body).trim()) throw new Error('The message is empty.');
     const files = opts.files ?? [];
     const m = this.addMessage({ fromId: USER, toId, kind: opts.kind ?? 'instruction', body, files, note: this.missing(files) });
     this.kick();
@@ -1016,8 +1082,13 @@ export class Engine extends EventEmitter {
   /** The process that runs this office's turns, when it is another one that is alive now; otherwise null. */
   runningElsewhere(): number | null {
     try {
-      const pid = Number(readFileSync(this.lockPath, 'utf8').trim());
-      return pid && pid !== process.pid && pidAlive(pid) ? pid : null;
+      const [first, born = ''] = readFileSync(this.lockPath, 'utf8').split('\n');
+      const pid = Number(first.trim());
+      if (!pid || pid === process.pid || !pidAlive(pid)) return null;
+      // A process number comes round again, above all after the computer restarts. A number whose owner started at
+      // another moment than the one written down is a different program, and the lock is a leftover.
+      const now = born.trim() && pidBorn(pid);
+      return now && now !== born.trim() ? null : pid;
     } catch { return null; }
   }
 
@@ -1053,8 +1124,11 @@ export class Engine extends EventEmitter {
     };
     if (toId === USER) return this.addMessage({ ...draft, state: 'delivered', deliveredAt: now });
     if (this.store.threadStopped(threadId)) return this.addMessage({ ...draft, state: 'dropped', note: 'Not delivered: the owner stopped this task.' });
-    const last = this.store.lastBetween(from.id, toId);
-    if (last && last.state !== 'dropped' && last.kind === kind && last.body === body && now - last.createdAt < DUPLICATE_WINDOW_MS) {
+    // "The same message" is one sent by hand twice on one task: same kind, words and files, and the earlier one arrived.
+    // A turn's own final answer is never a repeat ("Done." to two tasks is two answers), and neither is another task's mail.
+    const last = auto ? undefined : this.store.lastBetween(from.id, toId);
+    if (last && last.threadId === threadId && last.kind === kind && last.body === body && JSON.stringify(last.files) === JSON.stringify(files)
+      && now - last.createdAt < DUPLICATE_WINDOW_MS) {
       return this.addMessage({ ...draft, state: 'dropped', note: 'Not delivered: the same message was just sent.' });
     }
     const hold = this.gate(draft);
@@ -1063,7 +1137,7 @@ export class Engine extends EventEmitter {
   }
 
   /** Should this message wait for the owner? Held and dropped mail is not counted, so a re-check after "allow" is honest. */
-  private gate(m: Pick<Message, 'fromId' | 'toId' | 'threadId' | 'depth'>): Hold | null {
+  private gate(m: Pick<Message, 'fromId' | 'toId' | 'threadId' | 'depth'>, burstAllowed = false): Hold | null {
     const c = this.config;
     const pair = pairOf(m.fromId, m.toId);
     const who = `${this.nameOf(m.fromId)} and ${this.nameOf(m.toId)}`;
@@ -1076,8 +1150,8 @@ export class Engine extends EventEmitter {
       return { kind: 'chain_limit', threadId: m.threadId, pairKey: null, employeeId: null,
         detail: `One task has been passed along ${m.depth - 1} times. The next message (${this.nameOf(m.fromId)} to ${this.nameOf(m.toId)}) is on hold.` };
     }
-    const recent = this.store.pairCountSince(m.fromId, m.toId, this.now() - c.pairRate.windowMs);
-    if (recent >= c.pairRate.count) {
+    const recent = burstAllowed ? 0 : this.store.pairCountSince(m.fromId, m.toId, this.now() - c.pairRate.windowMs);
+    if (!burstAllowed && recent >= c.pairRate.count) {
       return { kind: 'pair_rate', threadId: null, pairKey: pair, employeeId: null,
         detail: `${who} exchanged ${recent} messages in ${Math.round(c.pairRate.windowMs / 60_000)} minutes. The next one is on hold.` };
     }
@@ -1112,7 +1186,7 @@ export class Engine extends EventEmitter {
         if (g.kind === 'round_cap') this.store.addAllowance(`round_cap:${g.threadId}:${g.pairKey}`, 4);   // two more rounds
         if (g.kind === 'chain_limit') this.store.addAllowance(`chain_limit:${g.threadId}`, this.config.chainLimit);
         for (const m of held) {
-          const again: Hold | null = g.kind === 'pair_rate' ? null : this.gate(m);
+          const again: Hold | null = this.gate(m, g.kind === 'pair_rate');
           if (!again) this.store.setMessage(m.id, { state: 'queued', guardId: null });
           else if (again.kind === g.kind) keepOpen = true;
           else this.store.setMessage(m.id, { guardId: this.ensureGuard(again).id });
@@ -1126,7 +1200,12 @@ export class Engine extends EventEmitter {
     } else if (g.kind === 'budget') {
       if (action === 'allow') { this.store.addAllowance(`budget:${g.pairKey}`, 10); this.store.setMeta(`budget_wait:${g.pairKey}`, ''); }
       else if (g.employeeId) this.setEmployee(g.employeeId, { status: 'paused', statusNote: 'Paused by you at its daily limit.' });
-      else this.store.setMeta(`budget_wait:${g.pairKey}`, '1');   // a project or vendor limit holds until tomorrow, and is not asked about again today
+      else {
+        // A project or vendor limit holds until tomorrow, and is not asked about again today. The answer is kept with
+        // the limit it was given about: if the limit is raised later, the question is put again when the new one is reached.
+        const use = g.pairKey ? this.budgetUse(g.pairKey, this.now()) : null;
+        this.store.setMeta(`budget_wait:${g.pairKey}`, String(use ? use.cap + use.extra : 1));
+      }
     } else if (g.kind === 'failed_delivery') {
       const failed = this.store.rows<Message>("SELECT * FROM messages WHERE guard_id = ? AND state = 'failed' ORDER BY seq", g.id);
       for (const m of failed) {
@@ -1301,14 +1380,23 @@ export class Engine extends EventEmitter {
   private sweepRemote(now: number) {
     for (const row of this.store.rows<{ key: string; value: string }>("SELECT key, value FROM meta WHERE key LIKE 'remote:%' AND value != ''")) {
       const id = row.key.slice('remote:'.length);
-      let st = this.remoteOf(id);
-      const e = this.store.employee(id);
-      if (!st || !e) { this.store.setMeta(row.key, ''); continue; }
-      st = this.remoteMail(e, st);
-      const pid = remotePid(st.dir);
-      if (remoteDone(st.dir) || (pid !== null && !alive(pid))) { this.finishRemote(id, st); continue; }
-      // Asked to leave and still there: it is not mid-sentence with anyone any more, so it is closed.
-      if (st.askedEnd !== null && pid !== null && now - st.askedEnd > 8000) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+      try {
+        let st = this.remoteOf(id);
+        const e = this.store.employee(id);
+        if (!st || !e) { this.store.setMeta(row.key, ''); continue; }
+        st = this.remoteMail(e, st);
+        const pid = remotePid(st.dir);
+        if (remoteDone(st.dir) || (pid !== null && !alive(pid))) { this.finishRemote(id, st); continue; }
+        // Asked to leave and still there: it is not mid-sentence with anyone any more, so it is closed.
+        if (st.askedEnd !== null && pid !== null && now - st.askedEnd > 8000) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+        this.remoteTrouble.delete(id);
+      } catch (err) {
+        // One chat's trouble is not the office's: everyone else keeps their turns. Said once, not every second.
+        if (!this.remoteTrouble.has(id)) {
+          this.remoteTrouble.add(id);
+          this.emitEvent({ type: 'engine.error', error: `The chat of ${this.store.employee(id)?.name ?? id} in the terminal could not be read: ${err}` });
+        }
+      }
     }
   }
 
@@ -1426,7 +1514,7 @@ export class Engine extends EventEmitter {
         this.setVendor(v, { state: 'unknown', detail: 'The limit window has passed.', until: null });
       }
     }
-    const today = new Date(this.dayStart(now)).toISOString().slice(0, 10);
+    const today = this.dayKey(now);
     for (const g of this.store.openGuards()) {
       if (g.kind !== 'budget' || !g.pairKey) continue;
       // A limit that no longer holds (a new day, a higher limit, no limit) takes its question away with it.
@@ -1449,6 +1537,11 @@ export class Engine extends EventEmitter {
   }
 
   private dayStart(now: number) { const d = new Date(now); d.setHours(0, 0, 0, 0); return d.getTime(); }
+  /**
+   * The day a daily limit is counted for, as the date on the owner's own calendar. (Not the start of the day written
+   * as a date in UTC: where the clocks go forward at midnight UTC, two days running came out as one.)
+   */
+  private dayKey(now: number) { const d = new Date(now); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }
 
   /** How much of one daily limit is used: the key is "employee:<id>:<day>", "project:<id>:<day>" or "vendor:<name>:<day>". */
   private budgetUse(key: string, now: number): { cap: number; used: number; extra: number } | null {
@@ -1465,7 +1558,7 @@ export class Engine extends EventEmitter {
 
   /** The daily limit this employee is held by right now, in words, or null when none holds it. Asks nobody anything. */
   budgetHold(e: Employee, now = this.now()): { key: string; who: string; employeeId: string | null; cap: number; used: number; extra: number } | null {
-    const day = new Date(this.dayStart(now)).toISOString().slice(0, 10);
+    const day = this.dayKey(now);
     const project = this.store.project(e.projectId);
     const checks: Array<{ key: string; who: string; employeeId: string | null }> = [
       { key: `employee:${e.id}:${day}`, who: e.name, employeeId: e.id },
@@ -1483,7 +1576,8 @@ export class Engine extends EventEmitter {
     const hold = this.budgetHold(e, now);
     if (!hold) return false;
     // "Until tomorrow" was the owner's answer already: the mail waits, and the question is not put again today.
-    if (this.store.meta(`budget_wait:${hold.key}`) === '1') return true;
+    const answeredAt = Number(this.store.meta(`budget_wait:${hold.key}`) || 0);
+    if (answeredAt && hold.cap + hold.extra <= answeredAt) return true;
     this.ensureGuard({ kind: 'budget', threadId: null, pairKey: hold.key, employeeId: hold.employeeId,
       detail: `${hold.who} used ${turnsOf(hold.used)} today; the limit is ${hold.cap}${hold.extra ? `, plus the ${hold.extra} more you allowed` : ''}. Waiting mail stays queued until tomorrow, or allow 10 more.` });
     return true;
@@ -1510,9 +1604,20 @@ export class Engine extends EventEmitter {
   private begin(e: Employee) {
     const adapter = this.adapters[e.vendor]!;
     const project = this.store.project(e.projectId)!;
-    const batch = this.store.queuedFor(e.id);
+    // One wake-up carries a bounded amount of mail, because it is handed to a program in one piece. The rest waits
+    // for the next turn, which starts as soon as this one ends.
+    const batch: Message[] = [];
+    let bytes = 0;
+    for (const m of this.store.queuedFor(e.id)) {
+      const size = Buffer.byteLength(m.body);
+      if (batch.length && bytes + size > BATCH_BYTES) break;
+      batch.push(m);
+      bytes += size;
+    }
     const now = this.now();
-    const runId = newId('run');
+    // Never a folder that is already there: it is another turn's, and its outbox would be emptied below.
+    let runId = newId('run');
+    while (existsSync(join(this.home, 'runs', runId))) runId = newId('run');
     const runDir = join(this.home, 'runs', runId);
     mkdirSync(runDir, { recursive: true });
     const outbox = join(runDir, 'outbox.jsonl');
@@ -1568,6 +1673,11 @@ export class Engine extends EventEmitter {
       try { this.finish(e.id, runId, trigger, primary, outbox, result); }
       catch (err) {
         this.live.delete(e.id);
+        try {
+          for (const m of this.store.messagesOfRun(runId)) if (m.state === 'delivered') this.requeue(m, false);
+          if (this.store.run_(runId)?.status === 'running') this.store.update('runs', runId, { status: 'interrupted', errorKind: 'other', error: `The office hit an error after this turn: ${err}`, endedAt: this.now() });
+        } catch { /* the next start's recover() does the same */ }
+        this.emitEvent({ type: 'run.end', runId, employeeId: e.id, status: 'error', error: String(err) });
         this.setEmployee(e.id, { status: 'interrupted', statusNote: `The office hit an error after this turn: ${err}` });
         this.emitEvent({ type: 'engine.error', error: String(err) });
       }
@@ -1576,7 +1686,11 @@ export class Engine extends EventEmitter {
     this.live.set(e.id, { runId, vendor: e.vendor, abort, done, reason: null });
   }
 
+  /** The end of a turn is written down whole or not at all: half of it would leave mail marked as being read for good. */
   private finish(employeeId: string, runId: string, trigger: Message | null, primary: Message | null, outbox: string, result: TurnResult) {
+    this.store.tx(() => this.finishNow(employeeId, runId, trigger, primary, outbox, result));
+  }
+  private finishNow(employeeId: string, runId: string, trigger: Message | null, primary: Message | null, outbox: string, result: TurnResult) {
     const reason = this.live.get(employeeId)?.reason ?? null;
     this.live.delete(employeeId);
     const now = this.now();
@@ -1614,8 +1728,11 @@ export class Engine extends EventEmitter {
       if (this.store.vendorState(e.vendor).state !== 'ok') this.setVendor(e.vendor, { state: 'ok', detail: null, until: null, checkedAt: now });
       rest({ sessionId: session, sessionTurns: e.sessionTurns + 1, failStreak: 0 });
       this.retryAt.delete(e.id);
-      const sent = this.ingest(e, runId, primary, outbox);
       const text = result.text.trim();
+      // Archived while the turn ran (from a terminal, a moment before this office looked): someone who has left sends
+      // no mail and asks for no review. What the turn said stays in its record, to be read from the archive.
+      if (gone) { this.emitEvent({ type: 'run.end', runId, employeeId: e.id, status, text, usage }); return; }
+      const sent = this.ingest(e, runId, primary, outbox);
       if (trigger && text) {
         const kind = REPLY_AS[trigger.kind] ?? 'report';
         const target = trigger.fromId === USER ? null : this.store.employee(trigger.fromId);
@@ -1634,7 +1751,7 @@ export class Engine extends EventEmitter {
 
     if (err?.kind === 'stopped') {
       uncounted();
-      if (reason === 'all') rest({ sessionId: session });
+      if (reason === 'all' || e.status === 'idle') rest({ sessionId: session });
       else if (!gone) this.setEmployee(e.id, { status: 'paused', statusNote: 'Stopped by you. Its mail is back in the queue.', sessionId: session });
     } else if (err?.kind === 'auth') {
       uncounted();
@@ -1707,9 +1824,10 @@ export class Engine extends EventEmitter {
     for (const line of lines) {
       let o: Record<string, unknown>;
       try { o = JSON.parse(line); } catch { continue; }
+      if (typeof o !== 'object' || o === null || Array.isArray(o)) continue;
       if (o.type === 'message') {
         const to = allowed.find((a) => a.name === o.to);
-        if (!to || typeof o.body !== 'string' || !o.body.trim()) { refused.add(String(o.to)); continue; }
+        if (!to || typeof o.body !== 'string' || !screenSafe(o.body).trim()) { refused.add(String(o.to)); continue; }
         const kind = (SENDABLE.has(String(o.kind)) ? o.kind : 'note') as MessageKind;
         this.post(e, to.id, kind, o.body, paths(o.files), trigger, runId, false);
         sent.add(to.id);
@@ -1737,16 +1855,21 @@ export class Engine extends EventEmitter {
         if (!reviewer) { refused.add(String(o.reviewer)); continue; }
         const files = paths(o.files);
         const title = String(o.title ?? 'Review').slice(0, 200);
-        const review: Review = { id: newId('rev'), requesterId: e.id, reviewerId: reviewer.id, title, files, state: 'open', comment: null,
-          threadId: trigger?.threadId ?? newId('thr'), createdAt: this.now(), decidedAt: null };
-        this.store.insert('reviews', review);
-        this.emitEvent({ type: 'review', review });
+        // The request goes out first. One that is not delivered (the same one was just sent, or the owner stopped this
+        // task) asks for nothing, so no review is opened for it: a left-over would later take another review's verdict.
+        let asked: Message | null = null;
         if (reviewer.id !== USER) {
-          this.post(e, reviewer.id, 'review_request',
+          asked = this.post(e, reviewer.id, 'review_request',
             `Please review: ${title}\nStart your answer with one of APPROVED, APPROVED WITH NOTES or REJECTED, then give your reasons in a few lines.`,
             files, trigger, runId, false);
+          if (asked.state === 'dropped') continue;
           sent.add(reviewer.id);
         }
+        // The review and its request share a task, which is how the reviewer's answer finds the review again.
+        const review: Review = { id: newId('rev'), requesterId: e.id, reviewerId: reviewer.id, title, files, state: 'open', comment: null,
+          threadId: asked?.threadId ?? trigger?.threadId ?? newId('thr'), createdAt: this.now(), decidedAt: null };
+        this.store.insert('reviews', review);
+        this.emitEvent({ type: 'review', review });
       }
     }
     if (refused.size) {

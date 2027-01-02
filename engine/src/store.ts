@@ -31,6 +31,9 @@ CREATE TABLE IF NOT EXISTS messages (
   created_at INTEGER NOT NULL, delivered_at INTEGER, handled_at INTEGER, nudged_at INTEGER, escalated_at INTEGER);
 CREATE INDEX IF NOT EXISTS messages_to_state ON messages (to_id, state);
 CREATE INDEX IF NOT EXISTS messages_thread ON messages (thread_id);
+CREATE INDEX IF NOT EXISTS messages_origin_run ON messages (origin_run_id);
+CREATE INDEX IF NOT EXISTS messages_run ON messages (run_id);
+CREATE INDEX IF NOT EXISTS messages_from ON messages (from_id, seq);
 CREATE TABLE IF NOT EXISTS runs (
   seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, employee_id TEXT NOT NULL, vendor TEXT NOT NULL,
   status TEXT NOT NULL, error_kind TEXT, error TEXT, text TEXT NOT NULL, session_id TEXT, usage TEXT,
@@ -57,7 +60,7 @@ CREATE TABLE IF NOT EXISTS vendor_state (
 `;
 
 const JSON_FIELDS = new Set(['extraFolders', 'files', 'directLines', 'usage', 'allow', 'input']);
-const BOOL_FIELDS = new Set(['vaultWrite', 'present', 'auto', 'passive', 'officeCode']);
+const BOOL_FIELDS = new Set(['vaultWrite', 'present', 'auto', 'passive', 'officeCode', 'counted']);
 const snake = (s: string) => s.replace(/[A-Z]/g, (c) => '_' + c.toLowerCase());
 const camel = (s: string) => s.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
 
@@ -70,7 +73,7 @@ function encode(obj: object): Record<string, SqlValue> {
     if (v === undefined) continue;
     if (JSON_FIELDS.has(k)) out[snake(k)] = v === null ? null : JSON.stringify(v);
     else if (BOOL_FIELDS.has(k)) out[snake(k)] = v ? 1 : 0;
-    else out[snake(k)] = v as SqlValue;
+    else out[snake(k)] = (typeof v === 'string' && v.includes('\u0000') ? v.replaceAll('\u0000', '\uFFFD') : v) as SqlValue;
   }
   return out;
 }
@@ -94,7 +97,12 @@ function decode<T>(row: Row | undefined): T | undefined {
  */
 export const POLICIES = ['policy:2027-01-02'];
 
-export const newId = (prefix: string) => `${prefix}_${randomBytes(4).toString('hex')}`;
+/**
+ * A name for one record. Sixteen hex digits: with eight, an office that keeps its history would sooner or later make
+ * the same one twice (about one chance in ten by thirty thousand messages), and a repeat at the end of a turn loses
+ * that turn's answer. Ids are opaque text everywhere, so older, shorter ones stay as they are.
+ */
+export const newId = (prefix: string) => `${prefix}_${randomBytes(8).toString('hex')}`;
 
 export class Store {
   readonly db: DatabaseSync;
@@ -106,7 +114,7 @@ export class Store {
     mkdirSync(dir, { recursive: true });
     const newborn = !existsSync(join(dir, 'office.db'));
     this.db = new DatabaseSync(join(dir, 'office.db'));
-    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 3000;');
+    this.db.exec('PRAGMA busy_timeout = 3000; PRAGMA journal_mode = WAL;');
     this.db.exec(SCHEMA);
     if (newborn) for (const key of POLICIES) this.db.prepare('INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)').run(key, 'done');
     // Columns added after the first release: an older database gains them on open.
@@ -118,6 +126,7 @@ export class Store {
     this.ensureColumn('employees', 'archived_at', 'INTEGER');
     this.ensureColumn('employees', 'allow', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('employees', 'office_code', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('runs', 'counted', 'INTEGER NOT NULL DEFAULT 1');
     this.journalPath = join(dir, 'journal.jsonl');
   }
 
@@ -152,7 +161,9 @@ export class Store {
     if (!cols.length) return;
     this.run(`UPDATE ${table} SET ${cols.map((c) => `"${c}" = ?`).join(', ')} WHERE ${idCol} = ?`, ...Object.values(e), id);
   }
+  /** All of it or none of it. Inside another such step it simply joins that one. */
   tx<T>(fn: () => T): T {
+    if (this.db.isTransaction) return fn();
     this.db.exec('BEGIN IMMEDIATE');
     try { const r = fn(); this.db.exec('COMMIT'); return r; }
     catch (err) { this.db.exec('ROLLBACK'); throw err; }
@@ -212,7 +223,7 @@ export class Store {
       AND ((from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?))`, since, a, b, b, a);
   }
   lastBetween(fromId: string, toId: string) {
-    return this.row<Message>('SELECT * FROM messages WHERE from_id = ? AND to_id = ? ORDER BY seq DESC LIMIT 1', fromId, toId);
+    return this.row<Message>("SELECT * FROM messages WHERE from_id = ? AND to_id = ? AND state != 'dropped' ORDER BY seq DESC LIMIT 1", fromId, toId);
   }
   repliedSince(fromId: string, toId: string, threadId: string, afterCreatedAt: number) {
     return this.scalar(`SELECT COUNT(*) FROM messages WHERE from_id = ? AND to_id = ? AND thread_id = ? AND created_at >= ?
@@ -228,11 +239,11 @@ export class Store {
   runsByStatus(status: string) { return this.rows<Run>('SELECT * FROM runs WHERE status = ? ORDER BY seq', status); }
   callsSince(since: number, by: { employeeId?: string; projectId?: string; vendor?: Vendor }) {
     // A turn that never began because the program is not on this machine asked nothing of anyone: it is not counted.
-    const real = "(error_kind IS NULL OR error_kind != 'missing')";
+    const real = "(error_kind IS NULL OR error_kind != 'missing') AND counted = 1";
     if (by.employeeId) return this.scalar(`SELECT COUNT(*) FROM runs WHERE started_at >= ? AND employee_id = ? AND ${real}`, since, by.employeeId);
     if (by.vendor) return this.scalar(`SELECT COUNT(*) FROM runs WHERE started_at >= ? AND vendor = ? AND ${real}`, since, by.vendor);
     if (by.projectId) return this.scalar(`SELECT COUNT(*) FROM runs r JOIN employees e ON e.id = r.employee_id
-      WHERE r.started_at >= ? AND e.project_id = ? AND (r.error_kind IS NULL OR r.error_kind != 'missing')`, since, by.projectId);
+      WHERE r.started_at >= ? AND e.project_id = ? AND (r.error_kind IS NULL OR r.error_kind != 'missing') AND r.counted = 1`, since, by.projectId);
     return this.scalar(`SELECT COUNT(*) FROM runs WHERE started_at >= ? AND ${real}`, since);
   }
 

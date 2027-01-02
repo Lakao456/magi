@@ -13,7 +13,7 @@ import { ALWAYS_ASK, ClaudeAdapter, TOOL_NAME } from './adapters/claude.ts';
 import { CodexAdapter } from './adapters/codex.ts';
 import { capture } from './adapters/proc.ts';
 import { fromEnv, officeHome, programFolders } from './config.ts';
-import { Engine, approvalText } from './engine.ts';
+import { Engine, approvalText, sameName } from './engine.ts';
 import type { ChatEntry, OfficeEvent } from './engine.ts';
 import { oneLine, screenSafe } from './handbook.ts';
 import { describePack, packChat, unpackChat } from './pack.ts';
@@ -73,7 +73,8 @@ export function clean<T>(v: T): T {
 const dayStart = (now: number) => { const d = new Date(now); d.setHours(0, 0, 0, 0); return d.getTime(); };
 const str = (v: unknown, what: string, max = 400): string => {
   if (typeof v !== 'string') throw new Error(`The window sent a ${what} the office cannot use.`);
-  if (!v.trim()) throw new Error(`Fill in the ${what} first.`);
+  // What shows as nothing is nothing: a field of invisible characters is an empty field.
+  if (!screenSafe(v).trim()) throw new Error(`Fill in the ${what} first.`);
   if (v.length > max) throw new Error(`That ${what} is too long: ${max} characters at most.`);
   return v;
 };
@@ -609,7 +610,7 @@ export class Host {
       for (let i = 2; taken(manager) && i < 50; i++) manager = `${made.slice(0, 21)}-${i}`;
     }
     // Checked before anything is made, so a refused name does not leave a project behind with nobody to run it.
-    if (store.projects().some((x) => x.name.toLowerCase() === name.toLowerCase())) throw new Error(`There is already a project called ${name}.`);
+    if (store.projects().some((x) => sameName(x.name, name))) throw new Error(`There is already a project called ${name}.`);
     if (!EMPLOYEE_NAME.test(manager)) throw new Error(`"${manager}" cannot be used as the manager's name: up to 24 letters, digits, - or _, starting with a letter.`);
     if (taken(manager)) throw new Error(`The name ${manager} is taken. Give the manager another.`);
     const model = this.model(s.model);
@@ -919,6 +920,7 @@ function start() {
   process.on('disconnect', bye);
   process.on('SIGTERM', bye);
   process.on('SIGINT', bye);
+  process.on('SIGHUP', bye);
   process.on('uncaughtException', (err) => { process.send?.({ ev: { type: 'trouble', text: screenSafe(`The office hit a fault: ${err.message}`) } }); });
   office.loop();
   process.send!({ ready: true, home: office.home });
