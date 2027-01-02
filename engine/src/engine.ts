@@ -649,6 +649,7 @@ export class Engine extends EventEmitter {
       real = this.realFolder(folder, 'A shared folder', true);
       this.checkFolder(real, 'A shared folder');
       if (p.extraFolders.includes(real)) return p;
+      this.fenceOrRefuse([p], real, 'share another folder');
       list = [...p.extraFolders, real];
     } else {
       try { real = realpathSync.native(folder); } catch { /* gone from disk: the name as it was given */ }
@@ -662,6 +663,28 @@ export class Engine extends EventEmitter {
     }
     this.emitEvent({ type: 'project', project: this.store.project(p.id) });
     return this.store.project(p.id)!;
+  }
+
+  /**
+   * Codex holds an employee to its folders with one sandbox, and that sandbox cannot close a folder that lies inside
+   * the ones it opens, or holds them: whoever works under it changes anything in its own folder and its team's. So a
+   * shared folder that overlaps either is not read-only for such an employee, whatever its vault right says. The
+   * shared folder that does, or null. (Claude is fenced by rules that name the folder, and a bypassed employee is
+   * fenced by nothing, which the owner is told wherever it matters.)
+   */
+  private unfenced(e: Pick<Employee, 'vendor' | 'permission' | 'vaultWrite' | 'cwd'>, project: Project, shared: string[] = project.extraFolders): string | null {
+    if (e.vendor !== 'codex' || e.permission === 'bypass' || e.permission === 'read_only' || e.vaultWrite) return null;
+    const roots = [e.cwd ?? project.folder, project.folder];
+    return shared.find((d) => roots.some((r) => within(r, d) || within(d, r))) ?? null;
+  }
+
+  /** A folder is not shared with projects where it would be open to someone the vault right is meant to keep out. */
+  private fenceOrRefuse(projects: Project[], folder: string, orElse: string) {
+    const open = projects.flatMap((p) => this.store.employees(p.id).filter((e) => this.unfenced(e, p, [folder]))).map((e) => e.name);
+    if (!open.length) return;
+    const who = open.length === 1 ? open[0] : `${open.slice(0, -1).join(', ')} and ${open[open.length - 1]}`;
+    throw new Error(`${who} ${open.length === 1 ? 'works' : 'work'} under Codex's sandbox in a folder that overlaps ${folder}. That sandbox cannot close a folder inside the one it opens, `
+      + `so they could change files there without the vault right. Give them the vault right or make them read-only first, or ${orElse}.`);
   }
 
   /**
@@ -692,9 +715,12 @@ export class Engine extends EventEmitter {
     // owner has stopped sharing. It is not given the new one. Nobody works there now, so the owner's yes, which
     // names who reads and who writes, cannot cover whoever comes back with it.
     const later = this.store.projects().filter((p) => p.status === 'concluded' && p.extraFolders.some((d) => gone.includes(d)));
-    // A project whose own folder is in the vault, or holds it: where the two overlap, only the vault right writes.
+    // A project whose own folder is in the vault, or holds it, or where someone's own working folder is: where the
+    // two overlap, only the vault right writes. That has to be true of everyone there before the owner is asked.
     const target = real;
-    const overlap = target === null ? [] : projects.filter((p) => within(p.folder, target) || within(target, p.folder));
+    if (target !== null) this.fenceOrRefuse(projects, target, 'choose another folder');
+    const hits = (dir: string | null) => dir !== null && target !== null && (within(dir, target) || within(target, dir));
+    const overlap = projects.filter((p) => hits(p.folder) || this.store.employees(p.id).some((e) => hits(e.cwd)));
     const staff = real === null ? [] : projects.flatMap((p) => this.store.employees(p.id));
     // Who may change files there: those with the vault right, through their file tools. And, said apart, those who
     // work with permissions bypassed: nothing the office sets stops a command of theirs from writing anywhere.
@@ -710,7 +736,8 @@ export class Engine extends EventEmitter {
     const kept = (p: Project) => p.extraFolders.filter((d) => !plan.was.includes(d) && d !== plan.folder);
     this.store.tx(() => {
       for (const p of plan.projects) this.store.update('projects', p.id, { extraFolders: [...(plan.folder ? [plan.folder] : []), ...kept(p)] });
-      for (const p of plan.later) this.store.update('projects', p.id, { extraFolders: p.extraFolders.filter((d) => !gone.includes(d)) });
+      // Neither the old folder nor the new one, as the owner was told, even where it shared the new one by itself before.
+      for (const p of plan.later) this.store.update('projects', p.id, { extraFolders: p.extraFolders.filter((d) => !gone.includes(d) && d !== plan.folder) });
     });
     for (const p of plan.projects) {
       const had = p.extraFolders.filter((d) => gone.includes(d));
@@ -795,6 +822,10 @@ export class Engine extends EventEmitter {
     if (cwd) this.checkFolder(cwd, 'The working folder', !!n.officeCode);
     const def = this.config.defaultModels[n.vendor];
     const permission = n.permission ?? this.config.defaultPermission;
+    const vaultWrite = n.vaultWrite ?? tier !== 'worker';
+    const gap = this.unfenced({ vendor: n.vendor, permission, vaultWrite, cwd }, project);
+    if (gap) throw new Error(`${n.name} would work under Codex's sandbox in a folder that overlaps ${gap}, which ${project.name} shares. That sandbox cannot close a folder inside the one it opens, `
+      + 'so they could change files there without the vault right. Hire them read-only, or with the vault right.');
     const e: Employee = {
       // A title is one visible line wherever it comes from: it is read by colleagues in the handbook and in office notes.
       id: newId('emp'), projectId: project.id, name: n.name, title: oneLine(String(n.title ?? ''), 120) || 'Employee', description: screenSafe(String(n.description ?? '')).trim(), vendor: n.vendor,
@@ -802,7 +833,7 @@ export class Engine extends EventEmitter {
       // Asking the owner, and acting without asking, both need the owner's whole setup; the cut-down one is for the rest.
       profile: n.profile ?? (permission === 'bypass' || permission === 'edit_run' ? 'full' : 'lean'),
       // The orchestrator and the managers keep the vault; a worker writes there only when the hire says so.
-      permission, vaultWrite: n.vaultWrite ?? tier !== 'worker', status: 'idle', statusNote: null, sessionId: null,
+      permission, vaultWrite, status: 'idle', statusNote: null, sessionId: null,
       sessionTurns: 0, dailyCallBudget: n.dailyCallBudget ?? 0, failStreak: 0, directLines: n.directLines ?? [],
       tier, cwd, forkFrom: n.forkFrom ?? null, archivedAt: null, allow: [], officeCode: n.officeCode ?? false,
       asleepAt: null, keep: false, keepNote: null, createdAt: this.now(),
@@ -824,6 +855,13 @@ export class Engine extends EventEmitter {
     if (next.description !== undefined) next.description = screenSafe(String(next.description)).trim();
     // Asking the owner, and acting without asking, both need the owner's whole Claude Code setup.
     if (e.vendor === 'claude' && (next.permission === 'edit_run' || next.permission === 'bypass') && next.profile === undefined) next.profile = 'full';
+    if ((next.permission !== undefined || next.vaultWrite !== undefined) && e.status !== 'archived') {
+      const project = this.store.project(e.projectId);
+      const gap = project ? this.unfenced({ ...e, ...next }, project) : null;
+      // Only a change that opens the gap is refused, so someone set up before this rule can still be edited.
+      if (gap && project && !this.unfenced(e, project)) throw new Error(`${e.name} works under Codex's sandbox in a folder that overlaps ${gap}, which ${project.name} shares. `
+        + 'That sandbox cannot close a folder inside the one it opens, so without the vault right they stay read-only.');
+    }
     this.setEmployee(id, next);
     return this.store.employee(id)!;
   }
@@ -1018,7 +1056,7 @@ export class Engine extends EventEmitter {
       if (now - (Number(this.store.meta(key)) || 0) < SORT_ASK_DAYS * DAY_MS) continue;
       this.store.setMeta(key, String(now));
       // Passive: it is read with the mail of a turn that happens anyway. The office starts no turn for a tidy-up.
-      this.sortNote(judge, this.sortBrief(list, total, now), true);
+      this.sortNote(judge, list, this.sortBrief(list, total, now), true);
       asked.push(judge.name);
     }
     return { asleep, asked };
@@ -1081,18 +1119,40 @@ export class Engine extends EventEmitter {
   }
 
   /** The list goes to whoever sorts. One waits at a time: a list nobody has read yet is replaced, not added to. */
-  private sortNote(judge: Employee, body: string, passive: boolean) {
+  private sortNote(judge: Employee, list: Employee[], body: string, passive: boolean) {
     const key = `sortNote:${judge.id}`;
     const old = this.store.message(this.store.meta(key) ?? '');
     if (old && old.state === 'queued' && old.toId === judge.id && old.fromId === OFFICE) this.store.setMessage(old.id, { state: 'dropped', note: 'Replaced by a newer list.' });
     const m = this.addMessage({ fromId: OFFICE, toId: judge.id, kind: passive ? 'system' : 'instruction', body, passive });
     this.store.setMeta(key, m.id);
+    // What this note showed, chat by chat, under the names it used. The turn that reads it may sort these and no others.
+    this.store.setMeta(`sortShown:${judge.id}`, JSON.stringify({ note: m.id, chats: list.map((c) => [this.sortName(c), c.id]) }));
   }
 
-  /** The chats this employee may sort right now, by the name they are sorted under. Empty for anyone who is not asked. */
-  private sortList(e: Employee, now = this.now()): Map<string, Employee> {
-    const mine = e.tier === 'worker' ? undefined : this.sortJudges(now).find(([judge]) => judge.id === e.id);
-    return new Map((mine?.[1] ?? []).map((c) => [this.sortName(c), c]));
+  /** Every chat this employee would be asked to sort today: the orchestrator's are all of them, a manager's its project's. */
+  private sortScope(e: Employee, now: number): Employee[] {
+    if (e.tier === 'worker') return [];
+    const top = this.store.active().find((x) => x.tier === 'orchestrator');
+    if (top) return top.id === e.id ? this.sortable(now) : [];
+    return this.sortable(now, e.projectId);
+  }
+
+  /**
+   * The chats that note showed this employee and that may still be sorted, by the name it showed them under. A list
+   * can wait days for its turn: a chat that came due since was never described to whoever sorts, so it is not
+   * offered, and one that was used, kept, renamed or let go since is no longer what was shown.
+   */
+  private sortList(e: Employee, noteId: string, now = this.now()): Map<string, Employee> {
+    let shown: { note?: unknown; chats?: unknown } | null = null;
+    try { shown = JSON.parse(this.store.meta(`sortShown:${e.id}`) ?? 'null'); } catch { /* nothing on record: nothing to offer */ }
+    const out = new Map<string, Employee>();
+    if (!shown || shown.note !== noteId || !Array.isArray(shown.chats)) return out;
+    const open = new Map(this.sortScope(e, now).map((c) => [c.id, c]));
+    for (const row of shown.chats) {
+      const chat = Array.isArray(row) ? open.get(String(row[1])) : undefined;
+      if (chat && this.sortName(chat) === row[0]) out.set(this.sortName(chat), chat);
+    }
+    return out;
   }
 
   private sortBrief(list: Employee[], total: number, now: number): string {
@@ -1128,7 +1188,7 @@ export class Engine extends EventEmitter {
     }
     for (const [judge, list, total] of judges) {
       this.store.setMeta(`sortAsk:${judge.id}`, String(now));
-      this.sortNote(judge, `The owner asks for this now. ${this.sortBrief(list, total, now)}`, false);
+      this.sortNote(judge, list, `The owner asks for this now. ${this.sortBrief(list, total, now)}`, false);
     }
     this.kick();
     return { asked: judges.map(([j]) => j.name), chats: judges.reduce((n, [, l]) => n + l.length, 0) };
@@ -1270,7 +1330,10 @@ export class Engine extends EventEmitter {
     const managerId = old && old.status !== 'archived' ? old.id : e.managerId === null ? null : fallback?.id ?? null;
     // Brought back by the owner: that counts as using it, so the next tidy-up does not put it straight back to sleep.
     this.store.setMeta(`used:${id}`, String(this.now()));
-    this.setEmployee(id, { status: 'idle', statusNote: null, archivedAt: null, name, managerId, failStreak: 0, asleepAt: null });
+    // A folder shared while they were away may overlap where they work. Nobody comes back into that gap.
+    const gap = this.unfenced(e, project);
+    this.setEmployee(id, { status: 'idle', statusNote: null, archivedAt: null, name, managerId, failStreak: 0, asleepAt: null,
+      ...(gap ? { permission: 'read_only' as const, statusNote: `Back read-only: they work in a folder that overlaps ${gap}, which ${project.name} shares, and Codex's sandbox cannot keep them out of it. Give them the vault right to let them change files again.` } : {}) });
     const back = this.store.employee(id)!;
     if (name !== e.name) this.tellIfInSession(id, `Office update: you are back in the office, and your name is now ${name}: someone else took ${e.name} while you were away.`);
     this.tellNeighbours(back, `Office update: ${back.name} (${back.title}) is back and reports to ${managerId ? this.nameOf(managerId) : USER_NAME}. You may message them.`);
@@ -1966,7 +2029,7 @@ export class Engine extends EventEmitter {
     // The chats to sort go with the turn that brings the list, and with no other: whoever sorts decides about what
     // it was shown and asked, never about chats it only knows the names of.
     const listId = this.store.meta(`sortNote:${e.id}`);
-    const sorting = listId && batch.some((m) => m.id === listId) ? this.sortList(e, now) : new Map<string, Employee>();
+    const sorting = listId && batch.some((m) => m.id === listId) ? this.sortList(e, listId, now) : new Map<string, Employee>();
     const abort = new AbortController();
     const req: TurnRequest = {
       ...this.desk(e, project, who, allowed), prompt, sessionId: e.sessionId, forkFrom: e.forkFrom, runDir,

@@ -225,6 +225,12 @@ shared until you say so, from a terminal: `office project add ... --share <folde
 writing is a right of its own (`--vault-write`, which managers and the orchestrator have). What the orchestrator's
 project shares is offered to each new project made in the window.
 
+One case is refused outright. Codex keeps an employee in with a single sandbox, which cannot close a folder inside
+the one it opens. So a folder is not shared where it overlaps the working folder of a Codex employee who may change
+files but has no vault right, and nobody is hired, changed or restored into that position afterwards (someone
+restored comes back read-only, with a note saying why). Give the vault right, make them read-only, or pick another
+folder.
+
 With an orchestrator, one vault for the whole office can also be chosen in the window (Settings > Company). It takes
 the place of the old one in every open project that read it, and whatever else such a project shares stays; when
 there was none, every open project that shares nothing gets it. A project that never read the vault is left as it
