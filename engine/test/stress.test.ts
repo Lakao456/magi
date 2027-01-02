@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -181,7 +181,9 @@ test('a data folder with a long path still takes permission requests', async () 
   const seen: TurnRequest[] = [];
   const answers: string[] = [];
   const claude = new FakeAdapter('claude', (req) => { seen.push(req); return { work: async (r) => { answers.push(await ask(r, 'Bash', { command: 'ls' })); }, text: 'ok' }; });
-  const office = new Engine({ home, adapters: { claude, codex: new FakeAdapter('codex', () => ({ text: 'ok' })) }, config: { retryDelayMs: 0, callTimeoutMs: 5000, approvalWaitMs: 60_000 } });
+  // Not the temp folder's top, where a session kept to its project may still write: a folder of the office's own.
+  const root = join(realpathSync(mkdtempSync(join(tmpdir(), 'office-sr-'))), 'r');
+  const office = new Engine({ home, socketRoot: root, adapters: { claude, codex: new FakeAdapter('codex', () => ({ text: 'ok' })) }, config: { retryDelayMs: 0, callTimeoutMs: 5000, approvalWaitMs: 60_000 } });
   office.on('event', (ev: { type: string; error?: string }) => { if (ev.type === 'engine.error') errors.push(String(ev.error)); });
   const project = office.createProject({ name: 'Long', folder: join(home, 'project'), brief: '' });
   const dev = office.addEmployee({ projectId: project.id, name: 'dev', title: 'dev', vendor: 'claude', managerId: null, permission: 'edit_run' });
@@ -197,6 +199,11 @@ test('a data folder with a long path still takes permission requests', async () 
   const socket = seen[0].toolEnv.OFFICE_SOCKET;
   assert.ok(Buffer.byteLength(socket) <= 103, 'the session is given a path a socket can have');
   assert.ok(!socket.startsWith(home), 'which is outside the long data folder');
+  assert.ok(socket.startsWith(`${root}/run/`), 'in the folder the office keeps for it');
+  assert.equal(statSync(root).mode & 0o777, 0o700, 'which only this user can open');
+  assert.ok(seen[0].protect?.includes(`Write(/${root}/**)`), 'and which no employee may write in: whoever replaces the socket answers for the owner');
+  mkdirSync(join(root, 'p'));
+  assert.throws(() => office.createProject({ name: 'Inside', folder: join(root, 'p'), brief: '' }), /own connections/);
   office.close();
   assert.equal(existsSync(dirname(socket)), false, 'and its folder goes when the office closes');
 });
@@ -512,4 +519,33 @@ test('a start lock left behind by a program that is gone does not keep the offic
   }
   writeFileSync(lock, '999999\n');
   b.reopen().close();
+});
+
+test('a terminal chat: a bad line is skipped, and mail that cannot be written down is not posted again at every tick', async () => {
+  const b = bench();
+  const dev = b.hire('dev', 'claude'), other = b.hire('other', 'codex');
+  const errors: string[] = [];
+  b.office.on('event', (ev: { type: string; error?: string }) => { if (ev.type === 'engine.error') errors.push(String(ev.error)); });
+  b.office.startRemote(dev.id, 'terminal');
+  const outbox = join(b.home, 'remote', dev.id, 'outbox.jsonl');
+  const from = (body: string) => b.mail('from_id = ? AND to_id = ? AND body = ?', dev.id, other.id, body).length;
+
+  appendFileSync(outbox, `null\n${JSON.stringify(msg('other', 'note', 'From the terminal.'))}\n`);
+  for (let i = 0; i < 3; i++) b.office.tick();
+  await b.office.idle(5000);
+  assert.deepEqual(errors, [], 'a line that is not an object stops nothing');
+  assert.equal(from('From the terminal.'), 1);
+  assert.equal(b.turns.other, 1, 'and everyone else still gets their turns');
+
+  const inner = b.office as unknown as { ingest: (...args: unknown[]) => Set<string> };
+  const real = inner.ingest;
+  inner.ingest = function (this: unknown, ...args: unknown[]) { real.apply(this, args); throw new Error('the disk is full'); };
+  appendFileSync(outbox, `${JSON.stringify(msg('other', 'note', 'Second.'))}\n`);
+  for (let i = 0; i < 4; i++) b.office.tick();
+  assert.equal(from('Second.'), 0, 'what could not be written down whole is not posted at all, let alone once a tick');
+  assert.equal(errors.length, 1, 'and the owner is told once');
+  inner.ingest = real;
+  b.office.tick();
+  assert.equal(from('Second.'), 1, 'it arrives once, when the reading works again');
+  b.office.close();
 });

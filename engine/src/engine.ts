@@ -11,7 +11,7 @@ import { accessSync, appendFileSync, chmodSync, constants, existsSync, lstatSync
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 import type { Server, Socket } from 'node:net';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { emptyUsage } from './adapters/adapter.ts';
 import type { Adapter, SelfTest, TurnRequest, TurnResult } from './adapters/adapter.ts';
@@ -42,6 +42,11 @@ export interface EngineOptions {
    * and so is the program inside it.
    */
   program?: { source?: string[]; sealed?: string[] };
+  /**
+   * The folder the office's socket goes in when the data folder's own path is too long to hold one. It is closed to
+   * every employee, like the data folder. Default: ~/.magi.
+   */
+  socketRoot?: string;
 }
 
 export interface NewProject {
@@ -183,6 +188,7 @@ export class Engine extends EventEmitter {
   constructor(opts: EngineOptions) {
     super();
     this.home = opts.home;
+    this.socketRoot = resolve(opts.socketRoot ?? join(homedir(), '.magi'));
     this.role = opts.role ?? 'owner';
     this.store = new Store(opts.home);
     this.configOver = opts.config ?? {};
@@ -216,10 +222,13 @@ export class Engine extends EventEmitter {
   }
   /**
    * A socket's whole path may be about a hundred bytes and no more. A data folder with a long path of its own would
-   * leave the office unable to take any request, so its socket goes in a folder made for it in the temp folder instead:
-   * a new one at every start, which only this user can open. Every session is told the path, so nothing else needs it.
+   * leave the office unable to take any request, so its socket then goes in a folder made for it under socketRoot:
+   * a new one at every start, which only this user can open. Never the temp folder: a session kept to its project
+   * may still write there, and whoever can replace this socket can answer "yes" to a permission request. The root is
+   * closed to employees the way the data folder is (protectRules, checkFolder). Every session is told the path.
    */
   private socketAway: string | null = null;
+  private readonly socketRoot: string;
 
   /** The office's own files. No employee's file tools may touch them: the database, the settings, other people's turns. */
   private protectRules(): string[] {
@@ -236,6 +245,8 @@ export class Engine extends EventEmitter {
       if (spellings(other).some((o) => spellings(this.home).includes(o))) continue;
       for (const root of spellings(other)) if (!RULE_UNSAFE.test(root)) rules.push(`Edit(/${root}/**)`, `Write(/${root}/**)`);
     }
+    // Where the socket goes when the data folder's path is too long for it: whoever writes there can answer for the owner.
+    for (const root of spellings(this.socketRoot)) if (!RULE_UNSAFE.test(root)) rules.push(`Edit(/${root}/**)`, `Write(/${root}/**)`);
     return rules;
   }
 
@@ -274,6 +285,9 @@ export class Engine extends EventEmitter {
       for (const root of spellings(other)) {
         if (within(root, real) || within(real, root)) throw new Error(`${what} cannot be, hold or be inside a folder the office itself may be kept in (${other}): ${real}`);
       }
+    }
+    for (const root of spellings(this.socketRoot)) {
+      if (within(root, real) || within(real, root)) throw new Error(`${what} cannot be, hold or be inside the folder the office keeps its own connections in (${root}): ${real}`);
     }
     for (const root of this.sealedRoots) {
       if (within(root, real) || within(real, root)) throw new Error(`${what} holds the built Magi app or is inside it (${root}). No employee works there.`);
@@ -320,7 +334,14 @@ export class Engine extends EventEmitter {
   private listen() {
     if (process.platform !== 'win32') {
       if (Buffer.byteLength(join(this.home, 'office.sock')) > SOCKET_PATH_BYTES) {
-        try { this.socketAway = join(mkdtempSync(join(tmpdir(), 'magi-')), 's'); } catch { /* said below: the in-home path is tried and refused */ }
+        try {
+          const run = join(this.socketRoot, 'run');
+          mkdirSync(run, { recursive: true, mode: 0o700 });
+          for (const dir of [this.socketRoot, run]) chmodSync(dir, 0o700);
+          const made = mkdtempSync(join(run, 's-'));
+          if (Buffer.byteLength(join(made, 's')) <= SOCKET_PATH_BYTES) this.socketAway = join(made, 's');
+          else rmSync(made, { recursive: true, force: true });
+        } catch { /* said below: the in-home path is tried and refused */ }
       }
       rmSync(this.socketPath, { force: true });
     }
@@ -1344,17 +1365,21 @@ export class Engine extends EventEmitter {
     if (end <= st.outboxAt) return st;
     const part = join(st.dir, 'outbox.part');
     writeFileSync(part, all.subarray(st.outboxAt, end));
-    this.ingest(e, st.runId, null, part);
-    const next = { ...st, outboxAt: end };
-    this.store.setMeta(`remote:${e.id}`, JSON.stringify(next));
-    return next;
+    // What was read and how far the reading got are written down together. Were the place not moved on after a
+    // failure, the same lines would be posted again at every tick.
+    return this.store.tx(() => {
+      this.ingest(e, st.runId, null, part);
+      const next = { ...st, outboxAt: end };
+      this.store.setMeta(`remote:${e.id}`, JSON.stringify(next));
+      return next;
+    });
   }
 
   private finishRemote(id: string, st: RemoteState) {
     const e = this.store.employee(id);
     const used = remotePid(st.dir) !== null || remoteDone(st.dir);
     if (e) {
-      st = this.remoteMail(e, st);
+      try { st = this.remoteMail(e, st); } catch { /* said by the sweep; the chat is closed all the same */ }
       const now = this.now();
       if (used) {
         const hhmm = (t: number) => new Date(t).toTimeString().slice(0, 5);
@@ -1380,23 +1405,23 @@ export class Engine extends EventEmitter {
   private sweepRemote(now: number) {
     for (const row of this.store.rows<{ key: string; value: string }>("SELECT key, value FROM meta WHERE key LIKE 'remote:%' AND value != ''")) {
       const id = row.key.slice('remote:'.length);
+      // One chat's trouble is not the office's: everyone else keeps their turns. Said once, not every second.
+      const trouble = (err: unknown) => {
+        if (this.remoteTrouble.has(id)) return;
+        this.remoteTrouble.add(id);
+        this.emitEvent({ type: 'engine.error', error: `The chat of ${this.store.employee(id)?.name ?? id} in the terminal could not be read: ${err}` });
+      };
       try {
         let st = this.remoteOf(id);
         const e = this.store.employee(id);
         if (!st || !e) { this.store.setMeta(row.key, ''); continue; }
-        st = this.remoteMail(e, st);
+        // Mail that cannot be read does not keep the chat from being closed, or from being made to leave.
+        try { st = this.remoteMail(e, st); this.remoteTrouble.delete(id); } catch (err) { trouble(err); }
         const pid = remotePid(st.dir);
         if (remoteDone(st.dir) || (pid !== null && !alive(pid))) { this.finishRemote(id, st); continue; }
         // Asked to leave and still there: it is not mid-sentence with anyone any more, so it is closed.
         if (st.askedEnd !== null && pid !== null && now - st.askedEnd > 8000) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
-        this.remoteTrouble.delete(id);
-      } catch (err) {
-        // One chat's trouble is not the office's: everyone else keeps their turns. Said once, not every second.
-        if (!this.remoteTrouble.has(id)) {
-          this.remoteTrouble.add(id);
-          this.emitEvent({ type: 'engine.error', error: `The chat of ${this.store.employee(id)?.name ?? id} in the terminal could not be read: ${err}` });
-        }
-      }
+      } catch (err) { trouble(err); }
     }
   }
 
@@ -1825,51 +1850,57 @@ export class Engine extends EventEmitter {
       let o: Record<string, unknown>;
       try { o = JSON.parse(line); } catch { continue; }
       if (typeof o !== 'object' || o === null || Array.isArray(o)) continue;
-      if (o.type === 'message') {
-        const to = allowed.find((a) => a.name === o.to);
-        if (!to || typeof o.body !== 'string' || !screenSafe(o.body).trim()) { refused.add(String(o.to)); continue; }
-        const kind = (SENDABLE.has(String(o.kind)) ? o.kind : 'note') as MessageKind;
-        this.post(e, to.id, kind, o.body, paths(o.files), trigger, runId, false);
-        sent.add(to.id);
-      } else if (o.type === 'item') {
-        const ref = String(o.path ?? o.url ?? '');
-        const item: Item = { id: newId('itm'), employeeId: e.id, runId, kind: String(o.kind ?? 'file'), title: String(o.title ?? 'Untitled').slice(0, 200),
-          ref, text: typeof o.text === 'string' ? o.text.slice(0, 8000) : null, present: o.path ? existsSync(String(o.path)) : true, createdAt: this.now() };
-        this.store.insert('items', item);
-        this.emitEvent({ type: 'item', item });
-      } else if (o.type === 'suggest') {
-        // A suggestion to hire. Kept short and few: it is a card for the owner, not a queue.
-        const name = oneLine(String(o.name ?? ''), 24).toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[^a-z]+|-+$/g, '').slice(0, 24);
-        const brief = typeof o.brief === 'string' ? o.brief.trim().slice(0, 20_000) : '';
-        const open = this.store.openProposals(e.id);
-        if (!name || !brief || open.length >= 5 || open.some((p) => p.name === name)) continue;
-        const proposal: Proposal = {
-          id: newId('prp'), employeeId: e.id, runId, name, title: oneLine(String(o.title ?? ''), 120) || 'Employee',
-          job: typeof o.job === 'string' ? o.job.trim().slice(0, 4000) : '', brief, files: paths(o.files), why: oneLine(String(o.why ?? ''), 400),
-          state: 'open', hiredId: null, createdAt: this.now(), decidedAt: null,
-        };
-        this.store.insert('proposals', proposal);
-        this.emitEvent({ type: 'proposal', proposal });
-      } else if (o.type === 'review') {
-        const reviewer = o.reviewer ? allowed.find((a) => a.name === o.reviewer) : { id: e.managerId ?? USER, name: '' };
-        if (!reviewer) { refused.add(String(o.reviewer)); continue; }
-        const files = paths(o.files);
-        const title = String(o.title ?? 'Review').slice(0, 200);
-        // The request goes out first. One that is not delivered (the same one was just sent, or the owner stopped this
-        // task) asks for nothing, so no review is opened for it: a left-over would later take another review's verdict.
-        let asked: Message | null = null;
-        if (reviewer.id !== USER) {
-          asked = this.post(e, reviewer.id, 'review_request',
-            `Please review: ${title}\nStart your answer with one of APPROVED, APPROVED WITH NOTES or REJECTED, then give your reasons in a few lines.`,
-            files, trigger, runId, false);
-          if (asked.state === 'dropped') continue;
-          sent.add(reviewer.id);
+      // A line the office cannot use is skipped like one that is not JSON at all: the lines after it still count,
+      // and the reading moves on past it.
+      try {
+        if (o.type === 'message') {
+          const to = allowed.find((a) => a.name === o.to);
+          if (!to || typeof o.body !== 'string' || !screenSafe(o.body).trim()) { refused.add(String(o.to)); continue; }
+          const kind = (SENDABLE.has(String(o.kind)) ? o.kind : 'note') as MessageKind;
+          this.post(e, to.id, kind, o.body, paths(o.files), trigger, runId, false);
+          sent.add(to.id);
+        } else if (o.type === 'item') {
+          const ref = String(o.path ?? o.url ?? '');
+          const item: Item = { id: newId('itm'), employeeId: e.id, runId, kind: String(o.kind ?? 'file'), title: String(o.title ?? 'Untitled').slice(0, 200),
+            ref, text: typeof o.text === 'string' ? o.text.slice(0, 8000) : null, present: o.path ? existsSync(String(o.path)) : true, createdAt: this.now() };
+          this.store.insert('items', item);
+          this.emitEvent({ type: 'item', item });
+        } else if (o.type === 'suggest') {
+          // A suggestion to hire. Kept short and few: it is a card for the owner, not a queue.
+          const name = oneLine(String(o.name ?? ''), 24).toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[^a-z]+|-+$/g, '').slice(0, 24);
+          const brief = typeof o.brief === 'string' ? o.brief.trim().slice(0, 20_000) : '';
+          const open = this.store.openProposals(e.id);
+          if (!name || !brief || open.length >= 5 || open.some((p) => p.name === name)) continue;
+          const proposal: Proposal = {
+            id: newId('prp'), employeeId: e.id, runId, name, title: oneLine(String(o.title ?? ''), 120) || 'Employee',
+            job: typeof o.job === 'string' ? o.job.trim().slice(0, 4000) : '', brief, files: paths(o.files), why: oneLine(String(o.why ?? ''), 400),
+            state: 'open', hiredId: null, createdAt: this.now(), decidedAt: null,
+          };
+          this.store.insert('proposals', proposal);
+          this.emitEvent({ type: 'proposal', proposal });
+        } else if (o.type === 'review') {
+          const reviewer = o.reviewer ? allowed.find((a) => a.name === o.reviewer) : { id: e.managerId ?? USER, name: '' };
+          if (!reviewer) { refused.add(String(o.reviewer)); continue; }
+          const files = paths(o.files);
+          const title = String(o.title ?? 'Review').slice(0, 200);
+          // The request goes out first. One that is not delivered (the same one was just sent, or the owner stopped this
+          // task) asks for nothing, so no review is opened for it: a left-over would later take another review's verdict.
+          let asked: Message | null = null;
+          if (reviewer.id !== USER) {
+            asked = this.post(e, reviewer.id, 'review_request',
+              `Please review: ${title}\nStart your answer with one of APPROVED, APPROVED WITH NOTES or REJECTED, then give your reasons in a few lines.`,
+              files, trigger, runId, false);
+            if (asked.state === 'dropped') continue;
+            sent.add(reviewer.id);
+          }
+          // The review and its request share a task, which is how the reviewer's answer finds the review again.
+          const review: Review = { id: newId('rev'), requesterId: e.id, reviewerId: reviewer.id, title, files, state: 'open', comment: null,
+            threadId: asked?.threadId ?? trigger?.threadId ?? newId('thr'), createdAt: this.now(), decidedAt: null };
+          this.store.insert('reviews', review);
+          this.emitEvent({ type: 'review', review });
         }
-        // The review and its request share a task, which is how the reviewer's answer finds the review again.
-        const review: Review = { id: newId('rev'), requesterId: e.id, reviewerId: reviewer.id, title, files, state: 'open', comment: null,
-          threadId: asked?.threadId ?? trigger?.threadId ?? newId('thr'), createdAt: this.now(), decidedAt: null };
-        this.store.insert('reviews', review);
-        this.emitEvent({ type: 'review', review });
+      } catch (err) {
+        this.emitEvent({ type: 'engine.error', error: `A line ${e.name} wrote to the office could not be used and was skipped: ${err}` });
       }
     }
     if (refused.size) {
