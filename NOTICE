@@ -8,7 +8,17 @@ The name "Magi" and the Magi icon are not covered by that licence. See TRADEMARK
 Third-party material
 --------------------
 
-The source in this repository has no runtime dependencies.
+The office itself (engine/) has no runtime dependencies.
+
+The window (app/ui) is built from these libraries, each under its own licence: React and React DOM
+(MIT, Copyright (c) Meta Platforms, Inc. and affiliates), Base UI (MIT, Copyright (c) 2019 Material-UI
+SAS) with Floating UI (MIT), shadcn/ui components and styles (MIT, Copyright (c) 2023 shadcn),
+Tailwind CSS (MIT, Copyright (c) Tailwind Labs, Inc.), tw-animate-css (MIT), Lucide icons (ISC,
+Copyright (c) Lucide Contributors; parts from Feather, MIT), class-variance-authority (Apache-2.0),
+cn and clsx (MIT), Zustand (MIT), and Reselect, Scheduler and use-sync-external-store (MIT). The
+build works the list out from what it really bundled, stops if anything is under another kind of
+licence, and writes every licence text into app/ui/dist/licenses, which goes into the app with the
+window.
 
 A built Magi.app contains Electron (Copyright (c) Electron contributors, Copyright (c) 2013-2020
 GitHub Inc., MIT License), which in turn contains Chromium and other components under their own

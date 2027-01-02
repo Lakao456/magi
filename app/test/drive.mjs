@@ -102,11 +102,15 @@ async function open(run, o) {
     if (!alive(/** @type {number} */ (go.pid))) fail(`The app stopped as it started. What it said:\n${tail(path.join(run, 'app.log'), 30)}`);
     const c = await connect(run, true);
     if (!c) continue;
-    const drawn = await c.evaluate('!!document.querySelector(".welcome, .row")').catch(() => false);
+    // Either window: the first one marks things with classes, the new one with data-test.
+    const drawn = await c.evaluate('!!document.querySelector(\'.welcome, .row, [data-test="welcome"], [data-test="row"], [data-test="row-page"], [data-test="stale"]\')').catch(() => false);
     c.close();
     if (drawn) return;
   }
-  fail(`The window did not come up in 30 seconds. What the app said:\n${tail(path.join(run, 'app.log'), 30)}`);
+  // Nothing is left running behind a start that failed.
+  const said = tail(path.join(run, 'app.log'), 30);
+  await quit(run).catch(() => {});
+  fail(`The window did not come up in 30 seconds. What the app said:\n${said}`);
 }
 
 /** @param {string} run */
@@ -279,7 +283,9 @@ const SCAN = `(() => {
   };
   const faint = (el) => { for (let n = el; n && n !== document.body; n = n.parentElement) if (Number(getComputedStyle(n).opacity) < 0.05) return true; return false; };
   const fieldLabel = (el) => one(el.getAttribute('aria-label')) || one(el.getAttribute('title')) || one(el.getAttribute('placeholder'))
-    || one(el.closest('.f-row')?.querySelector('.f-label')?.textContent) || one(el.closest('.set-row')?.firstElementChild?.textContent) || one(el.closest('label')?.innerText) || one(el.getAttribute('name'));
+    || one(el.closest('.f-row')?.querySelector('.f-label')?.textContent) || one(el.closest('.set-row')?.firstElementChild?.textContent)
+    || one(el.closest('[data-test="field"]')?.querySelector('label, [data-slot="field-label"]')?.textContent) || one(el.closest('[data-test="set-row"]')?.firstElementChild?.textContent)
+    || one(el.closest('label')?.innerText) || one(el.getAttribute('name'));
   // The words on the page, a line for each piece of text. The lists inside drop-downs are left out (they are given
   // with the drop-down below), and so is anything that is not being shown.
   const said = () => {
@@ -294,7 +300,9 @@ const SCAN = `(() => {
     return lines.join('\\n');
   };
   const out = [];
-  for (const el of document.querySelectorAll('button, a[href], input, textarea, select, summary, [role="button"], [role="menuitem"], [role="tab"], [contenteditable="true"], [tabindex]:not([tabindex="-1"])')) {
+  for (const el of document.querySelectorAll('button, a[href], input, textarea, select, summary, [role="button"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"], [contenteditable="true"], [tabindex]:not([tabindex="-1"])')) {
+    // A switch or tick box drawn by the page keeps a real one out of sight for forms: the drawn one is what a person presses.
+    if (el.getAttribute('aria-hidden') === 'true') continue;
     const r = box(el);
     if (!r) continue;
     const tag = el.tagName.toLowerCase();
@@ -304,6 +312,9 @@ const SCAN = `(() => {
     if (tag === 'select') Object.assign(c, { kind: 'drop-down', label: fieldLabel(el), value: one(el.selectedOptions[0]?.textContent), options: [...el.options].map((o) => one(o.textContent)) });
     else if (tag === 'textarea' || (tag === 'input' && !['checkbox', 'radio', 'button', 'submit'].includes(el.type)) || el.isContentEditable) Object.assign(c, { kind: 'field', label: fieldLabel(el), value: String(el.value ?? el.innerText ?? '').slice(0, 200) });
     else if (tag === 'input') Object.assign(c, { kind: el.type === 'radio' ? 'radio' : 'tick box', label: fieldLabel(el), value: el.checked ? 'on' : 'off' });
+    else if (['switch', 'checkbox', 'radio'].includes(el.getAttribute('role') ?? '')) Object.assign(c, { kind: el.getAttribute('role') === 'radio' ? 'radio' : 'tick box', label: fieldLabel(el) || one(el.innerText), value: el.getAttribute('aria-checked') === 'true' ? 'on' : 'off' });
+    else if (el.getAttribute('role') === 'combobox') Object.assign(c, { kind: 'drop-down (click it, then click an option)', label: fieldLabel(el), value: one(el.innerText) });
+    else if (['option', 'menuitemradio', 'menuitemcheckbox'].includes(el.getAttribute('role') ?? '')) Object.assign(c, { kind: 'option', label: one(el.innerText), value: el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-checked') === 'true' ? 'on' : 'off' });
     else Object.assign(c, { kind: el.getAttribute('role') === 'tab' ? 'tab' : tag === 'a' ? 'link' : 'button', label: one(el.getAttribute('aria-label')) || one(el.innerText) || one(el.getAttribute('title')) });
     out.push(c);
   }

@@ -379,7 +379,7 @@ Any other engine event is passed on under its own name, with no ids: treat an un
 
 | URL | Serves |
 |---|---|
-| `office://app/<path>` | The window's own files from `app/renderer/` (`/` is `index.html`). Only `.html`, `.js`, `.css` and `.svg`; any other ending, or a missing file, is 404. There is no fallback to `index.html`. Sent with `cache-control: no-store` and the CSP below. |
+| `office://app/<path>` | The window's own files (`/` is `index.html`): from `app/ui/dist/` for the new window, from `app/renderer/` for the first one (see 7.1). Only `.html`, `.js`, `.css`, `.svg`, `.png`, `.webp`, `.json` and `.woff2`; any other ending, or a missing file, is 404. There is no fallback to `index.html`. Sent with `cache-control: no-store` and the CSP below. |
 | `office://item/<itemId>` | The bytes of a picture or clip an employee has shown: only items whose `media` is not null (`.png .jpg .jpeg .gif .webp .avif .bmp`, `.mp4 .m4v .mov .webm`). Answers `Range` requests (206, 416), so `<video>` can seek. 404 when the item is unknown, not media, moved or replaced, or the office is not running. |
 
 Every other `office:` host is 404. The CSP, sent as a header (and, without `frame-ancestors`, in `index.html`):
@@ -396,6 +396,25 @@ that is not `office:`, `devtools:`, `chrome-devtools:`, `blob:` or `data:` is ca
 windows are blocked, and permission requests (camera and the like) are denied.
 
 ## 7. How the current window uses it
+
+### 7.1 Two windows
+
+`app/main.cjs` serves one of two sets of pages over the same bridge, the same CSP and the same `PAGES_VERSION`:
+
+- **`ui`** (the default): `app/ui/`, React + TypeScript + Tailwind + shadcn/ui on Base UI, state in one zustand store
+  (`app/ui/src/store.ts`), built by Vite into `app/ui/dist/` (`npm run ui:build`; `npm run build:mac` does it too).
+  The build is plain files with relative addresses and nothing inlined. Base UI is wrapped in
+  `<CSPProvider disableStyleElements>` so it adds no `<style>` element. Elements carry `data-test` names, which the
+  walk-through test and the drive tool use.
+- **`classic`**: `app/renderer/`, the first window, described in the rest of this section. Kept as a way back.
+
+Which one opens: `MAGI_WINDOW` (`ui` or `classic`) if set, else the owner's choice in View > Use the Classic Window
+(kept in the app's own `prefs.json`), else `ui`; and `classic` whenever `app/ui/dist/index.html` is missing. Changing
+it reloads the page only. Both keep their tabs, panel widths and drafts under the same `localStorage` keys
+(`magi.window.v1`, `magi.drafts.v1`), so they carry over. Both expose the same `window.__office` test hook; the new
+one adds `set`, `setPanel` and `setDockTab`, because its state cannot be changed by writing to `__office.S`.
+
+### 7.2 The first window
 
 Start-up (`app/renderer/app.js`):
 

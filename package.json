@@ -13,21 +13,27 @@
     "node": ">=24"
   },
   "scripts": {
-    "start": "node app/launch.mjs",
+    "start": "npm run -s ui:build && node app/launch.mjs",
     "office": "node engine/src/cli.ts",
-    "app": "node app/launch.mjs",
+    "app": "npm run -s ui:build && node app/launch.mjs",
     "build:mac": "node app/build-mac.mjs",
     "icon": "electron app/icon/draw.cjs",
     "test": "node --disable-warning=ExperimentalWarning --test engine/test/*.test.ts app/test/*.test.ts",
     "test:live": "node --disable-warning=ExperimentalWarning engine/test/live/live.ts",
     "test:carry": "node --disable-warning=ExperimentalWarning engine/test/live/carry.ts",
-    "test:window": "node --disable-warning=ExperimentalWarning app/test/shots.ts",
+    "test:window": "npm run -s ui:build && node --disable-warning=ExperimentalWarning app/test/shots.ts",
     "drive": "node app/test/drive.mjs",
-    "typecheck": "tsc -p tsconfig.json && tsc -p app/tsconfig.json"
+    "typecheck": "tsc -p tsconfig.json && tsc -p app/tsconfig.json && npm run check -w app/ui",
+    "ui:build": "npm run build -w app/ui",
+    "ui:watch": "npm run watch -w app/ui",
+    "ui:check": "npm run check -w app/ui"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
     "electron": "^45.8.3",
     "typescript": "^5.8.0"
-  }
+  },
+  "workspaces": [
+    "app/ui"
+  ]
 }

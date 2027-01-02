@@ -109,24 +109,56 @@ office.close();
 // ------------------------------------------------------------------ the window, walked through its screens
 
 const bin = join(root, 'claude-stand-in');
+// The stand-in's own settings folder, with a few made-up skills in it: the window lists what Claude employees can use,
+// and that list is the stand-in's, not what is on the Mac that runs this test.
+const claudeConfig = join(root, 'claude-config');
+for (const skill of ['shot-list', 'storyboard', 'relight', 'plate-sort', 'continuity-check', 'review-sheet', 'grade-match', 'edit-notes', 'set-plan', 'call-sheet']) mkdirSync(join(claudeConfig, 'skills', skill), { recursive: true });
 writeFileSync(bin, `#!/bin/sh\nexec "${process.execPath}" "${here('./stand-in-claude.mjs')}" "$@"\n`);
 chmodSync(bin, 0o755);
+// Codex and Antigravity are stand-ins too, with an empty settings folder: the walk never sends a test message on a
+// real plan, and never shows what is set up on this Mac.
+const others = Object.fromEntries((['codex', 'agy'] as const).map((name) => {
+  const file = join(root, `${name}-stand-in`);
+  writeFileSync(file, `#!/bin/sh\nexec "${process.execPath}" "${here('./stand-in-others.mjs')}" ${name} "$@"\n`);
+  chmodSync(file, 0o755);
+  return [name, file];
+}));
+const codexHome = join(root, 'codex-home');
+mkdirSync(codexHome, { recursive: true });
+// Two windows can be walked: the one built on React (app/ui, the default once it has been built) and the classic
+// one in plain JavaScript (MAGI_WINDOW=classic). The steps and the facts checked are the same; only where things are
+// found on the page differs.
+const ui = process.env.MAGI_WINDOW !== 'classic' && (!!process.env.MAGI_APP || existsSync(here('../ui/dist/index.html')));
+const w = (classic: string, next: string) => (ui ? next : classic);
 const open = (id: string) => `__office.act.openChat(${JSON.stringify(id)}); 0`;
+const ASK = w('.card.ask', '[data-test="card"][data-kind="ask"]');
+const YES = w('.btn.go', '[data-test="yes"]');
+const CHAT = w('.chat:not([hidden])', '[data-test="chat"]:not([hidden])');
+const FORM_TITLE = w('.pop .pop-title', '[data-test="form-title"]');
+/** Close whatever form is up the way a person does: the Escape key, sent to where the cursor is. */
+const escape = w(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));`,
+  `(document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }));`);
 /** What the buttons of the permission cards say, and whether each can be pressed. */
-const buttons = `[...document.querySelectorAll('.card.ask .btn')].map((b) => b.textContent + (b.disabled ? ' (off)' : ' (on)')).join(', ')`;
+const buttons = `[...document.querySelectorAll('${w('.card.ask .btn', `${ASK} :is([data-test="yes"], [data-test="always"], [data-test="no"])`)}')].map((b) => b.textContent + (b.disabled ? ' (off)' : ' (on)')).join(', ')`;
 /** Every permission card on the page: whether it is in a tab that is showing, and whether its yes can be pressed. */
-const cards = `[...document.querySelectorAll('.card.ask')].map((c) => (c.offsetParent === null ? 'hidden' : 'shown') + ':' + (c.querySelector('.btn.go').disabled ? 'off' : 'on')).join(' ')`;
+const cards = `[...document.querySelectorAll('${ASK}')].map((c) => (c.offsetParent === null ? 'hidden' : 'shown') + ':' + (c.querySelector('${YES}').disabled ? 'off' : 'on')).join(' ')`;
+const dockTab = (tab: string) => w(`__office.S.dock.tab = '${tab}'; __office.act.render();`, `__office.setDockTab('${tab}');`);
+const widths = `[document.querySelector('${w('.left', '[data-test="left"]')}').offsetWidth, document.querySelector('${w('.dock', '[data-test="dock"]')}').offsetWidth]`;
+const panels = (leftOpen: boolean, dockOpen: boolean, lw: number, dw: number) => w(
+  `__office.S.left.open = ${leftOpen}; __office.S.dock.open = ${dockOpen}; __office.S.left.w = ${lw}; __office.S.dock.w = ${dw}; __office.act.render();`,
+  `__office.setPanel('left', { open: ${leftOpen}, w: ${lw} }); __office.setPanel('dock', { open: ${dockOpen}, w: ${dw} });`);
 const plan = [
   { size: [1600, 1000], wait: 1500, shot: '01-start' },
+  { js: `({ window: document.querySelector('[data-test="window"]') ? 'ui' : 'classic' })` },
   { js: open(writer.id), wait: 1200, shot: '02-chat' },
   // The picture in the dock comes through the window's own file reader; a broken one has no size.
   { js: `({ pictureShown: [...document.querySelectorAll('.dock img, img')].some((i) => i.complete && i.naturalWidth > 0) })` },
-  { js: `document.querySelector('.msgs button.line')?.click(); 0`, wait: 600, shot: '03-chat-log-open' },
-  { js: `({ picks: [...document.querySelectorAll('.chat:not([hidden]) .composer .pick')].map((p) => p.value).join(' | ') })` },
-  { js: `__office.S.dock.tab = 'stats'; __office.act.render(); 0`, wait: 500, shot: '04-statistics' },
+  { js: `document.querySelector('${w('.msgs button.line', `${CHAT} [data-test="turn-line"]`)}')?.click(); 0`, wait: 600, shot: '03-chat-log-open' },
+  { js: `({ picks: [...document.querySelectorAll('${w('.chat:not([hidden]) .composer .pick', `${CHAT} [data-test="composer"] [data-test="pick"]`)}')].map((p) => ${w('p.value', 'p.dataset.value')}).join(' | ') })` },
+  { js: `${dockTab('stats')} 0`, wait: 500, shot: '04-statistics' },
   { js: open(orchestrator.id), wait: 1200, shot: '05-review' },
   { js: open(continuity.id), wait: 1200, shot: '06-problem' },
-  { js: `__office.S.dock.tab = 'preview'; ${open(dev.id)}`, wait: 900 },
+  { js: `${dockTab('preview')} ${open(dev.id)}`, wait: 900 },
   { js: `__office.call('send', ${JSON.stringify(dev.id)}, 'SLOW_STEPS please', []).then(() => 0)`, wait: 2600, shot: '07-live-steps' },
   { wait: 4200 },
   // A window that is not showing counts as not in front of anyone, and this test window never shows. So for the
@@ -143,32 +175,48 @@ const plan = [
   { js: `__office.openTab('chat:' + ${JSON.stringify(dev.id)}); 0`, wait: 350 },
   { js: `({ justBack: ${cards} })`, wait: 2300 },
   { js: `({ afterReading: ${cards} })`, wait: 50 },
-  { js: `[...document.querySelectorAll('.card.ask')].find((c) => c.offsetParent !== null)?.querySelector('.btn.go')?.click(); 0`, wait: 1800, shot: '11-after-yes' },
+  { js: `[...document.querySelectorAll('${ASK}')].find((c) => c.offsetParent !== null)?.querySelector('${YES}')?.click(); 0`, wait: 1800, shot: '11-after-yes' },
   { js: `__office.openTab('graph'); 0`, wait: 900 },
-  { js: `document.querySelectorAll('button.node')[2]?.click(); 0`, wait: 900, shot: '12-graph' },
+  { js: `document.querySelectorAll('${w('button.node', '[data-test="node"]')}')[2]?.click(); 0`, wait: 900, shot: '12-graph' },
+  { js: `({ graph: document.querySelectorAll('${w('button.node', '[data-test="node"]')}').length, picked: __office.S.picked !== '', slots: [...document.querySelectorAll('[data-test="slot"]')].map((s) => s.dataset.kind).sort().join() })` },
   { js: `__office.openTab('archive'); 0`, wait: 900, shot: '13-archive' },
-  { js: `__office.S.left.open = false; __office.S.dock.open = false; ${open(lead.id)}`, wait: 1200, shot: '14-panels-collapsed' },
-  { js: `({ shut: [document.querySelector('.left').offsetWidth, document.querySelector('.dock').offsetWidth] })` },
+  { js: `${panels(false, false, 260, 360)} ${open(lead.id)}`, wait: 1200, shot: '14-panels-collapsed' },
+  { js: `({ shut: ${widths} })` },
   // The panels open again, at widths set the way a drag sets them; the suggestion to hire is a card in the chat.
-  { js: `__office.S.left.open = true; __office.S.dock.open = true; __office.S.left.w = 320; __office.S.dock.w = 300; __office.act.render(); 0`, wait: 600, shot: '14b-panels-resized' },
-  { js: `({ wide: [document.querySelector('.left').offsetWidth, document.querySelector('.dock').offsetWidth], suggestion: document.querySelectorAll('.chat:not([hidden]) .cards .card').length })` },
-  { js: `__office.S.left.w = 260; __office.S.dock.w = 360; __office.act.render(); [...document.querySelectorAll('.chat:not([hidden]) .cards .btn.go')].pop()?.click(); 0`, wait: 900, shot: '14c-hire-from-suggestion' },
-  { js: `({ hireForm: document.querySelector('.pop .pop-title')?.textContent ?? '', fields: document.querySelectorAll('.pop .field').length })` },
-  { js: `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); [...document.querySelectorAll('.tree .row')].find((r) => r.textContent.startsWith('lead'))?.querySelector('.add')?.click(); 0`, wait: 900, shot: '14d-hire-under-a-manager' },
-  { js: `({ hireUnder: document.querySelector('.pop .pop-title')?.textContent ?? '' })` },
-  { js: `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); document.querySelector('.tree .section .add')?.click(); 0`, wait: 900, shot: '14e-new-project' },
-  { js: `({ projectForm: document.querySelector('.pop .pop-title')?.textContent ?? '' })` },
-  { js: `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); __office.openTab('settings'); 0`, wait: 4000, shot: '14f-settings' },
-  { js: `({ settingsRows: document.querySelectorAll('.page .set-row').length, popLeft: document.querySelectorAll('.pop').length })` },
+  { js: `${panels(true, true, 320, 300)} 0`, wait: 600, shot: '14b-panels-resized' },
+  { js: `({ wide: ${widths}, suggestion: document.querySelectorAll('${w('.chat:not([hidden]) .cards .card', `${CHAT} [data-test="cards"] [data-test="card"]`)}').length })` },
+  { js: `${panels(true, true, 260, 360)} [...document.querySelectorAll('${w('.chat:not([hidden]) .cards .btn.go', `${CHAT} [data-test="cards"] [data-test="yes"]`)}')].pop()?.click(); 0`, wait: 900, shot: '14c-hire-from-suggestion' },
+  { js: `({ hireForm: document.querySelector('${FORM_TITLE}')?.textContent ?? '', fields: document.querySelectorAll('${w('.pop .field', '[data-test="form"] [data-test="field"]')}').length })` },
+  { js: `${escape} 0`, wait: 500 },
+  { js: `({ closedByEscape: document.querySelectorAll('${w('.pop', '[data-test="form"]')}').length })` },
+  { js: w(`[...document.querySelectorAll('.tree .row')].find((r) => r.textContent.startsWith('lead'))?.querySelector('.add')?.click(); 0`,
+    `[...document.querySelectorAll('[data-test="tree"] [data-test="row"]')].find((r) => r.dataset.name === 'lead')?.querySelector('[data-test="add"]')?.click(); 0`), wait: 900, shot: '14d-hire-under-a-manager' },
+  { js: `({ hireUnder: document.querySelector('${FORM_TITLE}')?.textContent ?? '' })` },
+  { js: `${escape} 0`, wait: 500 },
+  { js: `document.querySelector('${w('.tree .section .add', '[data-test="add-project"]')}')?.click(); 0`, wait: 900, shot: '14e-new-project' },
+  { js: `({ projectForm: document.querySelector('${FORM_TITLE}')?.textContent ?? '' })` },
+  { js: `${escape} 0`, wait: 500 },
+  { js: `__office.openTab('settings'); 0`, wait: 4000, shot: '14f-settings' },
+  { js: `({ settingsRows: document.querySelectorAll('${w('.page .set-row', '[data-test="page-settings"] [data-test="set-row"]')}').length, popLeft: document.querySelectorAll('${w('.pop', '[data-test="form"]')}').length })` },
+  // What employees can use is a list to open, one line for each thing, never a sentence of names (the new window).
+  ...(ui ? [
+    { js: `document.querySelector('[data-test="caps-show"]')?.click(); 0`, wait: 2500 },
+    { js: `document.querySelector('[data-test="cap-group"] [data-test="set-row"]')?.click(); document.querySelector('[data-test="cap-group"]')?.scrollIntoView({ block: 'start' }); 0`, wait: 600, shot: '14g-what-employees-can-use' },
+    { js: `({ capGroups: document.querySelectorAll('[data-test="cap-group"]').length, capItems: document.querySelectorAll('[data-test="cap-list"] [data-test="cap-item"]').length, capFilter: document.querySelectorAll('[data-test="cap-filter"]').length })` },
+  ] : []),
   { js: `${open(lead.id)}`, wait: 600 },
   { js: `__office.call('stopAll').then(() => 0)`, wait: 900, shot: '15-stopped' },
   { js: `__office.call('resumeAll').then(() => 0)`, wait: 1200 },
   // The sign-out is put on the page only: a real one would hold every Claude employee in this run.
-  { js: `__office.S.status.vendors[0].state = 'signed_out'; __office.S.status.vendors[0].detail = 'Not signed in.'; __office.act.render(); 0`, wait: 80, shot: '16-signed-out' },
+  { js: w(`__office.S.status.vendors[0].state = 'signed_out'; __office.S.status.vendors[0].detail = 'Not signed in.'; __office.act.render(); 0`,
+    `__office.set((s) => ({ status: { ...s.status, vendors: s.status.vendors.map((v, i) => (i ? v : { ...v, state: 'signed_out', detail: 'Not signed in.' })) } })); 0`), wait: 80, shot: '16-signed-out' },
+  { js: `({ banner: document.querySelectorAll('${w('.banner:not([hidden])', '[data-test="banner"]')}').length })` },
   // An answer counts as read once its chat is in front of the owner. The test window is hidden, so it is told it has focus.
   { js: `document.hasFocus = () => true; ${open(writer.id)}`, wait: 1500 },
   { js: `({ unreadAfterLooking: __office.S.status.projects.flatMap((p) => p.employees).find((e) => e.id === ${JSON.stringify(writer.id)}).waiting })` },
-  { js: `[document.querySelectorAll('.tab').length, document.querySelectorAll('.row').length, __office.S.status.totals]` },
+  { js: `[document.querySelectorAll('${w('.tab', '[data-test="tab"]')}').length, document.querySelectorAll('${w('.row', '[data-test="row"]')}').length, __office.S.status.totals]` },
+  // Nothing the page was refused (its content rules) and no error of its own may have been said along the way.
+  { js: `({ pageErrors: (window.__errors ?? []).join(' | ') })` },
 ];
 writeFileSync(join(shots, 'plan.json'), JSON.stringify(plan, null, 1));
 
@@ -177,9 +225,9 @@ writeFileSync(join(shots, 'plan.json'), JSON.stringify(plan, null, 1));
 const built = process.env.MAGI_APP;
 const run = spawnSync(built || process.execPath, built ? [] : [here('../launch.mjs'), '--wait'], {
   stdio: 'inherit', timeout: 120_000,
-  env: { ...process.env, MAGI_HOME: home, MAGI_CLAUDE_BIN: bin, MAGI_SHOTS: shots, FAKE_SLOW_MS: '5000' },
+  env: { ...process.env, MAGI_HOME: home, MAGI_CLAUDE_BIN: bin, MAGI_SHOTS: shots, MAGI_CODEX_BIN: others.codex, MAGI_AGY_BIN: others.agy, MAGI_WINDOW: ui ? 'ui' : 'classic', CLAUDE_CONFIG_DIR: claudeConfig, CODEX_HOME: codexHome, FAKE_SLOW_MS: '5000' },
 });
-console.log(`Window test run ended with code ${run.status}. Pictures and out.json are in:\n${shots}`);
+console.log(`Window test run (${ui ? 'the new window' : 'the classic window'}) ended with code ${run.status}. Pictures and out.json are in:\n${shots}`);
 if (run.status !== 0) process.exit(run.status ?? 1);
 
 // The pictures are for a person to look at. These are the facts the run can check by itself.
@@ -199,6 +247,7 @@ if (fact('windowBack') !== 'shown:on') problems.push(`yes did not come back once
 if (!fact('away').includes('hidden:off') || fact('away').includes('hidden:on')) problems.push(`yes was on for a card in a tab that was not showing (${fact('away')})`);
 if (!fact('justBack').includes('shown:off') || fact('justBack').includes(':on')) problems.push(`yes was on the moment its card came back into view (${fact('justBack')})`);
 if (!fact('afterReading').includes('shown:on') || fact('afterReading').includes('hidden:on')) problems.push(`yes was not on after the request had been in view (${fact('afterReading')})`);
+if (fact('window') !== (ui ? 'ui' : 'classic')) problems.push(`the wrong window opened (${fact('window')}, wanted ${ui ? 'ui' : 'classic'})`);
 if (fact('pictureShown') !== 'true') problems.push(`the picture an employee showed did not load in the dock (${fact('pictureShown')})`);
 // The newer parts of the window: the three choices in the message box, panels that fold and resize, the forms, settings.
 if (fact('picks').split(' | ').length !== 3 || !fact('picks').includes('bypass')) problems.push(`the message box does not offer model, effort and permission (${fact('picks')})`);
@@ -209,6 +258,13 @@ if (fact('hireForm') !== 'Hire storyboarder') problems.push(`the hire form did n
 if (fact('hireUnder') !== 'New employee under lead') problems.push(`the plus on a manager did not open the hire form (${fact('hireUnder')})`);
 if (fact('projectForm') !== 'New project') problems.push(`the plus by Projects did not open the project form (${fact('projectForm')})`);
 if (!(Number(fact('settingsRows')) >= 12) || fact('popLeft') !== '0') problems.push(`the settings page is not all there, or a form stayed open (${fact('settingsRows')} rows, ${fact('popLeft')} forms)`);
+if (fact('closedByEscape') !== '0') problems.push(`Escape did not close a form (${fact('closedByEscape')} still open)`);
+if (!(Number(fact('graph')) >= 9) || fact('picked') !== 'true') problems.push(`the team graph is not all there, or a press on someone did not pick them (${fact('graph')} people, picked ${fact('picked')})`);
+if (fact('banner') !== '1') problems.push(`a signed-out program was not said at the top of the window (${fact('banner')})`);
+if (fact('pageErrors') !== '') problems.push(`the page reported errors: ${fact('pageErrors')}`);
+if (ui && (fact('capGroups') !== '4' || fact('capItems') !== '13' || fact('capFilter') !== '1')) problems.push(`what employees can use is not shown as lists (${fact('capGroups')} groups, ${fact('capItems')} connectors in the open one, ${fact('capFilter')} filter)`);
+// The new window's graph has an empty place under each manager, and one for a new project.
+if (ui && fact('slots') !== 'hire,hire,hire,project') problems.push(`the team graph's empty places are not all there (${fact('slots')})`);
 const looked = out.find((x): x is { unreadAfterLooking: number } => typeof x === 'object' && x !== null && 'unreadAfterLooking' in x);
 if (looked?.unreadAfterLooking !== 0) problems.push(`an answer stayed unread with its chat open (${JSON.stringify(looked)})`);
 for (const name of plan.map((step) => step.shot).filter(Boolean)) if (!existsSync(join(shots, `${name}.png`))) problems.push(`no picture for ${name}`);

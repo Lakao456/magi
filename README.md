@@ -54,12 +54,12 @@ Google's Antigravity (`agy`) is listed in Settings so you can see whether it is 
 ```sh
 git clone https://github.com/Lakao456/magi.git
 cd magi
-npm install                       # Electron's package for the window, and the type checker
-npm run build:mac -- --install    # fetches Electron once (about 100 MB), builds Magi.app, puts it in ~/Applications
+npm install                       # Electron's package for the window, what the window is built from, and the type checker
+npm run build:mac -- --install    # fetches Electron once (about 100 MB), builds the window and Magi.app, puts it in ~/Applications
 ```
 
-Open **Magi** from Spotlight, Launchpad or the Finder. To try it without installing anything, `npm start` opens the
-same window straight from this folder. Without `--install` the app is only built into `dist/`, and the build prints
+Open **Magi** from Spotlight, Launchpad or the Finder. To try it without installing anything, `npm run ui:build` once
+(it builds the window's pages into `app/ui/dist`) and then `npm start` opens the same window straight from this folder. Without `--install` the app is only built into `dist/`, and the build prints
 the line that opens it.
 
 The first time:
@@ -198,6 +198,12 @@ What the window is built not to do:
 `npm run test:window` builds a made-up office in a temp folder, walks a hidden window through every screen with a
 stand-in for the claude program, checks the rules above that can be checked, and saves a picture of each screen
 (give it a folder name to keep them). No model call, and the real office is not touched.
+
+There are two windows for now. The one that opens is built from `app/ui` (React, Tailwind and shadcn/ui on Base UI).
+The first window (`app/renderer`, plain pages with no build step) is kept as a way back: **View > Use the Classic
+Window** switches between them, and `MAGI_WINDOW=classic` (or `ui`) decides for one run. Both are the same office seen
+through different pages, so switching never touches a running turn, and a copy of the source where the new window has
+not been built yet opens the first one. `MAGI_WINDOW=classic npm run test:window` walks the first window the same way.
 
 ## The company
 
@@ -407,7 +413,8 @@ app/login.cjs               start at login
 app/env.cjs                 finding Node and the vendor programs when started from the Finder
 app/files.cjs               reading and opening a file an employee has shown, without trusting its name twice
 app/preload.cjs             the three functions the page is given
-app/renderer/               the page: plain modules, no framework, no build step
+app/ui/                     the window's pages: React, Tailwind and shadcn/ui on Base UI, built into app/ui/dist
+app/renderer/               the first window, kept as a way back: plain modules, no framework, no build step
 app/test/shots.ts           the walk-through test with pictures
 app/test/drive.mjs          the window worked without a mouse (look, click, type), on a throw-away office
 engine/test/                stand-in tests; engine/test/live/ for the real programs

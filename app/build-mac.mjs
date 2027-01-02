@@ -44,6 +44,13 @@ const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'))
 const icon = path.join(ROOT, 'app', 'icon', 'icon.icns');
 if (!fs.existsSync(icon)) fail('The icon is missing. Run "npm run icon" once, then build again.');
 
+// The new window is built from its source (app/ui) into plain files, fresh for every build of the app.
+const uiBuilder = path.join(ROOT, 'node_modules', 'vite', 'bin', 'vite.js');
+if (!fs.existsSync(uiBuilder)) fail('The window\'s build tool is not here. Run "npm install" in this folder once, then build again.');
+try { execFileSync(process.execPath, [uiBuilder, 'build'], { stdio: ['ignore', 'pipe', 'inherit'], cwd: path.join(ROOT, 'app', 'ui') }); }
+catch { fail('The new window could not be built (see above). Try it alone with: npm run ui:build'); }
+if (!fs.existsSync(path.join(ROOT, 'app', 'ui', 'dist', 'index.html'))) fail('The new window was built but its pages are not in app/ui/dist.');
+
 // ------------------------------------------------------------------ the app, built in dist/
 
 const out = path.join(ROOT, 'dist', `${NAME}.app`);
@@ -86,7 +93,7 @@ fs.copyFileSync(icon, path.join(res, 'icon.icns'));
 const payload = path.join(res, 'app');
 const copy = (/** @type {string} */ rel) => fs.cpSync(path.join(ROOT, rel), path.join(payload, rel), { recursive: true, errorOnExist: true, verbatimSymlinks: true });
 fs.mkdirSync(payload);
-for (const rel of ['app/main.cjs', 'app/preload.cjs', 'app/files.cjs', 'app/env.cjs', 'app/login.cjs', 'app/renderer',
+for (const rel of ['app/main.cjs', 'app/preload.cjs', 'app/files.cjs', 'app/env.cjs', 'app/login.cjs', 'app/renderer', 'app/ui/dist',
   'app/icon/trayTemplate.png', 'app/icon/trayTemplate@2x.png', 'engine/src', 'engine/office-tool']) {
   fs.mkdirSync(path.dirname(path.join(payload, rel)), { recursive: true });
   copy(rel);

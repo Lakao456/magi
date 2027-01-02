@@ -19,8 +19,24 @@ const { findNode, officeEnv } = require('./env.cjs');
 const login = require('./login.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
-/** The window's pages. */
-const PAGES = path.join(__dirname, 'renderer');
+/**
+ * The window's pages. There are two windows for now: the new one (app/ui, built into app/ui/dist) and the first one
+ * (plain pages in renderer/), kept as a way back. Which one opens: MAGI_WINDOW if it is set ("ui" or "classic"), else
+ * what the owner last chose in the View menu, else the new one. A new window that has not been built falls back to
+ * the first. Both are the same office seen through different pages: changing windows never touches a running turn.
+ */
+const PAGES_CLASSIC = path.join(__dirname, 'renderer');
+const PAGES_UI = path.join(__dirname, 'ui', 'dist');
+const HAS_UI = fs.existsSync(path.join(PAGES_UI, 'index.html'));
+/** @type {'ui' | 'classic'} */
+let WINDOW = 'classic';
+let PAGES = PAGES_CLASSIC;
+/** @param {unknown} name */
+function pickWindow(name) {
+  WINDOW = name !== 'classic' && HAS_UI ? 'ui' : 'classic';
+  PAGES = WINDOW === 'ui' ? PAGES_UI : PAGES_CLASSIC;
+}
+pickWindow(process.env.MAGI_WINDOW || 'ui');
 /**
  * Goes up whenever the pages start to need something new from this program. The pages ask for it first: a window
  * opened again after an update, while the program from before the update is still running, says so instead of breaking.
@@ -79,7 +95,11 @@ const SIGN_IN = /** @type {Record<string, { name: string, run: string }>} */ ({
   antigravity: { name: 'Antigravity', run: 'agy login' },
 });
 
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml',
+  // What a built window may also carry. (A font file is served, but the content policy still has no rule that lets one load.)
+  '.png': 'image/png', '.webp': 'image/webp', '.json': 'application/json; charset=utf-8', '.woff2': 'font/woff2',
+};
 const MEDIA = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.avif': 'image/avif', '.bmp': 'image/bmp',
   '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm',
@@ -112,6 +132,8 @@ app.setName('Magi');
 // A test run keeps its own settings and does not get in the way of the real window.
 if (SHOTS) app.setPath('userData', fs.mkdtempSync(path.join(os.tmpdir(), 'magi-shots-')));
 else if (DRIVE) app.setPath('userData', path.resolve(DRIVE));
+// The owner's own choice of window, unless this run was told which one to open.
+if (!process.env.MAGI_WINDOW) pickWindow(readPrefs().window === 'classic' ? 'classic' : 'ui');
 protocol.registerSchemesAsPrivileged([{ scheme: 'office', privileges: { standard: true, secure: true, stream: true } }]);
 
 // ------------------------------------------------------------------ the office process
@@ -479,19 +501,27 @@ function showWindow() {
   win.focus();
 }
 
-const prefsFile = () => path.join(app.getPath('userData'), 'prefs.json');
+// A function, not a constant: it is asked for while this file is still being read (the choice of window, above).
+function prefsFile() { return path.join(app.getPath('userData'), 'prefs.json'); }
+/** What the app itself remembers between runs (not the office's data). @returns {Record<string, unknown>} */
+function readPrefs() {
+  try { const p = JSON.parse(fs.readFileSync(prefsFile(), 'utf8')); if (p && typeof p === 'object' && !Array.isArray(p)) return p; } catch { /* first time */ }
+  return {};
+}
+/** @param {Record<string, unknown>} patch */
+function writePrefs(patch) {
+  try { fs.writeFileSync(prefsFile(), JSON.stringify({ ...readPrefs(), ...patch })); return true; } catch { return false; }
+}
 
 /** Said once, the first time the window is closed: the office did not stop. @param {BrowserWindow} w */
 function tellOnce(w) {
-  /** @type {Record<string, unknown>} */
-  let prefs = {};
-  try { const p = JSON.parse(fs.readFileSync(prefsFile(), 'utf8')); if (p && typeof p === 'object' && !Array.isArray(p)) prefs = p; } catch { /* first time */ }
+  const prefs = readPrefs();
   if (prefs.toldBackground || DRIVE) return;
   dialog.showMessageBoxSync(w, {
     type: 'info', buttons: ['OK'], message: 'Magi keeps running',
     detail: 'The office stays open in the menu bar, so employees can finish what they are doing. Click its icon there to open this window again.\n\nTo stop the office, choose Quit Magi from that icon, or press Command-Q.',
   });
-  try { fs.writeFileSync(prefsFile(), JSON.stringify({ ...prefs, toldBackground: true })); } catch { /* it is said again next time */ }
+  writePrefs({ toldBackground: true });   // if that fails, it is said again next time
 }
 
 // ------------------------------------------------------------------ the menu bar icon, and starting with the Mac
@@ -566,6 +596,11 @@ function menu() {
       { type: 'separator' },
       { label: 'Show or Hide the Team Panel', accelerator: 'CmdOrCtrl+B', click: tell('toggle-left') },
       { label: 'Show or Hide the Side Panel', accelerator: 'Alt+CmdOrCtrl+B', click: tell('toggle-dock') },
+      // The first window, kept as a way back while the new one is young. Only the pages change: the office runs on.
+      ...(HAS_UI ? [/** @type {Electron.MenuItemConstructorOptions} */ ({ type: 'separator' }), /** @type {Electron.MenuItemConstructorOptions} */ ({
+        label: 'Use the Classic Window', type: 'checkbox', checked: WINDOW === 'classic',
+        click: (item) => { pickWindow(item.checked ? 'classic' : 'ui'); writePrefs({ window: WINDOW }); menu(); win?.loadURL(ORIGIN + '/index.html'); },
+      })] : []),
       { type: 'separator' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { type: 'separator' }, { role: 'togglefullscreen' },
       ...(app.isPackaged ? [] : [/** @type {Electron.MenuItemConstructorOptions} */ ({ type: 'separator' }), /** @type {Electron.MenuItemConstructorOptions} */ ({ role: 'reload' }), /** @type {Electron.MenuItemConstructorOptions} */ ({ role: 'toggleDevTools' })]),
     ] },
