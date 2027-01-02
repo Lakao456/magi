@@ -158,7 +158,7 @@ const plan = [
   { js: `({ hireUnder: document.querySelector('.pop .pop-title')?.textContent ?? '' })` },
   { js: `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); document.querySelector('.tree .section .add')?.click(); 0`, wait: 900, shot: '14e-new-project' },
   { js: `({ projectForm: document.querySelector('.pop .pop-title')?.textContent ?? '' })` },
-  { js: `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); __office.openTab('settings'); 0`, wait: 2500, shot: '14f-settings' },
+  { js: `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); __office.openTab('settings'); 0`, wait: 4000, shot: '14f-settings' },
   { js: `({ settingsRows: document.querySelectorAll('.page .set-row').length, popLeft: document.querySelectorAll('.pop').length })` },
   { js: `${open(lead.id)}`, wait: 600 },
   { js: `__office.call('stopAll').then(() => 0)`, wait: 900, shot: '15-stopped' },

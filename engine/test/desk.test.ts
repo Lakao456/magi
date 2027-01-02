@@ -49,7 +49,8 @@ test('a new project comes with its manager, who reports to the orchestrator and 
   const b = bench();
   const vault = join(b.home, 'vault');
   mkdirSync(vault);
-  const hq = b.office.createProject({ name: 'Company', folder: join(b.home, 'project'), extraFolders: [vault] });
+  mkdirSync(join(b.home, 'hq'));
+  const hq = b.office.createProject({ name: 'Company', folder: join(b.home, 'hq'), extraFolders: [vault] });
   const chief = b.office.addEmployee({ projectId: hq.id, name: 'chief', title: 'Orchestrator', vendor: 'claude', tier: 'orchestrator' });
   const host = new Host(b.office);
 
@@ -343,7 +344,7 @@ test('a chat is packed into one file and unpacked as a new employee who remember
   assert.equal(readFileSync(placed, 'utf8'), record, 'cut at the last whole line');
   // The history is there to read, and none of it is mail that could start a turn.
   const entries = b.office.chat(back.id);
-  assert.deepEqual(entries.map((en) => (en.type === 'mail' ? en.message.body : en.run.text)), ['Build the street.', 'The street is built.']);
+  assert.deepEqual(entries.map((en) => (en.type === 'mail' ? en.message.body : en.type === 'turn' ? en.run.text : en.approval.tool)), ['Build the street.', 'The street is built.']);
   assert.equal(b.office.store.queuedFor(back.id).length, 0);
   await b.office.idle();
   assert.equal(b.turns.dev, 1, 'unpacking starts nothing');

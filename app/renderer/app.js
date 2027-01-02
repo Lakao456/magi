@@ -9,7 +9,7 @@ import { hireForm, projectEditForm, projectForm } from './forms.js';
 import { graphView } from './graph.js';
 import { archiveView, inboxView } from './pages.js';
 import { settingsView } from './settings.js';
-import { PANEL, S, act, attempt, call, desk, everyone, listen, person, platform, recall, remember, toast } from './state.js';
+import { PANEL, S, act, attempt, call, desk, everyone, listen, person, platform, recall, remember, toast, recallDrafts } from './state.js';
 
 const PAGES = /** @type {Record<string, string>} */ ({ inbox: 'Inbox', graph: 'Team graph', archive: 'Archive', settings: 'Settings' });
 const mac = platform === 'darwin';
@@ -78,7 +78,7 @@ function read(id) {
   const chat = S.chats.get(id);
   if (!chat || S.active !== `chat:${id}` || !document.hasFocus()) return;
   const open = chat.approvals.length + chat.guards.length + chat.reviews.length + (chat.proposals?.length ?? 0);
-  if (chat.employee.waiting > open) call('markRead', id).then(refresh, () => {});
+  if ((chat.employee.unread ?? 0) > 0 || chat.employee.waiting > open) call('markRead', id).then(refresh, () => {});
 }
 
 async function loadPage() {
@@ -208,9 +208,9 @@ window.addEventListener('resize', () => { layout(); tabIntoView(); });
 
 /** @param {any[]} list */
 function worst(list) {
-  const order = ['blocked', 'resume', 'waiting', 'working'];
+  const order = ['blocked', 'resume', 'waiting', 'working', 'new'];
   const key = order.find((k) => list.some((e) => stateOf(e).key === k));
-  return key ? { key, word: key === 'blocked' ? 'Stopped' : key === 'resume' ? 'Needs a Resume' : key === 'waiting' ? 'Needs you' : 'Working' } : null;
+  return key ? { key, word: key === 'blocked' ? 'Stopped' : key === 'resume' ? 'Needs a Resume' : key === 'waiting' ? 'Needs you' : key === 'new' ? 'New' : 'Working' } : null;
 }
 
 /** Employees of one project, each with how deep it sits, and whether anyone works under it. @param {any[]} list */
@@ -265,7 +265,7 @@ function renderLeft() {
   // A chat that was cut off and waits for a Resume is waiting for you like anything else.
   const asks = t.waiting + (t.cut ?? 0);
   fill(nav,
-    pageRow('Inbox', 'inbox', asks ? `${asks} ${asks === 1 ? 'needs' : 'need'} you` : '', 'c-waiting'),
+    pageRow('Inbox', 'inbox', asks ? `${asks} ${asks === 1 ? 'needs' : 'need'} you` : t.unread ? `${t.unread} new` : '', asks ? 'c-waiting' : 'c-new'),
     pageRow('Team graph', 'graph'),
     pageRow('Archive', 'archive', t.archived ? String(t.archived) : '', 'muted'));
   /** @type {any[]} */
@@ -290,7 +290,10 @@ function renderLeft() {
             h('button', { class: 'row-main', type: 'button', onclick: () => fold(p.id), title: p.brief || p.name },
               h('span', { class: 'row-name' }, p.name), state && h('span', { class: `row-state c-${state.key}` }, state.word)),
             ibtn('more', `${p.name}: its brief and folder, rename it, or end it`, (ev) => projectEditForm(rowOf(ev), p), 'small add second'),
-            ibtn('plus', `Hire someone into ${p.name}`, (ev) => hireForm(rowOf(ev), { projectId: p.id, projectName: p.name }), 'small add')),
+            // A project with nobody to run it (made from the terminal, say) is given its manager first.
+            staff.some((/** @type {any} */ e) => e.tier === 'manager')
+              ? ibtn('plus', `Hire someone into ${p.name}`, (ev) => hireForm(rowOf(ev), { projectId: p.id, projectName: p.name }), 'small add')
+              : ibtn('plus', `Give ${p.name} a manager`, (ev) => hireForm(rowOf(ev), { projectId: p.id, projectName: p.name, asManager: true }), 'small add')),
           open && tree(staff).map(({ e, depth, kids }) => personRow(e, depth + 1, kids)),
         ];
       }),
@@ -348,7 +351,7 @@ function renderTabs() {
     lead && h('span', { class: 'left-gap' }),
     lead && ibtn('panel-left', 'Show the team panel (Cmd-B)', () => togglePanel('left')),
     h('div', { class: 'tab-strip' }, tabs), h('span', { class: 'grow' }),
-    s && (s.stopped ? btn('Resume all', () => attempt(() => call('resumeAll')), 'go small')
+    s && (s.stopped ? btn('Resume the office', () => attempt(() => call('resumeAll')), 'go small', { title: 'Lifts Stop all. Anyone you paused one by one stays paused until you resume them.' })
       : btn('Stop all', () => attempt(() => call('stopAll')), 'quiet small', { title: 'Cut every running turn now. Nothing new starts until you resume.' })),
     ibtn('panel-right', `${S.dock.open ? 'Hide' : 'Show'} the side panel (Opt-Cmd-B)`, () => togglePanel('dock')));
   // With more tabs than fit, the strip scrolls sideways and fades at the edge where more are. It stays where you
@@ -515,10 +518,11 @@ async function boot() {
  * These pages and the program behind them are updated together. A window opened again after an update, while the
  * program from before it is still running, would be asking for things that program has never heard of.
  */
-const PAGES_VERSION = 3;
+const PAGES_VERSION = 4;
 
 function start() {
   recall();
+  recallDrafts();
   render();
   desk('state').then((o) => { S.office = o; if (o.state === 'ready') boot(); else render(); }, () => {});
   setInterval(() => views.get(S.active)?.tick(), 1000);

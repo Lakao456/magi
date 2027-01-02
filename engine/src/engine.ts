@@ -6,7 +6,7 @@
 //
 // Nothing here talks to a model directly: that is the adapters' job.
 import { EventEmitter } from 'node:events';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, appendFileSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 import type { Server, Socket } from 'node:net';
@@ -53,6 +53,7 @@ export interface NewEmployee {
 export type OfficeEvent = { type: string; [key: string]: unknown };
 export type ChatEntry =
   | { type: 'mail'; at: number; direction: 'in' | 'out'; from: string; to: string; message: Message }
+  | { type: 'asked'; at: number; approval: Approval }
   | { type: 'turn'; at: number; run: Run; sentTo: string[] };
 
 interface Live { runId: string; vendor: Vendor; abort: AbortController; done: Promise<void>; reason: 'owner' | 'all' | 'archive' | null }
@@ -63,7 +64,9 @@ const REPLY_AS: Record<string, MessageKind> = { instruction: 'report', question:
 const REPLY_WORD: Record<string, string> = { report: 'a report', answer: 'an answer', verdict: 'a verdict' };
 const DUPLICATE_WINDOW_MS = 10 * 60_000;
 const NAME = /^[a-z][a-z0-9_-]{0,23}$/i;
-const RESERVED = new Set([USER, USER_NAME, OFFICE]);
+const RESERVED = new Set([USER, USER_NAME, OFFICE, 'you', 'me']);
+const VENDOR_NAME: Record<Vendor, string> = { claude: 'Claude', codex: 'Codex' };
+const turnsOf = (n: number) => `${n} turn${n === 1 ? '' : 's'}`;
 const pairOf = (a: string, b: string) => [a, b].sort().join('~');
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -268,7 +271,7 @@ export class Engine extends EventEmitter {
     const project = this.store.project(e.projectId);
     const still = (stored: string, what: string): string => {
       let now: string;
-      try { now = realpathSync.native(stored); } catch { throw new Error(`${what} is not there any more: ${stored}`); }
+      try { now = realpathSync.native(stored); } catch { throw new Error(`${what} is not there any more: ${stored}. Put it back where it was, then resume.`); }
       // Letter case apart (the disk's own spelling may differ from the one on record), the path must not have moved.
       if (now.toLowerCase() !== stored.toLowerCase()) throw new Error(`${what} now leads somewhere else: ${stored} is ${now}. Put it back as it was.`);
       return now;
@@ -396,7 +399,8 @@ export class Engine extends EventEmitter {
       const pid = Number(readFileSync(this.lockPath, 'utf8').trim());
       if (pid && pid !== process.pid && pidAlive(pid)) {
         this.store.close();
-        throw new Error(`The office is already running (process ${pid}). Use that one, or stop it first.`);
+        throw new Error(`The office is already running in another program (process ${pid}), and that one runs the turns. `
+          + 'Beside it you can still use "office send", "office status", "office chat" and the other commands. To run turns here, close that one first.');
       }
     }
     writeFileSync(this.lockPath, String(process.pid));
@@ -458,26 +462,52 @@ export class Engine extends EventEmitter {
   // ------------------------------------------------------------------ projects and employees
 
   createProject(p: NewProject): Project {
-    if (!p.name.trim()) throw new Error('A project needs a name.');
+    const name = typeof p.name === 'string' ? p.name.trim() : '';
+    if (!name) throw new Error('A project needs a name.');
+    if (typeof p.folder !== 'string' || !p.folder) throw new Error('A project needs a folder to work in.');
+    for (const [what, n] of [['A project\'s daily limit', p.dailyCallBudget ?? 0], ['A project\'s headcount', p.headcountCap ?? 0]] as const) {
+      if (!Number.isInteger(n) || n < 0) throw new Error(`${what} is a whole number, 0 for none.`);
+    }
     const folder = this.realFolder(p.folder, 'The project folder');
     this.checkFolder(folder, 'The project folder');
+    // One project, one folder: the shared notes live there, and two projects would write over each other's.
+    const there = this.store.projects().find((x) => x.folder === folder);
+    if (there) {
+      throw new Error(there.status === 'concluded'
+        ? `${there.name} worked in that folder before it concluded. Reopen it, or give this project a folder of its own: ${folder}`
+        : `${there.name} already works in that folder. Give this project a folder of its own: ${folder}`);
+    }
     // Shared folders are fenced off with permission rules, so they are stored as the real path and may not hold rule characters.
     const extraFolders = [...new Set((p.extraFolders ?? []).map((d) => this.realFolder(d, 'A shared folder', true)))];
     for (const d of extraFolders) this.checkFolder(d, 'A shared folder');
-    if (this.store.projects().some((x) => x.name.toLowerCase() === p.name.toLowerCase())) throw new Error(`There is already a project called ${p.name}.`);
+    if (this.store.projects().some((x) => x.name.toLowerCase() === name.toLowerCase())) throw new Error(`There is already a project called ${name}.`);
     const project: Project = {
-      id: newId('prj'), name: p.name.trim(), folder, extraFolders, brief: p.brief ?? '',
+      id: newId('prj'), name, folder, extraFolders, brief: p.brief ?? '',
       dailyCallBudget: p.dailyCallBudget ?? 0, headcountCap: p.headcountCap ?? 0, status: 'active', concludedAt: null, createdAt: this.now(),
     };
-    this.store.insert('projects', project);
+    // The notes are written before the project exists, so a folder nobody can write in leaves nothing behind.
     const notes = sharedNotesPath(project);
-    if (!existsSync(notes)) {
-      writeFileSync(notes, `# ${project.name}: shared notes\n\nEvery employee on this project reads this file first and keeps it current.\n`
-        + 'Put here what the next reader must know: decisions, where things are, what is done. Keep it short.\n'
-        + (project.brief ? `\n## Brief\n\n${project.brief}\n` : ''));
+    try {
+      accessSync(folder, constants.W_OK);
+      if (!existsSync(notes)) {
+        writeFileSync(notes, `# ${project.name}: shared notes\n\nEvery employee on this project reads this file first and keeps it current.\n`
+          + 'Put here what the next reader must know: decisions, where things are, what is done. Keep it short.\n'
+          + (project.brief ? `\n## Brief\n\n${project.brief}\n` : ''));
+      }
+    } catch {
+      throw new Error(`Nothing can be written in that folder, so nobody could work there. Pick one you may change: ${folder}`);
     }
+    this.store.insert('projects', project);
     this.emitEvent({ type: 'project', project });
     return project;
+  }
+
+  /** Take back a project that was made a moment ago and never had anyone in it. Its folder is left as it is. */
+  removeEmptyProject(id: string) {
+    if (!this.store.project(id)) return;
+    if (this.store.employees(id).length) throw new Error('A project that has had employees is concluded, not removed.');
+    this.store.removeProject(id);
+    this.emitEvent({ type: 'project', project: null });
   }
 
   /** A project's name and brief. Its folder never changes: conversations and fences are tied to it. */
@@ -535,7 +565,8 @@ export class Engine extends EventEmitter {
     const chief = everyone.find((x) => x.tier === 'orchestrator');
     if (chief) throw new Error(`The company already has an orchestrator: ${chief.name}.`);
     // Checked before anything is made, so a refused name does not leave an empty project behind.
-    if (!NAME.test(n.name) || RESERVED.has(n.name.toLowerCase())) throw new Error(`"${n.name}" cannot be used as a name: up to 24 letters, digits, - or _, starting with a letter.`);
+    if (RESERVED.has(String(n.name).toLowerCase())) throw new Error(`"${n.name}" cannot be used as a name: the office keeps that word for itself. Pick another.`);
+    if (!NAME.test(n.name)) throw new Error(`"${n.name}" cannot be used as a name: up to 24 letters, digits, - or _, starting with a letter.`);
     if (everyone.some((x) => x.name.toLowerCase() === n.name.toLowerCase())) throw new Error(`The name ${n.name} is taken. Give the orchestrator another.`);
     const all = this.store.projects();
     let seat = all.find((p) => p.status === 'active' && p.name.toLowerCase() === 'company' && this.store.employees(p.id).every((e) => e.status === 'archived'));
@@ -622,7 +653,9 @@ export class Engine extends EventEmitter {
 
   /** Names are addresses. A worker's must be free in its project; a manager's or the orchestrator's in the whole company, because people in other projects write to them. */
   private checkName(name: string, project: Project, tier: Tier, except?: string) {
-    if (!NAME.test(name) || RESERVED.has(name.toLowerCase())) throw new Error(`"${name}" cannot be used as a name: up to 24 letters, digits, - or _, starting with a letter.`);
+    if (typeof name !== 'string' || !name) throw new Error('An employee needs a name.');
+    if (RESERVED.has(name.toLowerCase())) throw new Error(`"${name}" cannot be used as a name: the office keeps that word for itself. Pick another.`);
+    if (!NAME.test(name)) throw new Error(`"${name}" cannot be used as a name: up to 24 letters, digits, - or _, starting with a letter.`);
     const lower = name.toLowerCase();
     const clash = this.store.active().find((x) => x.id !== except && x.name.toLowerCase() === lower && (x.projectId === project.id || tier !== 'worker' || x.tier !== 'worker'));
     if (clash) throw new Error(clash.projectId === project.id ? `${project.name} already has an employee called ${name}.` : `The name ${name} is taken by ${clash.title} in another project.`);
@@ -844,6 +877,17 @@ export class Engine extends EventEmitter {
     return this.store.project(project.id)!;
   }
 
+  /** Open a concluded project again. Its manager comes back with it when it had one; its workers are restored one by one. */
+  reopenProject(projectId: string): Project {
+    const project = this.need(this.store.project(projectId), 'project');
+    if (project.status !== 'concluded') return project;
+    const manager = this.store.archived().find((e) => e.projectId === project.id && e.tier === 'manager');
+    if (manager) this.restore(manager.id);
+    else this.store.update('projects', project.id, { status: 'active', concludedAt: null });
+    this.emitEvent({ type: 'project', project: this.store.project(project.id) });
+    return this.store.project(project.id)!;
+  }
+
   /** Bring someone back from the archive, with the conversation they had. Restoring a manager reopens its project. */
   restore(id: string): Employee {
     const e = this.need(this.store.employee(id), 'employee');
@@ -863,6 +907,7 @@ export class Engine extends EventEmitter {
     const managerId = old && old.status !== 'archived' ? old.id : e.managerId === null ? null : fallback?.id ?? null;
     this.setEmployee(id, { status: 'idle', statusNote: null, archivedAt: null, name, managerId, failStreak: 0 });
     const back = this.store.employee(id)!;
+    if (name !== e.name) this.tellIfInSession(id, `Office update: you are back in the office, and your name is now ${name}: someone else took ${e.name} while you were away.`);
     this.tellNeighbours(back, `Office update: ${back.name} (${back.title}) is back and reports to ${managerId ? this.nameOf(managerId) : USER_NAME}. You may message them.`);
     // Whoever worked under them when they left comes back under them, unless they were moved somewhere else since.
     let were: unknown = [];
@@ -955,6 +1000,25 @@ export class Engine extends EventEmitter {
     const m = this.addMessage({ fromId: USER, toId, kind: opts.kind ?? 'instruction', body, files, note: this.missing(files) });
     this.kick();
     return m;
+  }
+
+  /** Take back a message of the owner's that nobody has started reading. */
+  withdraw(messageId: string): Message {
+    const m = this.need(this.store.message(messageId), 'message');
+    if (m.fromId !== USER) throw new Error('Only a message of your own can be taken back.');
+    if (m.state === 'delivered') throw new Error('It is being read right now. Stop the turn instead.');
+    if (m.state !== 'queued') throw new Error('It has been read already, so it cannot be taken back.');
+    this.store.setMessage(m.id, { state: 'dropped', note: 'Taken back by you before it was read.' });
+    this.emitEvent({ type: 'message', message: this.store.message(m.id) });
+    return this.store.message(m.id)!;
+  }
+
+  /** The process that runs this office's turns, when it is another one that is alive now; otherwise null. */
+  runningElsewhere(): number | null {
+    try {
+      const pid = Number(readFileSync(this.lockPath, 'utf8').trim());
+      return pid && pid !== process.pid && pidAlive(pid) ? pid : null;
+    } catch { return null; }
   }
 
   private addMessage(m: Partial<Message> & Pick<Message, 'fromId' | 'toId' | 'kind' | 'body'>): Message {
@@ -1060,9 +1124,9 @@ export class Engine extends EventEmitter {
         for (const m of held) this.store.setMessage(m.id, { state: 'dropped', note: 'Not delivered: the owner stopped this task.' });
       }
     } else if (g.kind === 'budget') {
-      if (action === 'allow') this.store.addAllowance(`budget:${g.pairKey}`, 10);
+      if (action === 'allow') { this.store.addAllowance(`budget:${g.pairKey}`, 10); this.store.setMeta(`budget_wait:${g.pairKey}`, ''); }
       else if (g.employeeId) this.setEmployee(g.employeeId, { status: 'paused', statusNote: 'Paused by you at its daily limit.' });
-      else keepOpen = true;   // a project or vendor limit simply holds until tomorrow
+      else this.store.setMeta(`budget_wait:${g.pairKey}`, '1');   // a project or vendor limit holds until tomorrow, and is not asked about again today
     } else if (g.kind === 'failed_delivery') {
       const failed = this.store.rows<Message>("SELECT * FROM messages WHERE guard_id = ? AND state = 'failed' ORDER BY seq", g.id);
       for (const m of failed) {
@@ -1097,7 +1161,7 @@ export class Engine extends EventEmitter {
   pauseEmployee(id: string) {
     const e = this.need(this.store.employee(id), 'employee');
     if (this.remoteOf(id)) return;
-    if (this.live.has(id)) this.pauseAfter.add(id);
+    if (this.live.has(id)) { this.pauseAfter.add(id); this.setEmployee(id, { statusNote: 'Pauses when this turn ends.' }); }
     else if (e.status !== 'archived') this.setEmployee(id, { status: 'paused', statusNote: 'Paused by you.' });
   }
 
@@ -1364,7 +1428,12 @@ export class Engine extends EventEmitter {
     }
     const today = new Date(this.dayStart(now)).toISOString().slice(0, 10);
     for (const g of this.store.openGuards()) {
-      if (g.kind === 'budget' && g.pairKey && !g.pairKey.endsWith(today)) this.store.update('guards', g.id, { state: 'resolved', resolution: 'new day' });
+      if (g.kind !== 'budget' || !g.pairKey) continue;
+      // A limit that no longer holds (a new day, a higher limit, no limit) takes its question away with it.
+      const use = g.pairKey.endsWith(today) ? this.budgetUse(g.pairKey, now) : null;
+      if (use && use.cap && use.used >= use.cap + use.extra) continue;
+      this.store.update('guards', g.id, { state: 'resolved', resolution: g.pairKey.endsWith(today) ? 'lifted' : 'new day' });
+      this.emitEvent({ type: 'guard', guard: this.store.guard(g.id) });
     }
     const late = this.store.rows<Message>(
       "SELECT * FROM messages WHERE kind = 'question' AND state IN ('queued','held','failed') AND escalated_at IS NULL AND created_at < ? AND to_id != 'user' AND from_id != 'user'",
@@ -1381,25 +1450,43 @@ export class Engine extends EventEmitter {
 
   private dayStart(now: number) { const d = new Date(now); d.setHours(0, 0, 0, 0); return d.getTime(); }
 
-  private overBudget(e: Employee, now: number): boolean {
+  /** How much of one daily limit is used: the key is "employee:<id>:<day>", "project:<id>:<day>" or "vendor:<name>:<day>". */
+  private budgetUse(key: string, now: number): { cap: number; used: number; extra: number } | null {
+    const parts = key.split(':');
+    const kind = parts[0];
+    const id = parts.slice(1, -1).join(':');
     const since = this.dayStart(now);
-    const day = new Date(since).toISOString().slice(0, 10);
+    const extra = this.store.allowance(`budget:${key}`);
+    if (kind === 'employee') { const e = this.store.employee(id); return e ? { cap: e.dailyCallBudget, used: this.store.callsSince(since, { employeeId: id }), extra } : null; }
+    if (kind === 'project') { const p = this.store.project(id); return p ? { cap: p.dailyCallBudget, used: this.store.callsSince(since, { projectId: id }), extra } : null; }
+    if (kind === 'vendor' && (id === 'claude' || id === 'codex')) return { cap: this.config.vendorDailyCalls[id], used: this.store.callsSince(since, { vendor: id }), extra };
+    return null;
+  }
+
+  /** The daily limit this employee is held by right now, in words, or null when none holds it. Asks nobody anything. */
+  budgetHold(e: Employee, now = this.now()): { key: string; who: string; employeeId: string | null; cap: number; used: number; extra: number } | null {
+    const day = new Date(this.dayStart(now)).toISOString().slice(0, 10);
     const project = this.store.project(e.projectId);
-    const checks: Array<{ key: string; cap: number; used: () => number; who: string; employeeId: string | null }> = [
-      { key: `employee:${e.id}:${day}`, cap: e.dailyCallBudget, used: () => this.store.callsSince(since, { employeeId: e.id }), who: e.name, employeeId: e.id },
-      { key: `project:${e.projectId}:${day}`, cap: project?.dailyCallBudget ?? 0, used: () => this.store.callsSince(since, { projectId: e.projectId }), who: `the project ${project?.name}`, employeeId: null },
-      { key: `vendor:${e.vendor}:${day}`, cap: this.config.vendorDailyCalls[e.vendor], used: () => this.store.callsSince(since, { vendor: e.vendor }), who: `all ${e.vendor} employees together`, employeeId: null },
+    const checks: Array<{ key: string; who: string; employeeId: string | null }> = [
+      { key: `employee:${e.id}:${day}`, who: e.name, employeeId: e.id },
+      { key: `project:${e.projectId}:${day}`, who: `The project ${project?.name}`, employeeId: null },
+      { key: `vendor:${e.vendor}:${day}`, who: `All ${VENDOR_NAME[e.vendor]} employees together`, employeeId: null },
     ];
     for (const c of checks) {
-      if (!c.cap) continue;
-      const used = c.used();
-      if (used >= c.cap + this.store.allowance(`budget:${c.key}`)) {
-        this.ensureGuard({ kind: 'budget', threadId: null, pairKey: c.key, employeeId: c.employeeId,
-          detail: `${c.who} reached today's limit of ${c.cap} turns (${used} used). Waiting mail stays queued until tomorrow, or allow 10 more.` });
-        return true;
-      }
+      const use = this.budgetUse(c.key, now);
+      if (use && use.cap && use.used >= use.cap + use.extra) return { ...c, ...use };
     }
-    return false;
+    return null;
+  }
+
+  private overBudget(e: Employee, now: number): boolean {
+    const hold = this.budgetHold(e, now);
+    if (!hold) return false;
+    // "Until tomorrow" was the owner's answer already: the mail waits, and the question is not put again today.
+    if (this.store.meta(`budget_wait:${hold.key}`) === '1') return true;
+    this.ensureGuard({ kind: 'budget', threadId: null, pairKey: hold.key, employeeId: hold.employeeId,
+      detail: `${hold.who} used ${turnsOf(hold.used)} today; the limit is ${hold.cap}${hold.extra ? `, plus the ${hold.extra} more you allowed` : ''}. Waiting mail stays queued until tomorrow, or allow 10 more.` });
+    return true;
   }
 
   // ------------------------------------------------------------------ one turn
@@ -1561,6 +1648,12 @@ export class Engine extends EventEmitter {
       uncounted();
       rest({ status: 'blocked', statusNote: `The model "${e.model}" was refused. Choose another, then resume.` });
       this.ensureGuard({ kind: 'blocked', threadId: null, pairKey: null, employeeId: e.id, detail: `${e.name}: the model "${e.model}" was refused (${message.slice(0, 200)}). Change the model, then resume.` });
+    } else if (/ENOENT/.test(message) && /spawn/i.test(message)) {
+      // The program is not on this machine. Nothing was asked of anyone: the mail goes back, and its employees wait until it is there.
+      uncounted();
+      this.store.update('runs', runId, { errorKind: 'missing' });
+      this.setVendor(e.vendor, { state: 'missing', detail: `The ${e.vendor} program was not found on this Mac.`, checkedAt: now });
+      rest({ sessionId: session });
     } else if (result.sessionLost && e.sessionId) {
       uncounted();
       this.store.setMeta(`fresh:${e.id}`, '1');
@@ -1585,7 +1678,7 @@ export class Engine extends EventEmitter {
         this.retryAt.set(e.id, now + this.config.retryDelayMs);
       }
     }
-    this.emitEvent({ type: 'run.end', runId, employeeId: e.id, status, error: message, errorKind: err?.kind });
+    this.emitEvent({ type: 'run.end', runId, employeeId: e.id, status, error: message, errorKind: this.store.run_(runId)?.errorKind ?? err?.kind });
   }
 
   /** Turn a conversation's running totals into this turn's share, using the total kept with the turn before. */
@@ -1723,11 +1816,17 @@ export class Engine extends EventEmitter {
       const at = (m.fromId === employeeId && m.originRunId && ended.get(m.originRunId)) || m.createdAt;
       entries.push({ type: 'mail', at, direction: m.toId === employeeId ? 'in' : 'out', from: this.nameOf(m.fromId), to: this.nameOf(m.toId), message: m });
     }
+    // Each permission request that was answered, where it was answered: what was asked, and what the owner said.
+    const first = runs[0]?.startedAt ?? 0;
+    for (const a of this.store.rows<Approval>("SELECT * FROM approvals WHERE employee_id = ? AND state IN ('allowed','denied') AND created_at >= ? ORDER BY created_at", employeeId, first)) {
+      entries.push({ type: 'asked', at: a.decidedAt ?? a.createdAt, approval: a });
+    }
     for (const run of runs) {
       const sentTo = this.store.messagesFromRun(run.id).filter((m) => m.auto).map((m) => this.nameOf(m.toId));
       entries.push({ type: 'turn', at: run.endedAt ?? run.startedAt, run, sentTo });
     }
-    return entries.sort((a, b) => a.at - b.at || (a.type === 'mail' ? 0 : 1) - (b.type === 'mail' ? 0 : 1));
+    const order = { mail: 0, asked: 1, turn: 2 };
+    return entries.sort((a, b) => a.at - b.at || order[a.type] - order[b.type]);
   }
 
   /** The owner has read what this employee sent them. */

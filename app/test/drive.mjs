@@ -51,6 +51,7 @@ const USAGE = `Drive the Magi window without a mouse, on a throw-away office.
   drive <run> stop                quit the app. The run's folder stays until you delete it.
 
   A lone / between commands runs them in one go:  drive <run> click "Name" / type "Demo" / key Tab / look
+  (Right after type or key, a lone / is what gets typed:  drive <run> type / / look)
 
 The stand-in Claude answers "plain answer" to everything. Words in a message make it do more: SLOW_STEPS (a few
 seconds of visible steps), ASK_SHORT, ASK_LONG, ASK_HIDDEN (it asks permission for a command; only an employee set to
@@ -64,10 +65,13 @@ const alive = (/** @type {number} */ pid) => { try { process.kill(pid, 0); retur
 
 /** @param {string} run */
 const fileOf = (run) => path.join(run, 'run.json');
-/** @param {string} run @returns {{ app: string, real: boolean, sock: string, pid?: number, broker?: number }} */
+/** @param {string} run @returns {{ app: string, real: boolean, sock: string, fake?: Record<string, string>, pid?: number, broker?: number }} */
 function info(run) {
   try { return JSON.parse(fs.readFileSync(fileOf(run), 'utf8')); } catch { return fail(`${run} is not a run's folder. "drive start" makes one and prints it.`); }
 }
+
+/** The stand-in's own switches (FAKE_...), as this shell has them. @returns {Record<string, string>} */
+const faked = () => Object.fromEntries(Object.entries(process.env).filter(([k, v]) => k.startsWith('FAKE_') && typeof v === 'string').map(([k, v]) => [k, String(v)]));
 
 /** @param {string} app  a built app (…/Magi.app) or the program inside one */
 function programOf(app) {
@@ -83,13 +87,13 @@ function tail(file, n) {
   try { return fs.readFileSync(file, 'utf8').split('\n').slice(-n).join('\n').trim() || '(nothing)'; } catch { return '(nothing)'; }
 }
 
-/** Open the app of a run, through its go-between, and wait until the first screen is drawn. @param {string} run @param {{ app: string, real: boolean }} o */
+/** Open the app of a run, through its go-between, and wait until the first screen is drawn. @param {string} run @param {{ app: string, real: boolean, fake?: Record<string, string> }} o */
 async function open(run, o) {
   for (const d of ['home', 'profile', 'shots', 'work']) fs.mkdirSync(path.join(run, d), { recursive: true });
   // The socket file lives in a folder of its own that only this user can open, with a path short enough for a socket.
   const sock = path.join(fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'magi-s-')), 's');
   if (Buffer.byteLength(sock) > 100) fail(`This Mac's temp folder has too long a path for a socket file: ${sock}`);
-  fs.writeFileSync(fileOf(run), JSON.stringify({ app: o.app, real: o.real, sock }, null, 1));
+  fs.writeFileSync(fileOf(run), JSON.stringify({ app: o.app, real: o.real, fake: { ...o.fake, ...faked() }, sock }, null, 1));
   const log = fs.openSync(path.join(run, 'app.log'), 'a');
   const go = spawn(process.execPath, [SELF, '--broker', run], { detached: true, stdio: ['ignore', log, log] });
   go.unref();
@@ -134,7 +138,12 @@ async function broker(run) {
     const standIn = path.join(run, 'claude-stand-in');
     fs.writeFileSync(standIn, `#!/bin/sh\nexec "${process.execPath}" "${path.join(HERE, 'stand-in-claude.mjs')}" "$@"\n`, { mode: 0o755 });
     Object.assign(env, { MAGI_CLAUDE_BIN: standIn, MAGI_CODEX_BIN: path.join(run, 'no-codex-here'), MAGI_AGY_BIN: path.join(run, 'no-agy-here') });
+    // Nothing of the owner's own shows in a throw-away run: their skills, plugins and earlier chats live in these
+    // two folders, so the run gets empty ones of its own. (With --real the programs need the real ones to be signed in.)
+    for (const [k, d] of [['CLAUDE_CONFIG_DIR', 'claude-config'], ['CODEX_HOME', 'codex-home']]) { env[k] = path.join(run, d); fs.mkdirSync(env[k], { recursive: true }); }
   }
+  // What the stand-in was told at the start (FAKE_SLOW_MS ...) still holds after a restart from another shell.
+  Object.assign(env, o.fake ?? {});
   let program, args;
   if (o.app) { program = programOf(o.app); args = ['--remote-debugging-pipe']; }
   else {
@@ -443,9 +452,10 @@ async function act(run, c, cmd, a) {
   }
   if (cmd === 'size') {
     const [w, h] = a.map(Number);
-    if (![w, h].every((n) => Number.isFinite(n) && n >= 200 && n <= 6000)) fail('size takes a width and a height.');
+    if (![w, h].every(Number.isFinite)) fail('size takes a width and a height, in pixels: size 1280 800');
+    if (![w, h].every((n) => n >= 200 && n <= 6000)) fail('size takes a width and a height between 200 and 6000.');
     const now = await c.evaluate(`(async () => { window.resizeTo(${w}, ${h}); await new Promise((r) => setTimeout(r, 400)); return [outerWidth, outerHeight, innerWidth, innerHeight]; })()`);
-    console.log(`The window is now ${now[0]}x${now[1]} (the page inside: ${now[2]}x${now[3]}).${now[0] !== w || now[1] !== h ? ' The app did not take the size asked for: it has a smallest size.' : ''}`);
+    console.log(`The window is now ${now[0]}x${now[1]} (the page inside: ${now[2]}x${now[3]}).${now[0] > w || now[1] > h ? ' The app did not go that small: it has a smallest size.' : now[0] < w || now[1] < h ? ' The app did not go that large: the screen is smaller than that.' : ''}`);
     return;
   }
   if (cmd === 'wait') { await sleep(Math.min(Math.max(Number(a[0]) || 0, 0), 120_000)); return; }
@@ -470,13 +480,17 @@ if (argv[0] === '--broker') {
   const run = fs.existsSync(path.join(argv[0], 'run.json')) ? path.resolve(argv.shift() ?? '') : process.env.MAGI_RUN ? path.resolve(process.env.MAGI_RUN) : fail(`Say which run: its folder first, or MAGI_RUN. "drive start" opens one.\n\n${USAGE}`);
   /** @type {string[][]} */
   const steps = [[]];
-  for (const x of argv) { if (x === '/') steps.push([]); else steps[steps.length - 1].push(x); }
+  // A lone / ends a command, except right after "type" or "key", where it is the thing to type.
+  for (const x of argv) {
+    const now = steps[steps.length - 1];
+    if (x === '/' && !(now.length === 1 && (now[0] === 'type' || now[0] === 'key'))) steps.push([]); else now.push(x);
+  }
 
   for (const [i, [cmd, ...a]] of steps.entries()) {
     if (!cmd) continue;
     if (i > 0) await sleep(400);
     if (cmd === 'stop') { console.log((await quit(run)) ? 'The app has quit.' : 'The app was not running.'); continue; }
-    if (cmd === 'restart') { await quit(run); const was = info(run); await open(run, { app: was.app, real: was.real }); console.log('Quit and opened again, on the same office.'); continue; }
+    if (cmd === 'restart') { await quit(run); const was = info(run); await open(run, { app: was.app, real: was.real, fake: was.fake }); console.log('Quit and opened again, on the same office.'); continue; }
     if (cmd === 'log') { console.log(`--- the page\n${tail(path.join(run, 'profile', 'console.log'), 60)}\n\n--- the app\n${tail(path.join(run, 'app.log'), 40)}`); continue; }
     const c = await connect(run);
     try { await act(run, c, cmd, a); } finally { c.close(); }

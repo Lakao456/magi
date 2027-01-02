@@ -56,7 +56,11 @@ test('three tiers: one orchestrator, one manager per project, workers under them
   // A shared folder that cannot be fenced off is refused at the door.
   const odd = join(b.home, 'notes [old]');
   mkdirSync(odd);
-  assert.throws(() => b.office.createProject({ name: 'Odd', folder: b.folder, extraFolders: [odd] }), /cannot contain/);
+  const oddWork = join(b.home, 'odd-work');
+  mkdirSync(oddWork);
+  assert.throws(() => b.office.createProject({ name: 'Odd', folder: oddWork, extraFolders: [odd] }), /cannot contain/);
+  // One project, one folder: a second project is not put where another already works.
+  assert.throws(() => b.office.createProject({ name: 'Twin', folder: b.folder }), /already works in that folder/);
 });
 
 test('a request travels owner, orchestrator, manager, worker and the result comes back up', async () => {

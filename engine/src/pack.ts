@@ -95,7 +95,7 @@ function wholeLines(file: string, size: number): number {
 }
 
 /** Write one employee's chat to a file. The employee, and the conversation it came from, are left exactly as they are. */
-export async function packChat(office: Engine, employeeId: string, dest: string): Promise<{ file: string; bytes: number; turns: number; record: boolean }> {
+export async function packChat(office: Engine, employeeId: string, dest: string): Promise<{ file: string; bytes: number; turns: number; record: boolean; lost: boolean }> {
   const e = office.store.employee(employeeId);
   if (!e) throw new Error('No such employee.');
   if (e.status === 'working') throw new Error(`${e.name} is in the middle of a turn. Pack the chat when it ends.`);
@@ -105,7 +105,9 @@ export async function packChat(office: Engine, employeeId: string, dest: string)
 
   const sessionId = e.sessionId ?? (e.vendor === 'claude' ? e.forkFrom : null);
   const file = sessionId ? findRecord(e.vendor, sessionId) : null;
-  if (e.sessionId && !file) throw new Error(`${e.name}'s conversation record is not on this machine any more, so there is nothing to carry over.`);
+  // The program's own record of the conversation can be gone (cleaned up, or made on another machine). What was said
+  // here is still worth keeping, so the chat is packed without it, and whoever packs is told what is missing.
+  const lost = !!e.sessionId && !file;
   const bytes = file ? wholeLines(file, statSync(file).size) : 0;
 
   const runs = office.store.runsOf(e.id, 100_000).filter((r) => r.status !== 'running');
@@ -143,7 +145,7 @@ export async function packChat(office: Engine, employeeId: string, dest: string)
     rmSync(part, { force: true });
     throw err;
   }
-  return { file: dest, bytes: statSync(dest).size, turns: runs.length, record: !!file };
+  return { file: dest, bytes: statSync(dest).size, turns: runs.length, record: !!file, lost };
 }
 
 const text = (v: unknown, max: number) => (typeof v === 'string' ? v.slice(0, max) : '');
@@ -329,7 +331,9 @@ export async function unpackChat(office: Engine, file: string, as: { projectId: 
   try {
     const managerId = office.store.employees(project.id).find((x) => x.tier === 'manager')?.id ?? null;
     e = office.addEmployee({
-      projectId: project.id, name, title: seen.employee.title, description: seen.employee.description, vendor: seen.employee.vendor,
+      // It joins as a worker whatever it was before, and its title says so: two orchestrators would be one too many.
+      projectId: project.id, name, title: seen.employee.tier === 'orchestrator' || seen.employee.tier === 'manager' ? `Former ${seen.employee.title.charAt(0).toLowerCase()}${seen.employee.title.slice(1)}`.slice(0, 200) : seen.employee.title,
+      description: seen.employee.description, vendor: seen.employee.vendor,
       model: seen.employee.model || undefined, effort: seen.employee.effort, managerId, tier: 'worker', cwd: own,
       permission: UNPACKED_PERMISSION[seen.employee.vendor],
       forkFrom: seen.employee.vendor === 'claude' ? session : null,

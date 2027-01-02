@@ -90,7 +90,7 @@ built with `--login`, switch "Open when I log in" off in Settings first.
 make an alias to it.
 
 ```sh
-npm test                         # 73 tests with stand-in employees: no model calls, no cost
+npm test                         # 82 tests with stand-in employees: no model calls, no cost
 bin/office selftest              # one small real call to each program
 
 bin/office project add Demo /absolute/path/to/a/folder --share /absolute/path/to/shared/notes
@@ -110,6 +110,10 @@ throw-away Claude Code conversation, carries it over and checks everything in th
 
 `npm run drive -- start` opens the window on a throw-away office with a stand-in for Claude, and lets a test or an
 agent work it like a person: `look`, `shot`, `click`, `type`, `key`, `choose`. `npm run drive` lists the commands.
+Such a run sees nothing of yours: it gets empty Claude and Codex folders of its own, so no skill, plugin or earlier chat
+of yours shows in it. One thing to know when you use the terminal on a run's office (`MAGI_HOME=<run>/home bin/office
+...`): `office run` and `office talk` start the real programs unless `MAGI_CLAUDE_BIN`, `MAGI_CODEX_BIN` and
+`MAGI_AGY_BIN` point at stand-ins, the way the driver sets them for the window.
 
 ## The Mac app
 
@@ -163,10 +167,11 @@ One window on the whole company, on the same data folder as the terminal:
 Colour means one thing each: amber is waiting for you, red is something that has stopped for good. A turn that ran
 out of time or failed and was tried again stays grey.
 
-The window runs the turns while it is open, so `office talk` and `office run` in a terminal wait until it is closed
-(and the window says so if a terminal got there first). Every other command works beside it: `office status` reads,
-`office send` queues mail for the window to run, and a change such as `office hire`, `office conclude` or
-`office share` takes effect at once and shows in the window within a second or two.
+The window runs the turns while it is open, so `office talk` and `office run` in a terminal say that it does and stop,
+rather than run a second set of turns (and the window says so if a terminal got there first). Every other command
+works beside it: `office status` reads, `office send` hands mail to the window, which runs it at once, and a change
+such as `office hire`, `office conclude` or `office share` takes effect at once and shows in the window within a second
+or two.
 
 What the window is built not to do:
 
@@ -217,7 +222,11 @@ project shares is offered to each new project made in the window.
 - `office archive` is the archive page: everyone who left, with their last words, and the projects that concluded.
   `office chat <id>` reads an archived chat; `office restore <id>` brings the employee back with the conversation it had.
 - `office conclude <project>` (in the window: the project's "…", then End project) ends a project: its manager and
-  staff go to the archive, its folder stays as it is. Restoring the manager reopens it.
+  staff go to the archive, its folder stays as it is. `office reopen <project>` (in the window: Archive, then Reopen)
+  opens it again and brings its manager back; its workers are restored one by one.
+- A project has a folder to itself: a second project in a folder another one works in is refused, so that two teams
+  never write over each other's notes. A project made from a terminal starts with nobody; its first hire with
+  `--as manager` (in the window: "Give it a manager") runs it.
 - Restoring someone seats whoever worked under them back under them, unless you moved those people since.
 
 ## What a new employee starts with
@@ -369,8 +378,8 @@ you ──► mail ──► guards ──► queue ──► one turn per emplo
 | Round cap | Two employees going back and forth on one task (3 rounds) | The next message is held; you allow two more rounds or end it |
 | Chain limit | One task passed along too many times (8) | Held; you allow or end |
 | Burst | More than 12 messages between two employees in 10 minutes | Held |
-| Duplicate | The same message twice | Delivered once |
-| Daily limits | Turns per employee, per project, per vendor | Mail waits until tomorrow, or you allow 10 more |
+| Duplicate | An employee sends another the same message again within 10 minutes | Delivered once. What you send yourself is always delivered, even twice |
+| Daily limits | Turns per employee, per project, per vendor | You are asked once: the mail waits until tomorrow, or you allow 10 more. A turn that never started (the program is not installed) is not counted |
 | Failures | Two failed tries per message; three failed turns in a row | You are asked; the employee is paused |
 | Turn time | A turn longer than 3 hours, or silent for 30 minutes | Cut and tried again once; then you are asked |
 | Plan limit / signed out | The vendor says so | That vendor pauses; its mail waits; the other vendor keeps working |

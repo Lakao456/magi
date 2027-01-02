@@ -443,7 +443,7 @@ test('the chat shows mail and turns in order', async () => {
   b.hire('w', 'codex', lead);
   b.office.send(lead.id, 'Go.');
   await b.office.idle();
-  const chat = b.office.chat(lead.id).map((c) => (c.type === 'mail' ? `${c.from}>${c.to}:${c.message.body}` : `turn:${c.run.text}`));
+  const chat = b.office.chat(lead.id).map((c) => (c.type === 'mail' ? `${c.from}>${c.to}:${c.message.body}` : c.type === 'turn' ? `turn:${c.run.text}` : `asked:${c.approval.tool}`));
   assert.deepEqual(chat, ['owner>lead:Go.', 'lead>w:Write.', 'turn:Asked w.', 'w>lead:Written.', 'turn:All done.']);
   assert.equal(b.office.status().unreadForOwner.length, 2);
   b.office.markRead(lead.id);

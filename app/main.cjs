@@ -25,7 +25,7 @@ const PAGES = path.join(__dirname, 'renderer');
  * Goes up whenever the pages start to need something new from this program. The pages ask for it first: a window
  * opened again after an update, while the program from before the update is still running, says so instead of breaking.
  */
-const PAGES_VERSION = 3;
+const PAGES_VERSION = 4;
 const HOST = path.join(ROOT, 'engine', 'src', 'host.ts');
 const ORIGIN = 'office://app';
 const SHOTS = process.env.MAGI_SHOTS || '';
@@ -62,7 +62,15 @@ const PAGE_MAY = new Set(['status', 'chat', 'inbox', 'archivePage', 'steps', 'ma
   'rename', 'hire', 'newProject', 'proposal', 'settings', 'setSettings', 'connections', 'capabilities', 'remoteEnd',
   // A project's name and brief, its end, a worker's place in it, and the one orchestrator. What a project may read
   // beside its own folder is not among them: that is set from a terminal.
-  'programs', 'setProject', 'conclude', 'move', 'orchestrator']);
+  'programs', 'setProject', 'conclude', 'move', 'orchestrator',
+  // Opening a concluded project again, taking back a message nobody has read, and marking answers as read.
+  'reopen', 'withdraw', 'markAllRead']);
+
+/** Magi's own version. Run from its source folder, Electron would give its own number, so the package is asked. */
+function ownVersion() {
+  if (app.isPackaged) return app.getVersion();
+  try { return String(require(path.join(__dirname, '..', 'package.json')).version); } catch { return app.getVersion(); }
+}
 
 /** Signing in is done by each program itself, in a terminal. These are the only commands the app ever starts for it. */
 const SIGN_IN = /** @type {Record<string, { name: string, run: string }>} */ ({
@@ -250,7 +258,7 @@ const DESK = {
     try { fs.rmSync(r.filePath, { force: true }); } catch { /* the office says so if it is still there */ }
     const done = await ask('packTo', [String(id), r.filePath]);
     shell.showItemInFolder(done.file);
-    return { name: path.basename(done.file), bytes: done.bytes, turns: done.turns, record: done.record };
+    return { name: path.basename(done.file), bytes: done.bytes, turns: done.turns, record: done.record, lost: done.lost === true };
   },
   // A packed chat, picked by the owner, joins a project as a new employee. The owner sees what is in it first.
   unpackChat: async (projectId) => {
@@ -319,7 +327,7 @@ const DESK = {
     drawTray();
     return true;
   },
-  about: () => ({ pages: PAGES_VERSION, version: app.getVersion(), built: !!BUNDLE, source: BUILT?.source ?? '', commit: BUILT?.commit ?? '', home: office.home }),
+  about: () => ({ pages: PAGES_VERSION, version: ownVersion(), built: !!BUNDLE, source: BUILT?.source ?? '', commit: BUILT?.commit ?? '', home: office.home }),
   openHome: async () => {
     if (!office.home) throw new Error('The office is not running.');
     const trouble = await shell.openPath(office.home);

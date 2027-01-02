@@ -9,7 +9,7 @@ const section = (/** @type {string} */ label, /** @type {any} */ kids) => [h('di
 export function inboxView() {
   const body = h('div');
   const el = h('div', { class: 'page' }, h('div', { class: 'col' },
-    h('h1', { class: 'title' }, 'Inbox'), h('div', { class: 'page-sub' }, 'Everything that needs your answer, across every team.'), body));
+    h('h1', { class: 'title' }, 'Inbox'), h('div', { class: 'page-sub' }, 'Everything that needs your answer, across every team, and below it the answers you have not read yet.'), body));
   /** @type {Map<string, HTMLElement>} */
   const askEls = new Map();
   function update() {
@@ -35,9 +35,19 @@ export function inboxView() {
       box.guards.length > 0 && section('Held by the office', box.guards.map((/** @type {any} */ g) => guardCard(g, { open: true }))),
       box.reviews.length > 0 && section('Reviews', box.reviews.map((/** @type {any} */ r) => reviewCard(r, { open: true }))),
       proposals.length > 0 && section('Suggestions to hire', proposals.map((/** @type {any} */ p) => proposalCard(p, { open: true }))),
-      box.unread.length > 0 && section('New for you', box.unread.map((/** @type {any} */ m) => h('div', { class: 'person' },
-        h('div', { class: 'meta' }, h('button', { class: 'who', type: 'button', onclick: () => act.openChat(m.fromId) }, m.from), h('span', { class: 'label' }, m.kind), h('span', { class: 'when' }, when(m.createdAt))),
-        h('div', { class: 'card-text clamp' }, clip(m.body, 500))))));
+      // Answers to read are not decisions: one row per employee, newest words shown, and all of them cleared in one press.
+      box.unread.length > 0 && [
+        h('div', { class: 'group' }, 'New answers, nothing to decide', h('span', { class: 'grow' }),
+          btn('Mark all read', () => attempt(async () => { await call('markAllRead'); act.refresh(); }), 'quiet small')),
+        [...new Set(box.unread.map((/** @type {any} */ m) => m.fromId))].map((from) => {
+          const theirs = box.unread.filter((/** @type {any} */ m) => m.fromId === from);
+          const last = theirs[theirs.length - 1];
+          return h('div', { class: 'person' },
+            h('div', { class: 'meta' }, h('button', { class: 'who', type: 'button', onclick: () => act.openChat(last.fromId) }, last.from),
+              h('span', { class: 'label' }, theirs.length === 1 ? last.kind : `${theirs.length} new`), h('span', { class: 'when' }, when(last.createdAt))),
+            h('div', { class: 'card-text clamp' }, clip(last.body, 500)));
+        }),
+      ]);
   }
   return { el, update, tick: () => {}, focus: () => {} };
 }
@@ -60,10 +70,19 @@ export function archiveView() {
         e.lastWords && h('div', { class: 'card-text clamp' }, clip(e.lastWords, 700)),
         h('div', { class: 'actions' },
           btn('Read the chat', () => act.openChat(e.id), 'quiet'),
-          btn('Restore', () => attempt(async () => { const back = await call('restore', e.id); act.openChat(back); }), 'quiet'))))),
+          btn('Restore', () => attempt(async () => {
+            const back = await call('restore', e.id);
+            if (back.name !== back.was) toast(`Back as ${back.name}: someone else is called ${back.was} now.`);
+            act.refresh(); act.openChat(back.id);
+          }), 'quiet'))))),
       a.projects.length > 0 && section(`Concluded projects: ${a.projects.length}`, a.projects.map((/** @type {any} */ p) => h('div', { class: 'person' },
         h('div', { class: 'meta' }, h('strong', null, p.name), h('span', { class: 'when' }, p.concludedAt ? `concluded ${when(p.concludedAt)}` : '')),
-        p.brief && h('div', { class: 'card-text clamp' }, clip(p.brief, 400))))));
+        p.brief && h('div', { class: 'card-text clamp' }, clip(p.brief, 400)),
+        h('div', { class: 'actions' }, btn('Reopen', () => attempt(async () => {
+          await call('reopen', p.id);
+          toast(`${p.name} is open again. Its manager is back with it if it had one.`);
+          S.settings = null; act.refresh();
+        }), 'quiet', { title: 'Open the project again. Its manager comes back with it; workers are restored one by one.' }))))));
   }
   return { el, update, tick: () => {}, focus: () => {} };
 }

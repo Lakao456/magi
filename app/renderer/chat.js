@@ -3,7 +3,7 @@
 // and the box you write in. Rows are flat: a name, a time, the words. Only what needs your answer is a card.
 import { btn, clip, clock, count, effortName, fill, h, ibtn, icon, modelName, permissionName, permissionNote, pickWrap, rich, span, tokens, vendorName, when } from './dom.js';
 import { hireForm, menu, renameForm } from './forms.js';
-import { S, act, attempt, call, desk, person, toast } from './state.js';
+import { S, act, attempt, call, desk, keepDrafts, person, toast } from './state.js';
 
 /** A yes sooner than this after a request came up was not meant for it. The office checks the same thing. */
 const READ_MS = 2000;
@@ -104,7 +104,7 @@ const GUARD = /** @type {Record<string, [string, string, string]>} */ ({
   round_cap: ['Back and forth too many times', 'Two more rounds', 'Stop this task'],
   chain_limit: ['A long chain of hand-offs', 'Let it continue', 'Stop this task'],
   pair_rate: ['Two employees are writing to each other very fast', 'Let them through', 'Stop this task'],
-  budget: ['Daily limit reached', 'Ten more calls today', 'Pause until tomorrow'],
+  budget: ['Daily limit reached', 'Ten more turns today', 'Hold until tomorrow'],
   failed_delivery: ['A message could not be delivered', 'Try again', 'Drop it'],
   blocked: ['This chat has stopped', 'Resume', 'Leave paused'],
 });
@@ -112,7 +112,10 @@ const GUARD = /** @type {Record<string, [string, string, string]>} */ ({
 /** Something the office is holding until you decide. Red only when a chat has stopped for good. @param {any} g @param {{ open?: boolean }} [o] */
 export function guardCard(g, o = {}) {
   const words = GUARD[g.kind];
-  const go = (/** @type {string} */ action) => attempt(() => call('guard', g.id, action));
+  const go = (/** @type {string} */ action) => attempt(async () => {
+    await call('guard', g.id, action);
+    if (g.kind === 'budget' && action === 'stop') toast('Held until tomorrow. To let them go sooner, raise "Turns a day" in Settings.');
+  });
   const red = g.kind === 'blocked';
   return h('div', { class: 'card guard', data: { id: g.id } },
     h('div', { class: `card-tag ${red ? 'red' : ''}` }, red ? 'Stopped' : 'Needs your answer',
@@ -223,13 +226,25 @@ export function chatView(id) {
     input.style.height = `${Math.min(220, input.scrollHeight)}px`;
   };
 
-  input.addEventListener('input', () => { draft.text = input.value; grow(); });
+  input.addEventListener('input', () => { draft.text = input.value; grow(); keepDrafts(); });
   input.addEventListener('keydown', (/** @type {KeyboardEvent} */ e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
   });
   model.addEventListener('change', () => attempt(() => call('set', id, { model: model.value })));
   effort.addEventListener('change', () => attempt(() => call('set', id, { effort: effort.value })));
-  permission.addEventListener('change', () => attempt(() => call('set', id, { permission: permission.value })));
+  permission.addEventListener('change', () => {
+    const e = person(id);
+    const to = permission.value;
+    const set = () => attempt(async () => {
+      await call('set', id, { permission: to });
+      toast(`${e?.name ?? 'This employee'}: ${permissionName(to, e?.vendor).toLowerCase()}, from its next turn.`);
+    });
+    // Acting without asking is given on purpose: the first press only says what it means.
+    if (to === 'bypass' && e && e.permission !== 'bypass') {
+      permission.value = e.permission;
+      menu(permission, [{ label: `Let ${e.name} act without asking`, sub: 'From its next turn it changes files and runs commands without asking you first.', run: set }]);
+    } else set();
+  });
 
   async function send() {
     const text = input.value.trim();
@@ -239,6 +254,7 @@ export function chatView(id) {
     sendBtn.disabled = false;
     if (!ok) return;
     input.value = ''; draft.text = ''; draft.files = [];
+    keepDrafts();
     grow(); showFiles(); input.focus();
     first = true;   // jump to the new message when it arrives
   }
@@ -247,12 +263,13 @@ export function chatView(id) {
     const picked = await attempt(() => desk('pickFiles'));
     if (!Array.isArray(picked) || !picked.length) return;
     draft.files = [...new Set([...draft.files, ...picked])].slice(0, 20);
+    keepDrafts();
     showFiles();
   }
 
   function showFiles() {
     fill(filesRow, draft.files.map((f) => h('span', { title: f }, base(f),
-      h('button', { class: 'x', type: 'button', title: 'Remove', 'aria-label': `Remove ${base(f)}`, onclick: () => { draft.files = draft.files.filter((x) => x !== f); showFiles(); } }, icon('x', 12)))));
+      h('button', { class: 'x', type: 'button', title: 'Remove', 'aria-label': `Remove ${base(f)}`, onclick: () => { draft.files = draft.files.filter((x) => x !== f); keepDrafts(); showFiles(); } }, icon('x', 12)))));
   }
 
   /** The chat leaves the office for a while: a Terminal window opens with the program itself. @param {'remote' | 'terminal'} mode */
@@ -267,7 +284,7 @@ export function chatView(id) {
     name.textContent = e.name;
     const gone = e.status === 'archived';
     const runs = `${vendorName(e.vendor)} ${modelName(e.model)}${e.effort ? `, ${effortName(e.effort).toLowerCase()} effort` : ''}.`;
-    fill(sub, e.title ? `${e.title}. ` : '', `${runs} Reports to `,
+    fill(sub, e.title ? h('span', { title: e.title }, `${clip(e.title, 70)}. `) : '', `${runs} Reports to `,
       e.managerId ? h('button', { class: 'crumb linkish', type: 'button', onclick: () => act.openChat(e.managerId) }, e.manager) : 'you', '.',
       e.reports > 0 && ` Manages ${e.reports}.`, e.queued > 0 && ` ${e.queued} in the queue.`);
     const act1 = (/** @type {string} */ what) => () => attempt(() => call(what, id));
@@ -275,7 +292,8 @@ export function chatView(id) {
       btn('Rename', (ev) => renameForm(/** @type {Element} */ (ev.currentTarget), e), 'quiet'),
       btn('Pack chat', () => attempt(async () => {
         const r = await desk('packChat', id, e.name);
-        if (r) toast(`Packed as ${r.name}${r.record ? '' : ', without a conversation record'}.`);
+        if (r) toast(r.lost ? `Packed as ${r.name}: what was said only. The program’s own record of this conversation is not on this Mac any more.`
+          : `Packed as ${r.name}${r.record ? '' : ', without a conversation record'}.`);
       }), 'quiet', { title: 'Write this chat to one file, to keep or to move to another Mac.' }),
       !e.remote && btn('Remote', (ev) => menu(/** @type {Element} */ (ev.currentTarget), [
         e.vendor === 'claude' && { label: 'Open on Remote Control', sub: 'Carry on from your phone or claude.ai/code. A Terminal window opens here and stays open.', run: () => goOut('remote') },
@@ -289,9 +307,14 @@ export function chatView(id) {
       ]), 'quiet'),
     ]);
     fill(now,
-      gone ? btn('Restore', () => attempt(async () => { const back = await call('restore', id); act.openChat(back); }))
+      gone ? btn('Restore', () => attempt(async () => {
+        const back = await call('restore', id);
+        if (back.name !== back.was) toast(`Back as ${back.name}: someone else is called ${back.was} now. Rename them from the chat if you like.`);
+        act.refresh(); act.openChat(back.id);
+      }))
         : e.remote ? null
-          : e.status === 'working' ? [btn('Pause', act1('pause'), 'quiet'), btn('Stop', act1('stop'))]
+          // A pause asked for mid-turn takes hold when the turn ends: said at once, so the press is not a riddle.
+          : e.status === 'working' ? [/^Pauses when/.test(e.statusNote ?? '') ? btn('Pausing after this turn', () => {}, 'quiet', { disabled: true }) : btn('Pause', act1('pause'), 'quiet', { title: 'Let this turn finish, then take no more mail until you resume.' }), btn('Stop', act1('stop'), '', { title: 'Cut this turn now. Its mail goes back in the queue.' })]
             : e.status !== 'idle' ? btn('Resume', act1('resume'), 'go') : null);
     out.hidden = !e.remote;
     if (e.remote) {
@@ -339,6 +362,7 @@ export function chatView(id) {
     if (v?.state === 'limited') return 'waiting: the plan limit has been reached';
     if (v?.state === 'missing') return `waiting: ${vendorName(v.vendor)} is not installed on this Mac`;
     if (v?.state === 'broken') return 'waiting: the program behind this employee is not working';
+    if (e?.limit) return `waiting until tomorrow: ${e.limit}`;
     return 'waiting its turn';
   }
   /** What became of a message, when that is worth a word. @param {any} m @returns {{ text: string, bad: boolean }} */
@@ -361,9 +385,15 @@ export function chatView(id) {
     if (en.direction === 'in' && m.fromId === 'user') {
       // Your own words: the one block in the thread.
       const f = fate(m);
+      // Not read yet: it can still be taken back, and comes back into the box to change.
+      const back = m.state === 'queued' && btn('Take back', () => attempt(async () => {
+        await call('withdraw', m.id);
+        if (!input.value.trim()) { input.value = m.body; draft.text = m.body; keepDrafts(); grow(); input.focus(); }
+        act.loadChat(id);
+      }), 'quiet small', { title: 'Nobody has read it yet. Take it out of the queue; its words come back into the box.' });
       return h('div', { class: 'msg mine' },
-        h('div', { class: 'block text' }, rich(m.body)), fileList(m),
-        h('div', { class: `msg-note ${f.bad ? 'bad' : ''}` }, [clock(m.createdAt), m.kind !== 'instruction' && word, f.text].filter(Boolean).join(', ')));
+        h('div', { class: 'block text' }, words(m.id, m.body)), fileList(m),
+        h('div', { class: `msg-note ${f.bad ? 'bad' : ''}` }, [clock(m.createdAt), m.kind !== 'instruction' && word, f.text].filter(Boolean).join(', '), back));
     }
     if (en.direction === 'in') {
       const from = m.fromId === e.managerId ? 'manager' : chat.below.includes(m.fromId) ? 'from below' : 'peer';
@@ -379,6 +409,19 @@ export function chatView(id) {
       h('div', { class: 'text' }, rich(m.body)), fileList(m), stateNote(m));
   }
 
+  /** Messages the owner opened in full. @type {Set<string>} */
+  const unfolded = new Set();
+  /** A very long text is shown by its start, with the rest one press away. @param {string} key @param {string} text */
+  function words(key, text) {
+    if (text.length <= 8000 || unfolded.has(key)) return rich(text);
+    return [rich(`${text.slice(0, 3000)}…`), btn(`Show all of it (${count(text.length)} characters)`, () => { unfolded.add(key); redraw(); }, 'quiet small')];
+  }
+
+  /** A permission request that was answered: what was asked, and what you said. @param {any} en */
+  const asked = (en) => h('div', { class: 'sys', title: en.text },
+    `${en.state === 'allowed' ? 'You allowed' : 'You denied'} ${toolWord(en.tool)} at ${clock(en.at)}: ${clip(String(en.text).replace(/\s+/g, ' '), 160)}`,
+    en.state === 'denied' && en.note && h('div', null, `Your reason: ${en.note}`));
+
   /**
    * One turn: its answer if it gave one, then a single line that opens into the steps. A turn that was cut and tried
    * again is told in the same grey line. Amber when it waits for a Resume, red only when the chat has stopped.
@@ -390,17 +433,17 @@ export function chatView(id) {
     const u = r.usage;
     const ok = r.status === 'ok';
     const took = r.endedAt ? span(r.endedAt - r.startedAt) : '';
-    let words = took ? `Worked for ${took}` : 'Turn finished';
+    let said = took ? `Worked for ${took}` : 'Turn finished';
     let tone = '';
     if (!ok) {
       const what = r.status === 'stopped' ? 'Stopped' : r.status === 'interrupted' ? 'Cut off when the office closed' : r.status === 'timeout' ? 'Ran out of time' : 'Ended with a problem';
-      words = `${what}${took ? ` after ${took}` : ''}${en.after ? `, ${en.after}` : ''}`;
-      if (en.mood === 'resume') { tone = 'c-resume'; words += '. Needs a Resume'; }
-      if (en.mood === 'stopped') { tone = 'c-blocked'; if (r.error) words += `: ${clip(r.error, 200)}`; }
+      said = `${what}${took ? ` after ${took}` : ''}${en.after ? `, ${en.after}` : ''}`;
+      if (en.mood === 'resume') { tone = 'c-resume'; said += '. Needs a Resume'; }
+      if (en.mood === 'stopped') { tone = 'c-blocked'; if (r.error) said += `: ${clip(r.error, 200)}`; }
     }
     const open = logs.has(r.id);
     const log = logs.get(r.id);
-    const line = h('button', { class: `line ${open ? 'open' : ''} ${tone}`, type: 'button', title: open ? 'Hide the steps' : 'Show the steps', onclick: () => toggleLog(r.id) }, icon('right', 12), h('span', null, words));
+    const line = h('button', { class: `line ${open ? 'open' : ''} ${tone}`, type: 'button', title: open ? 'Hide the steps' : 'Show the steps', onclick: () => toggleLog(r.id) }, icon('right', 12), h('span', null, said));
     const rows = (log ?? []).filter((x) => x.kind === 'step');
     const nums = u ? `Read ${count(u.inputTokens + u.cacheWrite)}${u.cacheRead ? `, reused ${count(u.cacheRead)}` : ''}, wrote ${tokens(u.outputTokens)}.` : '';
     const steps = open && h('div', { class: 'steps' },
@@ -422,7 +465,7 @@ export function chatView(id) {
     return h('div', { class: 'msg' },
       h('div', { class: 'meta' }, h('strong', null, e.name), h('span', { class: 'when' }, clock(r.endedAt ?? r.startedAt)),
         en.sentTo.length > 0 && h('span', { class: 'label' }, `answer went to ${en.sentTo.join(', ')}`)),
-      h('div', { class: 'text' }, rich(r.text)),
+      h('div', { class: 'text' }, words(r.id, r.text)),
       items.length > 0 && h('div', { class: 'shown' }, 'Shown in the side panel:',
         items.map((it) => h('button', { class: 'linkish', type: 'button', onclick: () => showInDock(it.id) }, it.title))),
       line, steps, card);
@@ -457,12 +500,12 @@ export function chatView(id) {
     /** @type {Map<string, any[]>} */
     const byRun = new Map();
     for (const it of chat.items) if (it.runId) byRun.set(it.runId, [...(byRun.get(it.runId) ?? []), it]);
-    const lastTurn = [...chat.entries].reverse().find((/** @type {any} */ en) => en.type !== 'mail' && en.run.status !== 'running');
+    const lastTurn = [...chat.entries].reverse().find((/** @type {any} */ en) => en.type === 'turn' && en.run.status !== 'running');
     /** @type {any[]} */
     const list = [];
     let lastDay = '';
     for (const en of chat.entries) {
-      const row = en.type === 'mail' ? mail(en, chat, e) : turn(en, e, byRun.get(en.run.id) ?? [], chat, en === lastTurn);
+      const row = en.type === 'mail' ? mail(en, chat, e) : en.type === 'asked' ? asked(en) : turn(en, e, byRun.get(en.run.id) ?? [], chat, en === lastTurn);
       if (!row) continue;
       const d = new Date(en.at).toDateString();
       if (d !== lastDay) { list.push(h('div', { class: 'day' }, d === new Date().toDateString() ? 'Today' : new Date(en.at).toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' }))); lastDay = d; }
@@ -471,7 +514,7 @@ export function chatView(id) {
     if (!list.length) {
       list.push(h('div', { class: 'empty' }, e.notOpened
         ? `This chat was carried over from outside the office. ${e.name} picks up where that conversation left off as soon as you write.`
-        : `Nothing here yet. Write to ${e.name} below.`));
+        : e.status === 'archived' ? 'Nothing was said in this chat.' : `Nothing here yet. Write to ${e.name} below.`));
     }
     fill(msgs, list);
   }

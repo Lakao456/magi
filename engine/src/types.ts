@@ -15,7 +15,7 @@ export type MessageKind =
   | 'instruction' | 'report' | 'question' | 'answer' | 'note' | 'review_request' | 'verdict' | 'system';
 export type MessageState = 'queued' | 'delivered' | 'handled' | 'failed' | 'held' | 'dropped';
 export type RunStatus = 'running' | 'ok' | 'error' | 'stopped' | 'timeout' | 'interrupted';
-export type ErrorKind = 'auth' | 'limit' | 'model' | 'timeout' | 'stopped' | 'format' | 'other';
+export type ErrorKind = 'auth' | 'limit' | 'model' | 'timeout' | 'stopped' | 'format' | 'missing' | 'other';
 export type GuardKind =
   | 'round_cap' | 'chain_limit' | 'pair_rate' | 'budget' | 'failed_delivery' | 'duplicate'
   | 'missing_files' | 'blocked' | 'unanswered';

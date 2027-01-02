@@ -12,9 +12,10 @@ let closeOpen = null;
  * @param {Element | null} anchor @param {HTMLElement} panel @param {'beside' | 'below' | 'below-end'} [side]
  * @returns {() => void} puts it away again
  */
-export function float(anchor, panel, side = 'beside') {
+export function float(anchor, panel, side = 'beside', keep = () => false) {
   closeOpen?.();
   const veil = h('div', { class: 'veil' });
+  const before = /** @type {HTMLElement | null} */ (document.activeElement);
   const onKey = (/** @type {KeyboardEvent} */ e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
   // A panel that grows after it opens (a note arrives, a list fills) is kept inside the window.
   const fit = new ResizeObserver(() => place());
@@ -23,8 +24,11 @@ export function float(anchor, panel, side = 'beside') {
     veil.remove(); panel.remove();
     document.removeEventListener('keydown', onKey, true);
     if (closeOpen === close) closeOpen = null;
+    // Back to what was in use before, when it is still there.
+    if (before?.isConnected && document.activeElement === document.body) before.focus();
   };
-  veil.addEventListener('mousedown', close);
+  // A click beside a form that holds typed words does not throw them away: Cancel or Escape does.
+  veil.addEventListener('mousedown', () => { if (keep()) { panel.classList.remove('nudge'); void panel.offsetWidth; panel.classList.add('nudge'); } else close(); });
   document.addEventListener('keydown', onKey, true);
   document.body.append(veil, panel);
   const r = anchor?.isConnected ? anchor.getBoundingClientRect() : null;
@@ -87,7 +91,9 @@ function form(anchor, title, body, goLabel, send, aside = null) {
     const el = /** @type {HTMLElement} */ (e.target);
     if (e.key === 'Enter' && !e.isComposing && (e.metaKey || e.ctrlKey || el.tagName === 'INPUT')) { e.preventDefault(); submit(); }
   });
-  const close = float(anchor, panel);
+  let typed = false;
+  panel.addEventListener('input', (/** @type {Event} */ e) => { if (/** @type {HTMLElement} */ (e.target).matches('input.field, textarea.field')) typed = true; });
+  const close = float(anchor, panel, 'beside', () => typed);
   /** @type {HTMLElement | null} */ (panel.querySelector('input.field, textarea.field'))?.focus();
   return close;
 }
@@ -100,6 +106,10 @@ function form(anchor, title, body, goLabel, send, aside = null) {
  */
 function runsOn(st, vendorNow, caps) {
   const vendor = select(), model = select(), effort = select(), permission = select();
+  vendor.setAttribute('aria-label', 'Program'); vendor.title = 'The program it runs on';
+  model.setAttribute('aria-label', 'Model'); model.title = 'Which model answers';
+  effort.setAttribute('aria-label', 'Effort'); effort.title = 'How hard it thinks';
+  permission.setAttribute('aria-label', 'Permission');
   const note = h('div', { class: 'f-hint' });
   /** Whether each program is installed here; not known until the office has looked. @type {Record<string, boolean> | null} */
   let found = null;
@@ -131,7 +141,7 @@ function runsOn(st, vendorNow, caps) {
 
 /**
  * Hire someone: under the employee whose plus was clicked, into a project, or as an employee suggested from a chat.
- * @param {Element | null} anchor @param {{ under?: any, projectId?: string, projectName?: string, proposal?: any }} o
+ * @param {Element | null} anchor @param {{ under?: any, projectId?: string, projectName?: string, proposal?: any, asManager?: boolean }} o
  */
 export async function hireForm(anchor, o) {
   const st = await settings().catch((/** @type {Error} */ err) => { toast(err.message, 'bad'); return null; });
@@ -171,7 +181,15 @@ export async function hireForm(anchor, o) {
   let filled = { title: '', job: '' };
   template.addEventListener('change', () => {
     const t = st.templates.find((/** @type {any} */ x) => x.key === template.value);
-    if (!t) return;
+    if (!t) {
+      // Back to blank: what the ready-made job filled in goes, what you typed stays, and the choices are the usual ones.
+      if (title.value === filled.title) title.value = '';
+      if (job.value === filled.job) job.value = '';
+      filled = { title: '', job: '' };
+      on.lay();
+      vault.box.checked = false;
+      return;
+    }
     // A ready-made job fills in what is empty, and what the last ready-made job put there. What you typed stays.
     if (!title.value.trim() || title.value === filled.title) title.value = t.title;
     if (!job.value.trim() || job.value === filled.job) job.value = t.job;
@@ -179,10 +197,14 @@ export async function hireForm(anchor, o) {
     on.lay({ model: on.vendor.value === 'claude' ? t.model : null, permission: t.permission });
     vault.box.checked = t.vaultWrite;
   });
-  const heading = p ? `Hire ${p.name}` : o.under ? `New employee under ${o.under.name}` : `New employee in ${o.projectName ?? 'this project'}`;
+  const lead = !!o.asManager && !p && !o.under;
+  if (lead) title.placeholder = 'Project manager';
+  if (lead) job.placeholder = 'Empty: the usual job of a project manager';
+  const heading = p ? `Hire ${p.name}` : lead ? `A manager for ${o.projectName ?? 'this project'}` : o.under ? `New employee under ${o.under.name}` : `New employee in ${o.projectName ?? 'this project'}`;
   form(anchor, heading, [
     p && h('div', { class: 'pop-note' }, `Suggested by ${p.by}. Reports to ${p.reportsTo}.`),
-    !p && row('Start from', pickWrap(template)),
+    lead && h('div', { class: 'pop-note' }, 'This project has nobody to run it yet. Its manager takes your requests, hires and instructs the workers, and answers to you.'),
+    !p && !lead && row('Start from', pickWrap(template)),
     row('Name', name), row('Title', title), rowTop('Job', job),
     row('Works with', pickWrap(on.vendor), pickWrap(on.model), pickWrap(on.effort)),
     row('Permission', pickWrap(on.permission)),
@@ -194,7 +216,7 @@ export async function hireForm(anchor, o) {
   ], 'Hire', async () => {
     const spec = { name: named(name, 'the new employee'), title: title.value.trim(), job: job.value.trim(), vendor: on.vendor.value, model: on.model.value, effort: on.effort.value, permission: on.permission.value };
     const made = p ? await call('proposal', p.id, 'hire', { ...spec, brief: first.value, files: kept(), raise: raised() })
-      : await call('hire', { ...spec, under: o.under?.id, projectId: o.projectId, vaultWrite: shared.length > 0 && vault.box.checked, first: first.value });
+      : await call('hire', { ...spec, under: o.under?.id, projectId: o.projectId, asManager: lead, vaultWrite: shared.length > 0 && vault.box.checked, first: first.value });
     act.refresh();
     act.openChat(made.id);
   });
@@ -205,7 +227,7 @@ export async function projectForm(anchor) {
   const st = await settings().catch((/** @type {Error} */ err) => { toast(err.message, 'bad'); return null; });
   if (!st) return;
   const name = h('input', { class: 'field', maxLength: 60, placeholder: 'What the project is called' });
-  const folder = h('input', { class: 'field', maxLength: 2000, placeholder: 'Empty: a new folder in Magi’s data folder', spellcheck: false });
+  const folder = h('input', { class: 'field', maxLength: 2000, placeholder: 'Empty: a new folder in Magi’s data folder', spellcheck: false, title: 'A folder of its own, written in full: /Users/you/… or ~/…' });
   // A long path is read from its end: that is the part that tells folders apart.
   const toEnd = () => { folder.title = folder.value; folder.scrollLeft = folder.scrollWidth; };
   folder.addEventListener('blur', toEnd);
@@ -214,6 +236,8 @@ export async function projectForm(anchor) {
   const on = runsOn(st, 'claude');
   const hasVault = (st.vault ?? []).length > 0;
   const vault = check('Its employees may read the company’s shared notes (the vault)', true, (st.vault ?? []).join('\n'));
+  /** The folder the owner was told is missing, and may now say yes to making. */
+  let makeIt = '';
   const choose = btn('Choose…', async () => { const picked = await desk('pickFolder').catch(() => null); if (typeof picked === 'string') { folder.value = picked; toEnd(); } });
   form(anchor, 'New project', [
     row('Name', name), row('Folder', folder, choose), rowTop('Brief', brief), row('Manager', manager),
@@ -223,8 +247,16 @@ export async function projectForm(anchor) {
     hasVault && row('', vault.el),
     h('div', { class: 'pop-note foot' }, 'The project comes with a manager, who gets the choices above. Magi keeps one file of its own in the project folder: OFFICE.md, the notes everyone on the project reads first.'),
   ], 'Create project', async () => {
-    const made = await call('newProject', { name: named(name, 'the project'), folder: folder.value.trim() || undefined, brief: brief.value.trim(), manager: manager.value.trim() || undefined,
-      vendor: on.vendor.value, model: on.model.value, effort: on.effort.value, permission: on.permission.value, shareVault: hasVault && vault.box.checked });
+    const where = folder.value.trim();
+    const spec = { name: named(name, 'the project'), folder: where || undefined, brief: brief.value.trim(), manager: manager.value.trim() || undefined,
+      vendor: on.vendor.value, model: on.model.value, effort: on.effort.value, permission: on.permission.value, shareVault: hasVault && vault.box.checked };
+    let made;
+    try { made = await call('newProject', { ...spec, createFolder: !!where && where === makeIt }); }
+    catch (err) {
+      // The office makes a folder only when told to: the first press says it is not there, the second makes it.
+      if (err instanceof Error && /^That folder is not there yet/.test(err.message)) { makeIt = where; throw new Error(`${err.message}. Press Create project again to make it.`); }
+      throw err;
+    }
     S.settings = null;
     act.refresh();
     act.openChat(made.managerId);
@@ -241,7 +273,7 @@ export function projectEditForm(anchor, p) {
   const staff = p.employees.length;
   // Two presses on purpose: the first only says what ending a project does.
   const end = btn('End project…', (ev) => menu(/** @type {Element} */ (ev.currentTarget), [
-    { label: `End ${p.name}`, sub: `Its manager${staff > 1 ? ` and the ${staff - 1} under it move` : ' moves'} to the Archive with their chats, and running turns are cut. Files in its folder stay as they are. Restoring the manager from the Archive reopens it.`,
+    { label: `End ${p.name}`, sub: `${staff === 0 ? 'It moves' : staff === 1 ? 'Its manager moves' : `Its manager and the ${staff - 1} under it move`} to the Archive${staff ? ' with their chats' : ''}, and running turns are cut. Files in its folder stay as they are. It can be reopened from the Archive.`,
       run: () => attempt(async () => { await call('conclude', p.id); toast(`${p.name} has ended. It is in the Archive.`); S.settings = null; act.refresh(); }) },
   ]), 'quiet');
   form(anchor, p.name, [

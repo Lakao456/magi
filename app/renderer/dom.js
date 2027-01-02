@@ -157,6 +157,8 @@ export function stateOf(e) {
   if (e.status === 'interrupted') return { key: 'resume', label: 'Needs a Resume', word: 'Needs a Resume' };
   if (e.waiting > 0) return { key: 'waiting', label: 'Needs you', word: 'Needs you' };
   if (e.status === 'working') return { key: 'working', label: 'Working', word: 'Working' };
+  // An answer you have not read yet. Nothing to decide, so it is not amber.
+  if (e.unread > 0) return { key: 'new', label: 'New answer', word: 'New' };
   if (e.status === 'paused') return { key: 'paused', label: 'Paused', word: 'Paused' };
   if (e.notOpened) return { key: 'idle', label: 'Not opened yet', word: '' };
   return { key: 'idle', label: e.queued ? 'In the queue' : 'At rest', word: e.queued ? 'Queued' : '' };

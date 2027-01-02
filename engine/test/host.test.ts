@@ -77,8 +77,11 @@ test('the window is shown the company, a chat with its steps, what was shown, an
 
   const s = host.status();
   assert.equal(s.totals.working, 0);
-  assert.ok(s.totals.waiting >= 1, 'the writer\'s answer to the owner is unread');
-  assert.equal(s.projects[0].employees.find((e) => e.id === writer.id)!.waiting, 1);
+  // A new answer is not a decision: it is counted apart from what waits for a yes or no.
+  assert.ok(s.totals.unread >= 1, 'the writer\'s answer to the owner is unread');
+  assert.equal(s.totals.waiting, 0);
+  assert.equal(s.projects[0].employees.find((e) => e.id === writer.id)!.unread, 1);
+  assert.equal(s.projects[0].employees.find((e) => e.id === writer.id)!.waiting, 0);
   assert.equal(s.projects[0].employees.find((e) => e.id === lead.id)!.reports, 2);
 
   const chat = host.chat(writer.id);

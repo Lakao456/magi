@@ -84,6 +84,29 @@ export function recall() {
   } catch { /* start clean */ }
 }
 
+const DRAFTS = 'magi.drafts.v1';
+let draftTimer = 0;
+/** What is typed but not sent is kept through a quit, like the tabs are. Written a moment after the last key. */
+export function keepDrafts() {
+  clearTimeout(draftTimer);
+  draftTimer = window.setTimeout(() => {
+    try {
+      const out = /** @type {Record<string, { text: string, files: string[] }>} */ ({});
+      for (const [id, d] of S.drafts) if (d.text.trim() || d.files.length) out[id] = { text: d.text.slice(0, 200_000), files: d.files.slice(0, 20) };
+      localStorage.setItem(DRAFTS, JSON.stringify(out));
+    } catch { /* a draft too large to keep is still on screen */ }
+  }, 300);
+}
+export function recallDrafts() {
+  try {
+    const v = JSON.parse(localStorage.getItem(DRAFTS) ?? 'null');
+    if (!v || typeof v !== 'object') return;
+    for (const [id, d] of Object.entries(v).slice(0, 200)) {
+      if (d && typeof d.text === 'string') S.drafts.set(id, { text: d.text, files: Array.isArray(d.files) ? d.files.filter((/** @type {unknown} */ f) => typeof f === 'string') : [] });
+    }
+  } catch { /* start clean */ }
+}
+
 /** The models, levels and ready-made jobs the forms offer. Kept until something changes them. */
 export async function settings(fresh = false) {
   if (!S.settings || fresh) S.settings = await call('settings');

@@ -350,3 +350,12 @@ button.node:hover { background: var(--g4); transition-duration: 0ms; }
 .toast { background: var(--g4); border-radius: 6px; padding: 8px 14px; max-width: 640px; box-shadow: 0 8px 30px rgba(0, 0, 0, .5); user-select: text; pointer-events: auto; }
 .toast.bad { color: var(--red); }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+/* A new answer to read: brighter than the rest, never amber, because nothing waits on a decision. */
+.c-new { color: var(--g12); font-weight: 500; }
+.group .grow { flex: 1 1 auto; }
+/* A form that holds typed words stays when the page beside it is clicked, and says so with a small shake. */
+@keyframes nudge { 0%, 100% { transform: translateX(0); } 30% { transform: translateX(-4px); } 65% { transform: translateX(3px); } }
+.pop.nudge { animation: nudge .18s var(--ease); }
+@media (prefers-reduced-motion: reduce) { .pop.nudge { animation: none; } }
+.msg-note .btn { margin-left: 8px; }

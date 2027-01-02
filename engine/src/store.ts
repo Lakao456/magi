@@ -161,6 +161,7 @@ export class Store {
   // ---- projects and employees
   project(id: string) { return this.row<Project>('SELECT * FROM projects WHERE id = ?', id); }
   projects() { return this.rows<Project>('SELECT * FROM projects ORDER BY created_at'); }
+  removeProject(id: string) { this.run('DELETE FROM projects WHERE id = ?', id); }
   employee(id: string) { return this.row<Employee>('SELECT * FROM employees WHERE id = ?', id); }
   employees(projectId?: string) {
     return projectId
@@ -226,11 +227,13 @@ export class Store {
   }
   runsByStatus(status: string) { return this.rows<Run>('SELECT * FROM runs WHERE status = ? ORDER BY seq', status); }
   callsSince(since: number, by: { employeeId?: string; projectId?: string; vendor?: Vendor }) {
-    if (by.employeeId) return this.scalar('SELECT COUNT(*) FROM runs WHERE started_at >= ? AND employee_id = ?', since, by.employeeId);
-    if (by.vendor) return this.scalar('SELECT COUNT(*) FROM runs WHERE started_at >= ? AND vendor = ?', since, by.vendor);
+    // A turn that never began because the program is not on this machine asked nothing of anyone: it is not counted.
+    const real = "(error_kind IS NULL OR error_kind != 'missing')";
+    if (by.employeeId) return this.scalar(`SELECT COUNT(*) FROM runs WHERE started_at >= ? AND employee_id = ? AND ${real}`, since, by.employeeId);
+    if (by.vendor) return this.scalar(`SELECT COUNT(*) FROM runs WHERE started_at >= ? AND vendor = ? AND ${real}`, since, by.vendor);
     if (by.projectId) return this.scalar(`SELECT COUNT(*) FROM runs r JOIN employees e ON e.id = r.employee_id
-      WHERE r.started_at >= ? AND e.project_id = ?`, since, by.projectId);
-    return this.scalar('SELECT COUNT(*) FROM runs WHERE started_at >= ?', since);
+      WHERE r.started_at >= ? AND e.project_id = ? AND (r.error_kind IS NULL OR r.error_kind != 'missing')`, since, by.projectId);
+    return this.scalar(`SELECT COUNT(*) FROM runs WHERE started_at >= ? AND ${real}`, since);
   }
 
   // ---- guards

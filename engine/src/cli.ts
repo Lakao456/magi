@@ -34,7 +34,7 @@ const HELP = `Magi
 
 Talking
   office talk [<who>]                           live chat: runs turns, shows answers, asks for your yes or no
-  office send <who> "message" [--file <path>]...  queue a message (runs when talk or run is open)
+  office send <who> "message" [--file <path>]...  queue a message (it runs at once when the window, talk or run is open)
   office run [--watch]                          run turns until everything is quiet (or forever)
   office chat <who | archive id>                read one employee's whole chat
   office status                                 the company: teams, who is busy, what waits for you
@@ -49,6 +49,7 @@ Waiting for you
 
 The company
   office project add <name> <folder> [--share <folder>]... [--brief "..."] [--budget N]
+                                                the project only; give it a manager with "office hire <name> <who> --vendor claude --as manager"
   office share <project> <folder>               let a project read one more folder (a vault of notes); "unshare" takes it away
   office hire <project> <name> --vendor claude|codex [--tier orchestrator|manager|worker]
               [--as orchestrator|manager|lead|writer|builder|critic|researcher|keeper|runner] [--title "..."]
@@ -64,6 +65,7 @@ The company
   office archive                                the archive: everyone who left, and concluded projects
   office restore <archive id>                   bring someone back with the conversation they had
   office conclude <project>                     the project is over: its manager and staff move to the archive
+  office reopen <project>                       open a concluded project again; its manager comes back with it
 
 Carrying chats over from Claude Code
   office sessions [--days N] [--all]            conversations on this machine, newest first
@@ -105,6 +107,34 @@ const clip = (s: string, n = 160) => { const one = s.replace(/\s+/g, ' ').trim()
 const size = (b: number) => (b > 1e6 ? `${(b / 1e6).toFixed(0)} MB` : `${Math.max(1, Math.round(b / 1e3))} KB`);
 const TIERS: Tier[] = ['orchestrator', 'manager', 'worker'];
 const NOT_A_PERMISSION = `A permission is one of: ${PERMISSIONS.join(', ')}.`;
+const EFFORT_NAMES = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const many = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
+
+/** The options each command understands. One it does not know is a mistake worth naming, never something to skip. */
+const OPTIONS: Record<string, string[]> = {
+  project: ['share', 'brief', 'budget'],
+  hire: ['vendor', 'tier', 'as', 'title', 'job', 'focus', 'manager', 'model', 'effort', 'permission', 'profile', 'vault-write', 'budget', 'replaces', 'office-code'],
+  set: ['title', 'job', 'model', 'effort', 'permission', 'vault-write', 'budget', 'office-code', 'forget-allowed'],
+  send: ['file'], run: ['watch', 'minutes'], allow: ['always', 'read'], sessions: ['days', 'all'], import: ['title', 'manager', 'model'], unpack: ['keep-folder'],
+};
+/** A daily limit: a whole number, 0 for none. */
+function limit(v: string | undefined): number {
+  if (v === undefined) return 0;
+  if (!/^\d{1,7}$/.test(v)) throw new Error(`--budget is a whole number of turns a day, 0 for no limit. "${v}" is not one.`);
+  return Number(v);
+}
+function checkEffort(v: string | undefined) {
+  if (v !== undefined && v !== 'default' && !EFFORT_NAMES.includes(v)) throw new Error(`"${v}" is not an effort. It is one of: ${EFFORT_NAMES.join(', ')}.`);
+}
+function checkModel(vendor: Vendor, v: string | undefined) {
+  if (v === undefined) return;
+  const ok = vendor === 'claude' ? /^((fable|opus|sonnet|haiku|default|best|opusplan)|claude-[a-z0-9.-]+)(\[1m\])?$/i.test(v) : /^[a-z0-9][a-z0-9._:-]{1,60}$/i.test(v);
+  if (!ok) throw new Error(vendor === 'claude' ? `Claude has no model called "${v}". Use fable, opus, sonnet or haiku, or a full name that starts with claude-.` : `"${v}" is not a model name.`);
+}
+/** Codex cannot stop and ask before a command, so that level is not its to have. */
+function checkLevel(vendor: Vendor, p: Permission | undefined) {
+  if (vendor === 'codex' && p === 'edit_run') throw new Error('Codex cannot stop and ask before a command. Give it bypass, edit or read_only.');
+}
 
 /** "project/name", or a bare name when only one current employee has it. */
 function who(office: Engine, ref: string | undefined): Employee {
@@ -180,7 +210,7 @@ function printStatus(office: Engine) {
   const s = office.status();
   if (s.stopped) console.log('STOPPED. Nothing runs until "office resume".\n');
   for (const v of s.vendors) {
-    console.log(`${v.vendor.padEnd(7)} ${v.state.padEnd(10)} ${v.callsToday} turns today`
+    console.log(`${v.vendor.padEnd(7)} ${v.state.padEnd(10)} ${many(v.callsToday, 'turn')} today`
       + (v.planUse != null ? `, plan used ${Math.round(v.planUse * 100)}%` : '') + (v.state === 'limited' && v.until ? `, back at ${time(v.until)}` : '')
       + (v.detail && v.state !== 'ok' ? `  ${clip(v.detail, 100)}` : ''));
   }
@@ -219,6 +249,9 @@ function printChat(office: Engine, e: Employee) {
       const m = c.message;
       const state = m.state === 'held' ? ' [on hold]' : m.state === 'dropped' ? ' [dropped]' : m.state === 'failed' ? ' [failed]' : m.state === 'queued' ? ' [waiting]' : '';
       console.log(`\n${time(c.at)}  ${c.from} -> ${c.to}  (${m.kind})${state}\n${m.body.trim()}${m.files.length ? `\nFiles: ${m.files.join(', ')}` : ''}`);
+    } else if (c.type === 'asked') {
+      const a = c.approval;
+      console.log(`\n${time(c.at)}  ${e.name} asked to use ${a.tool}: ${a.state === 'allowed' ? 'you said yes' : 'you said no'}${a.note ? ` (${clip(a.note, 200)})` : ''}`);
     } else {
       const r = c.run;
       const u = r.usage;
@@ -243,13 +276,15 @@ function printArchive(office: Engine) {
   if (page.employees.length) console.log('\n  Read a chat: office chat <id>     Bring back: office restore <id>');
   if (page.projects.length) {
     console.log('\nConcluded projects');
-    for (const p of page.projects) console.log(`  ${p.name}  concluded ${day(p.concludedAt)}  (${p.folder})   reopen by restoring its manager`);
+    for (const p of page.projects) console.log(`  ${p.name}  concluded ${day(p.concludedAt)}  (${p.folder})   reopen: office reopen "${p.name}"`);
   }
 }
 
 function printGuards(office: Engine) {
   const s = office.status();
-  if (!s.guards.length && !s.reviewsForOwner.length && !s.approvals.length) console.log('Nothing is waiting for you.');
+  const cut = office.store.active().filter((e) => e.status === 'interrupted');
+  if (!s.guards.length && !s.reviewsForOwner.length && !s.approvals.length && !cut.length) console.log('Nothing is waiting for you.');
+  for (const e of cut) console.log(`${e.name} was cut off when the office last closed, and waits for a go.\n    office resume ${e.name}`);
   for (const a of s.approvals) { printApproval(office, a); console.log(`    office allow ${a.id}   |   office deny ${a.id} "why"`); }
   for (const g of s.guards) console.log(`[${g.id}] ${g.kind}: ${g.detail}\n    office allow ${g.id}   |   office end ${g.id}`);
   for (const r of s.reviewsForOwner) console.log(`[${r.id}] review: ${r.title} (from ${office.nameOf(r.requesterId)})${r.files.length ? `\n    ${r.files.join('\n    ')}` : ''}\n    office verdict ${r.id} approved|notes|rejected "comment"`);
@@ -268,8 +303,11 @@ function answer(office: Engine, id: string, action: 'allow' | 'deny' | 'end', op
     console.log(a.state === 'allowed' ? `Allowed [${id}]${opts.always ? `, and ${office.nameOf(a.employeeId)} may use ${a.tool} from now on without asking` : ''}.`
       : a.state === 'denied' ? `Refused [${id}].` : `Too late: [${id}] was ${a.state === 'expired' ? 'no longer waiting' : a.state}.`);
   } else {
+    const before = office.store.guard(id);
+    if (!before) throw new Error(`Nothing is waiting under the id ${id}. "office guards" lists what is.`);
     const g = office.resolveGuard(id, action === 'allow' ? 'allow' : 'stop');
-    console.log(g.state === 'resolved' ? `Done: ${action === 'allow' ? 'allowed to continue' : 'stopped there'}.` : 'Still open: part of it is still on hold.');
+    console.log(g.state !== 'resolved' ? 'Still open: part of it is still on hold.'
+      : action === 'allow' ? 'Done: allowed to continue.' : before.kind === 'budget' ? 'Done: its mail waits until tomorrow.' : 'Done: stopped there.');
   }
 }
 
@@ -410,6 +448,9 @@ async function main() {
   const { pos, flags, flag } = parse(rest);
   if (!cmd || cmd === 'help' || cmd === '--help') { console.log(HELP); return; }
 
+  for (const k of Object.keys(flags)) {
+    if (!(OPTIONS[cmd] ?? []).includes(k)) throw new Error(`"office ${cmd}" has no option --${k}. "office help" lists what it takes.`);
+  }
   const owner = cmd === 'run' || cmd === 'talk';
   const office = new Engine({ home: officeHome(), role: owner ? 'owner' : 'client', adapters: { claude: new ClaudeAdapter(), codex: new CodexAdapter() }, program: programFolders() });
 
@@ -422,8 +463,10 @@ async function main() {
       process.exitCode = Object.values(r).every((t) => t.ok) ? 0 : 1;
 
     } else if (cmd === 'project' && pos[0] === 'add') {
-      const p = office.createProject({ name: pos[1], folder: pos[2], extraFolders: flags.share ?? [], brief: flag('brief') ?? '', dailyCallBudget: Number(flag('budget') ?? 0) });
+      if (!pos[1] || !pos[2]) throw new Error('Say the name and the folder: office project add <name> <folder>');
+      const p = office.createProject({ name: pos[1], folder: resolve(pos[2]), extraFolders: (flags.share ?? []).map((d) => resolve(d)), brief: flag('brief') ?? '', dailyCallBudget: limit(flag('budget')) });
       console.log(`Project ${p.name} created. Work folder: ${p.folder}${p.extraFolders.length ? `; shared: ${p.extraFolders.join(', ')}` : ''}`);
+      console.log(`It has nobody yet. Give it a manager: office hire "${p.name}" <name> --vendor claude --as manager`);
 
     } else if (cmd === 'share' || cmd === 'unshare') {
       if (!pos[0] || !pos[1]) throw new Error(`Say which project and which folder: office ${cmd} <project> <folder>`);
@@ -431,13 +474,22 @@ async function main() {
       console.log(cmd === 'share' ? `${p.name} may now read ${p.extraFolders.at(-1)}. Employees with the vault right may also write there.`
         : `${p.name} no longer shares that folder.${p.extraFolders.length ? ` It still shares: ${p.extraFolders.join(', ')}` : ''}`);
 
-    } else if (cmd === 'conclude') {
+    } else if (cmd === 'conclude' || cmd === 'reopen') {
+      if (!pos[0]) throw new Error(`Say which project: office ${cmd} <project>`);
       const p = projectNamed(office, pos[0]);
-      const staff = office.store.employees(p.id).length;
-      office.concludeProject(p.id);
-      console.log(`${p.name} has concluded. ${staff} employee${staff === 1 ? '' : 's'} moved to the archive with their chats. Restoring its manager reopens it.`);
+      if (cmd === 'reopen') {
+        if (p.status !== 'concluded') throw new Error(`${p.name} is open already.`);
+        office.reopenProject(p.id);
+        const lead = office.store.employees(p.id).find((e) => e.tier === 'manager' && e.status !== 'archived');
+        console.log(`${p.name} is open again${lead ? `, and ${lead.name} is back to run it` : `. It has no manager: office hire "${p.name}" <name> --vendor claude --as manager`}. "office archive" lists who else can be brought back.`);
+      } else {
+        const staff = office.store.employees(p.id).filter((e) => e.status !== 'archived').length;
+        office.concludeProject(p.id);
+        console.log(`${p.name} has concluded. ${many(staff, 'employee')} moved to the archive with their chats. Open it again with: office reopen "${p.name}"`);
+      }
 
     } else if (cmd === 'hire') {
+      if (!pos[0] || !pos[1]) throw new Error('Say the project and the new name: office hire <project> <name> --vendor claude|codex');
       const project = projectNamed(office, pos[0]);
       const tier = (flag('tier') ?? (flag('as') === 'orchestrator' ? 'orchestrator' : flag('as') === 'manager' ? 'manager' : 'worker')) as Tier;
       if (!TIERS.includes(tier)) throw new Error('A tier is orchestrator, manager or worker.');
@@ -448,10 +500,15 @@ async function main() {
       // Nothing said: the template's own level if it has one (a critic only reads), else the office's default.
       const permission = (flag('permission') as Permission | undefined) ?? tpl?.permission;
       if (permission !== undefined && !PERMISSIONS.includes(permission)) throw new Error(NOT_A_PERMISSION);
+      checkLevel(vendor, flag('permission') as Permission | undefined);
+      checkModel(vendor, flag('model'));
+      checkEffort(flag('effort'));
+      if (flag('profile') !== undefined && flag('profile') !== 'lean' && flag('profile') !== 'full') throw new Error('Say --profile lean or --profile full.');
+      if (flag('vault-write') !== undefined && flag('vault-write') !== 'true' && flag('vault-write') !== 'on') throw new Error('--vault-write takes no value here: leave it out for no.');
       const common = {
         name: pos[1], vendor, description: [flag('job') ?? tpl?.description, flag('focus')].filter(Boolean).join(' ') || undefined, permission,
         model: flag('model') ?? (vendor === 'claude' ? tpl?.model : undefined), effort: flag('effort'),
-        profile: flag('profile') as Profile | undefined, vaultWrite: flag('vault-write') ? true : tpl?.vaultWrite, dailyCallBudget: Number(flag('budget') ?? 0),
+        profile: flag('profile') as Profile | undefined, vaultWrite: flag('vault-write') ? true : tpl?.vaultWrite, dailyCallBudget: limit(flag('budget')),
         officeCode: flag('office-code') === 'on',
       };
       let e: Employee;
@@ -473,16 +530,20 @@ async function main() {
       const patch: Parameters<Engine['updateEmployee']>[1] = {};
       if (flag('title')) patch.title = flag('title');
       if (flag('job')) patch.description = flag('job');
-      if (flag('model')) patch.model = flag('model');
-      if (flag('effort')) patch.effort = flag('effort') === 'default' ? '' : flag('effort');
-      if (flag('permission')) { if (!PERMISSIONS.includes(flag('permission') as Permission)) throw new Error(NOT_A_PERMISSION); patch.permission = flag('permission') as Permission; }
-      if (flag('vault-write')) patch.vaultWrite = flag('vault-write') !== 'off';
-      if (flag('budget')) patch.dailyCallBudget = Number(flag('budget'));
+      if (flag('model')) { checkModel(e.vendor, flag('model')); patch.model = flag('model'); }
+      if (flag('effort')) { checkEffort(flag('effort')); patch.effort = flag('effort') === 'default' ? '' : flag('effort'); }
+      if (flag('permission')) {
+        if (!PERMISSIONS.includes(flag('permission') as Permission)) throw new Error(NOT_A_PERMISSION);
+        checkLevel(e.vendor, flag('permission') as Permission);
+        patch.permission = flag('permission') as Permission;
+      }
+      if (flag('vault-write')) { if (!['on', 'off'].includes(flag('vault-write')!)) throw new Error('Say --vault-write on or --vault-write off.'); patch.vaultWrite = flag('vault-write') === 'on'; }
+      if (flag('budget')) patch.dailyCallBudget = limit(flag('budget'));
       if (flag('forget-allowed')) patch.allow = [];
       if (flag('office-code')) { if (!['on', 'off'].includes(flag('office-code')!)) throw new Error('Say --office-code on or --office-code off.'); patch.officeCode = flag('office-code') === 'on'; }
       if (!Object.keys(patch).length) throw new Error('Nothing to change. See "office help".');
       const now = office.updateEmployee(e.id, patch);
-      console.log(`${now.name}: ${now.title} (${now.vendor} ${now.model}${now.effort ? `/${now.effort}` : ''}; ${now.permission}${now.vaultWrite ? '; may edit shared folders' : ''}${now.officeCode ? "; MAY CHANGE THE OFFICE'S OWN PROGRAM" : ''}). `
+      console.log(`${now.name}: ${now.title} (${now.vendor} ${now.model}${now.effort ? `/${now.effort}` : ''}; ${now.permission}${now.vaultWrite && now.permission !== 'read_only' ? '; may edit shared folders' : ''}${now.officeCode ? "; MAY CHANGE THE OFFICE'S OWN PROGRAM" : ''}). `
         + 'A model or job change applies from the next turn; the job text only reaches a conversation that has not started yet.');
 
     } else if (cmd === 'rename') {
@@ -497,7 +558,8 @@ async function main() {
       const stamp = new Date().toISOString().slice(0, 10);
       const dest = pos[1] ? (isAbsolute(pos[1]) ? pos[1] : resolve(pos[1])) : join(process.cwd(), `${e.name} ${stamp}${PACK_EXT}`);
       const r = await packChat(office, e.id, dest);
-      console.log(`${e.name}'s chat is packed: ${r.file} (${size(r.bytes)}, ${r.turns} turn${r.turns === 1 ? '' : 's'}${r.record ? '' : '; no conversation to carry yet'}).`);
+      console.log(`${e.name}'s chat is packed: ${r.file} (${size(r.bytes)}, ${r.turns} turn${r.turns === 1 ? '' : 's'}${r.lost ? '; what was said only' : r.record ? '' : '; no conversation to carry yet'}).`);
+      if (r.lost) console.log(`The program's own record of this conversation is not on this machine any more, so the file holds what was said, not what ${e.name} remembers.`);
       console.log('It holds the whole conversation. Keep it as you would keep the chat itself. Nothing here was changed.');
 
     } else if (cmd === 'unpack') {
@@ -525,6 +587,7 @@ async function main() {
 
     } else if (cmd === 'move') {
       const e = who(office, pos[0]);
+      if (!pos[1]) throw new Error('Say who they report to: office move <who> <manager|owner>');
       const boss = pos[1] === 'owner' ? null : office.find(office.store.project(e.projectId)!.name, pos[1]).id;
       office.reparent(e.id, boss);
       console.log(`${e.name} now reports to ${boss ? office.nameOf(boss) : 'you'}.`);
@@ -538,7 +601,11 @@ async function main() {
       console.log(`${e.name} has left; the chat is in the archive as ${e.id}. Their reports moved up one level. "office restore ${e.id}" brings them back.`);
 
     } else if (cmd === 'restore') {
-      const e = office.restore(pos[0] ?? '');
+      if (!pos[0]) throw new Error('Say who: office restore <archive id>. "office archive" lists them.');
+      const was = office.store.employee(pos[0])?.name;
+      if (!was) throw new Error(`Nobody in the archive has the id ${pos[0]}. "office archive" lists them.`);
+      const e = office.restore(pos[0]);
+      if (e.name !== was) console.log(`The name ${was} was taken meanwhile, so they are ${e.name} now. "office rename ${e.name} <new name>" changes it.`);
       console.log(`${e.name} is back in ${office.store.project(e.projectId)?.name}, reporting to ${e.managerId ? office.nameOf(e.managerId) : 'you'}, with the conversation they had.`);
 
     } else if (cmd === 'sessions') {
@@ -570,7 +637,8 @@ async function main() {
       const e = who(office, pos[0]);
       if (!pos[1]) throw new Error('What should the message say?');
       const m = office.send(e.id, pos[1], { files: flags.file ?? [] });
-      console.log(`Queued for ${e.name}${m.note ? ` (${m.note})` : ''}. It runs when "office talk" or "office run" is open.`);
+      console.log(office.runningElsewhere() ? `Sent to ${e.name}${m.note ? ` (${m.note})` : ''}. The open office is running it now.`
+        : `Queued for ${e.name}${m.note ? ` (${m.note})` : ''}. It runs when the window, "office talk" or "office run" is open.`);
 
     } else if (cmd === 'talk') {
       await talk(office, pos[0] ? who(office, pos[0]) : null);
@@ -599,11 +667,13 @@ async function main() {
       console.log(`  (end of [${a.id}]; ${a.state === 'open' ? `waiting: office allow ${a.id} --read   |   office deny ${a.id} "why"` : a.state})`);
 
     } else if (cmd === 'allow' || cmd === 'end' || cmd === 'deny') {
-      answer(office, pos[0] ?? '', cmd, { always: !!flag('always'), read: !!flag('read'), note: cmd === 'deny' ? pos[1] : undefined });
+      if (!pos[0]) throw new Error(`Say which: office ${cmd} <id>. "office guards" lists what is waiting, with each id.`);
+      answer(office, pos[0], cmd, { always: !!flag('always'), read: !!flag('read'), note: cmd === 'deny' ? pos[1] : undefined });
 
     } else if (cmd === 'verdict') {
       const state = pos[1] === 'approved' ? 'approved' : pos[1] === 'rejected' ? 'rejected' : pos[1] === 'notes' ? 'approved_with_notes' : null;
       if (!state) throw new Error('Say approved, notes or rejected.');
+      if (!pos[0] || !office.store.review(pos[0])) throw new Error(pos[0] ? `There is no review ${pos[0]}. "office guards" lists what is waiting.` : 'Say which review: office verdict <review> approved|notes|rejected');
       const r = office.verdict(pos[0], state, pos[2] ?? '');
       console.log(`Verdict sent to ${office.nameOf(r.requesterId)}.`);
 
@@ -616,7 +686,7 @@ async function main() {
       else { office.resumeAll(); console.log('The office may run again.'); }
 
     } else {
-      console.log(HELP);
+      console.error(cmd === 'project' ? 'Say what to do with a project: office project add <name> <folder>' : `There is no command "${cmd}". "office help" lists them all.`);
       process.exitCode = 2;
     }
   } finally {

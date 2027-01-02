@@ -5,9 +5,9 @@
 // The app's main process starts this file with the system's Node and the two talk over the channel they were started
 // with. No port is opened, so nothing else on the machine can reach the office through here. Every call is checked
 // again on this side, and every piece of text that leaves for the screen goes through the same filter the terminal uses.
-import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { extname, isAbsolute, join } from 'node:path';
+import { dirname, extname, isAbsolute, join } from 'node:path';
 import type { StreamEvent } from './adapters/adapter.ts';
 import { ALWAYS_ASK, ClaudeAdapter, TOOL_NAME } from './adapters/claude.ts';
 import { CodexAdapter } from './adapters/codex.ts';
@@ -90,11 +90,14 @@ const whole_words = (slug: string, max: number) => {
 };
 const obj = (v: unknown) => (typeof v === 'object' && v !== null && !Array.isArray(v) ? v : {}) as Record<string, unknown>;
 const whole = (v: unknown, what: string, min: number, max: number): number => {
-  const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() ? Number(v) : NaN;
+  const n = typeof v === 'number' ? v : typeof v === 'string' && /^\d{1,9}$/.test(v.trim()) ? Number(v.trim()) : NaN;
   if (!Number.isInteger(n) || n < min || n > max) throw new Error(`${what} must be a whole number from ${min} to ${max}.`);
   return n;
 };
 const hhmm = (t: number) => new Date(t).toTimeString().slice(0, 5);
+const RANGES = {
+  maxConcurrent: [1, 8], vendorDailyCalls: [0, 100_000], turnMinutes: [5, 1440], quietMinutes: [0, 720], vaultRoundDays: [0, 365],
+} as const satisfies Record<string, readonly [number, number]>;
 
 export class Host {
   readonly office: Engine;
@@ -136,7 +139,10 @@ export class Host {
       set: (e, patch) => this.set(id(e), patch),
       rename: (e, name) => this.office.renameEmployee(id(e), str(name, 'name', 40)).name,
       archive: (e) => { this.office.archive(id(e)); return true; },
-      restore: (e) => this.office.restore(id(e)).id,
+      restore: (e) => { const was = this.office.store.employee(id(e))?.name ?? ''; const back = this.office.restore(id(e)); return { id: back.id, name: back.name, was }; },
+      reopen: (p) => { const x = this.office.reopenProject(id(p)); return { id: x.id, name: x.name }; },
+      withdraw: (m) => { this.office.withdraw(id(m)); return true; },
+      markAllRead: () => { for (const from of new Set(this.waiting().unread.map((m) => m.fromId))) this.office.markRead(from); return true; },
       selfTest: () => this.office.selfTest(),
       settings: () => this.settings(),
       setSettings: (patch) => this.setSettings(patch),
@@ -252,7 +258,13 @@ export class Host {
     const last = store.runsOf(e.id, 1)[0] as Run | undefined;
     const out = this.office.remoteOf(e.id);
     const shared = store.project(e.projectId)?.extraFolders.length ?? 0;
+    const queued = store.queuedFor(e.id).filter((m) => !m.passive).length;
+    const hold = queued > 0 && e.status === 'idle' ? this.office.budgetHold(e, this.now()) : null;
     return {
+      /** Today's limit holds its mail back: said in the chat, so a message that waits is not a riddle. */
+      limit: hold ? `${hold.who} reached today's limit of ${hold.cap + hold.extra} turns` : null,
+      /** Answers it sent the owner that have not been read yet. Not a decision: drawn apart from what needs one. */
+      unread: w.unread.filter((m) => m.fromId === e.id).length,
       /** Its chat is open in a terminal (and, for 'remote', on Remote Control): the office sends it nothing meanwhile. */
       remote: out ? { mode: out.mode, since: out.startedAt, ending: out.askedEnd !== null } : null,
       id: e.id, projectId: e.projectId, name: e.name, title: e.title, description: e.description, vendor: e.vendor, model: e.model,
@@ -261,13 +273,12 @@ export class Host {
       vaultWrite: e.vaultWrite && shared > 0 && e.permission !== 'read_only', archivedAt: e.archivedAt, sessionTurns: e.sessionTurns,
       /** A chat carried over from outside that has not had a turn here yet. */
       notOpened: !!e.forkFrom && !e.sessionId && e.status === 'idle',
-      queued: store.queuedFor(e.id).filter((m) => !m.passive).length,
+      queued,
       callsToday: store.callsSince(since, { employeeId: e.id }),
       contextTokens: last?.usage?.contextTokens ?? null, lastRunAt: last?.startedAt ?? null, lastRunStatus: last?.status ?? null,
       reports: e.status === 'archived' ? 0 : store.reports(e.id).length,
       waiting: w.approvals.filter((a) => a.employeeId === e.id).length + w.guards.filter((g) => g.employeeId === e.id).length
-        + w.reviews.filter((r) => r.requesterId === e.id).length + w.proposals.filter((p) => p.employeeId === e.id).length
-        + w.unread.filter((m) => m.fromId === e.id).length,
+        + w.reviews.filter((r) => r.requesterId === e.id).length + w.proposals.filter((p) => p.employeeId === e.id).length,
       live: this.live.get(e.id)?.startedAt ?? null,
     };
   }
@@ -285,7 +296,8 @@ export class Host {
         dailyCap: this.office.config.vendorDailyCalls[v] })),
       totals: {
         working: employees.filter((e) => e.status === 'working').length,
-        waiting: w.approvals.length + w.guards.length + w.reviews.length + w.proposals.length + w.unread.length,
+        waiting: w.approvals.length + w.guards.length + w.reviews.length + w.proposals.length,
+        unread: w.unread.length,
         blocked: employees.filter((e) => e.status === 'blocked').length,
         /** Cut off when the office last closed: they wait for a Resume, nothing is wrong with them. */
         cut: employees.filter((e) => e.status === 'interrupted').length,
@@ -341,6 +353,7 @@ export class Host {
       else if (latest && e.status === 'blocked') mood = 'stopped';
       else if (latest && e.status === 'interrupted') mood = 'resume';
       else if (r.errorKind === 'auth') { if (latest && vendor.state === 'signed_out') mood = 'stopped'; else after = 'carried on once the sign-in was back'; }
+      else if (r.errorKind === 'missing') after = latest && vendor.state === 'missing' ? 'it waits until the program is installed' : 'carried on once the program was there';
       else if (r.errorKind === 'limit') after = latest && vendor.state === 'limited' ? `it carries on when the plan resets${vendor.until ? ` (${hhmm(vendor.until)})` : ''}` : 'carried on when the plan reset';
       else if (r.status === 'interrupted') after = latest ? '' : 'carried on afterwards';
       else after = latest ? (queued && e.status === 'idle' ? 'trying again' : '') : 'tried again';
@@ -445,7 +458,10 @@ export class Host {
       employee: this.row(e, w, since),
       project: project ? { id: project.id, name: project.name, folder: project.folder, brief: project.brief, shared: project.extraFolders } : null,
       chain,
-      entries: this.moods(e, this.office.chat(id, 200)).map((en) => (en.type === 'turn' ? { ...en, sentTo: en.sentTo.map(you) } : { ...en, from: you(en.from), to: you(en.to) })),
+      entries: this.moods(e, this.office.chat(id, 200)).map((en) => (en.type === 'turn' ? { ...en, sentTo: en.sentTo.map(you) }
+        // A request that was answered: what was asked, in short, and what the owner said to it.
+        : en.type === 'asked' ? { type: 'asked' as const, at: en.at, id: en.approval.id, tool: en.approval.tool, text: approvalText(en.approval, 600).text, state: en.approval.state, note: en.approval.note }
+        : { ...en, from: you(en.from), to: you(en.to) })),
       /** Names for the ids that appear in the mail, so the window can say who is above, below or beside. */
       below: e.status === 'archived' ? [] : store.reports(e.id).map((x) => x.id),
       items: store.itemsOf(id).map((i) => this.itemView(i)),
@@ -518,8 +534,10 @@ export class Host {
     return v;
   }
   private filePath(v: unknown): string {
-    const p = str(v, 'file name', 2000);
-    if (!isAbsolute(p)) throw new Error('That is not a place on this machine.');
+    let p = str(v, 'file name', 2000).trim();
+    // "~" is the owner's home folder, as it is everywhere else on a Mac.
+    if (p === '~' || p.startsWith('~/')) p = join(homedir(), p.slice(1));
+    if (!isAbsolute(p)) throw new Error('Write the folder out in full, starting with / or ~/.');
     return p;
   }
 
@@ -554,11 +572,15 @@ export class Host {
     const project = under ? store.project(under.projectId) : typeof s.projectId === 'string' ? store.project(s.projectId) : undefined;
     if (!project || (under && under.status === 'archived')) throw new Error('Say where the new employee joins.');
     const vendor = this.vendor(s.vendor);
+    // A project that has no manager (made from the terminal, or left without one) gets one here; nobody else is hired as one.
+    const lead = s.asManager === true && !under && !store.employees(project.id).some((x) => x.tier === 'manager' && x.status !== 'archived');
     const e = this.office.addEmployee({
-      projectId: project.id, tier: 'worker', name: str(s.name, 'name', 40), title: oneLine(typeof s.title === 'string' ? s.title : '', 120) || 'Employee',
-      description: typeof s.job === 'string' ? s.job.trim().slice(0, 4000) : '', vendor, model: this.model(s.model), effort: this.effort(s.effort),
+      projectId: project.id, tier: lead ? 'manager' : 'worker', name: str(s.name, 'name', 40), title: oneLine(typeof s.title === 'string' ? s.title : '', 120) || (lead ? TEMPLATES.manager.title : 'Employee'),
+      description: (typeof s.job === 'string' ? s.job.trim().slice(0, 4000) : '')
+        || (lead ? (project.extraFolders.length ? TEMPLATES.manager.description : TEMPLATES.manager.description.replace(/ You also keep this project's knowledge in the owner's vault\.$/, '')) : ''),
+      vendor, model: this.model(s.model), effort: this.effort(s.effort),
       permission: this.permission(s.permission, vendor), vaultWrite: s.vaultWrite === true,
-      managerId: under ? under.id : store.employees(project.id).find((x) => x.tier === 'manager')?.id ?? null,
+      managerId: lead ? undefined : under ? under.id : store.employees(project.id).find((x) => x.tier === 'manager' && x.status !== 'archived')?.id ?? null,
     });
     const first = typeof s.first === 'string' ? s.first.trim().slice(0, 200_000) : '';
     if (first) this.office.send(e.id, first);
@@ -571,8 +593,11 @@ export class Host {
     const store = this.office.store;
     const name = oneLine(str(s.name, 'project name', 80), 60);
     if (!name) throw new Error('A project needs a name.');
-    // "Café Launch" is "cafe-launch": letters keep their base, and the rest becomes a dash.
-    const slug = name.normalize('NFKD').replace(/\p{M}+/gu, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'project';
+    // "Café Launch" is "cafe-launch": Latin letters lose their accents, other scripts stay as they are written, and the rest becomes a dash.
+    const spelled = name.normalize('NFKD').replace(/(\p{Script=Latin})\p{M}+/gu, '$1').normalize('NFC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '');
+    const folderName = [...spelled].slice(0, 40).join('').replace(/-+$/, '') || 'project';
+    // The manager's name is an address other employees type, so it is made of plain letters only.
+    const slug = spelled.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'project';
     const vendor = this.vendor(s.vendor ?? 'claude');
     const taken = (n: string) => store.active().some((x) => x.name.toLowerCase() === n.toLowerCase());
     let manager = typeof s.manager === 'string' ? s.manager.trim() : '';
@@ -591,16 +616,41 @@ export class Host {
     const effort = this.effort(s.effort);
     const permission = this.permission(s.permission, vendor);
     let folder: string;
-    if (typeof s.folder === 'string' && s.folder) folder = this.filePath(s.folder);
-    else { folder = join(this.office.home, 'teams', slug); mkdirSync(folder, { recursive: true }); }
+    /** A folder made here, for this project: taken away again if the project is not made after all. */
+    let made: string | null = null;
+    if (typeof s.folder === 'string' && s.folder.trim()) {
+      folder = this.filePath(s.folder);
+      if (!existsSync(folder)) {
+        // Only ever one new folder, in a place that is already there, and only when the owner has said so.
+        if (!existsSync(dirname(folder))) throw new Error(`There is no folder at ${dirname(folder)} to make it in. Check the path.`);
+        if (s.createFolder !== true) throw new Error(`That folder is not there yet: ${folder}`);
+        mkdirSync(folder);
+        made = folder;
+      }
+    } else {
+      // A folder of its own in the office: numbered when another project already has that name's folder.
+      const taken = new Set(store.projects().map((p) => p.folder.toLowerCase()));
+      const spot = (n: string) => { const at = join(this.office.home, 'teams', n); try { return realpathSync.native(at); } catch { return at; } };
+      let n = folderName;
+      for (let i = 2; taken.has(spot(n).toLowerCase()) && i < 500; i++) n = `${folderName}-${i}`;
+      folder = join(this.office.home, 'teams', n);
+      if (!existsSync(folder)) made = folder;
+      mkdirSync(folder, { recursive: true });
+    }
+    const undo = () => { if (!made) return; try { rmSync(join(made, 'OFFICE.md'), { force: true }); rmdirSync(made); } catch { /* something else is in it by now: it stays */ } };
     // The shared folders (the vault) are the ones the orchestrator's own project has.
     const chief = store.active().find((x) => x.tier === 'orchestrator');
     const shared = s.shareVault === false || !chief ? [] : store.project(chief.projectId)?.extraFolders ?? [];
-    const project = this.office.createProject({ name, folder, extraFolders: shared, brief: typeof s.brief === 'string' ? s.brief.trim().slice(0, 4000) : '' });
+    let project;
+    try { project = this.office.createProject({ name, folder, extraFolders: shared, brief: typeof s.brief === 'string' ? s.brief.trim().slice(0, 4000) : '' }); }
+    catch (err) { undo(); throw err; }
     const t = TEMPLATES.manager;
     // The line about the vault is only for a project that has one.
     const job = shared.length ? t.description : t.description.replace(/ You also keep this project's knowledge in the owner's vault\.$/, '');
-    const m = this.office.addEmployee({ projectId: project.id, tier: 'manager', name: manager, title: t.title, description: job, vendor, model, effort, permission });
+    // A project is never left behind with nobody to run it.
+    let m;
+    try { m = this.office.addEmployee({ projectId: project.id, tier: 'manager', name: manager, title: t.title, description: job, vendor, model, effort, permission }); }
+    catch (err) { this.office.removeEmptyProject(project.id); undo(); throw err; }
     return { projectId: project.id, managerId: m.id, folder: project.folder };
   }
 
@@ -618,7 +668,12 @@ export class Host {
   private orchestrator(spec: unknown) {
     const s = obj(spec);
     const vendor = this.vendor(s.vendor ?? 'claude');
-    const folder = join(this.office.home, 'teams', 'company');
+    // Its own folder, and nobody else's: "company", or the next free one when a project already works there.
+    const used = new Set(this.office.store.projects().filter((p) => !(p.status === 'active' && p.name.toLowerCase() === 'company')).map((p) => p.folder.toLowerCase()));
+    const spot = (n: string) => { const at = join(this.office.home, 'teams', n); try { return realpathSync.native(at); } catch { return at; } };
+    let seat = 'company';
+    for (let i = 2; used.has(spot(seat).toLowerCase()) && i < 500; i++) seat = `company-${i}`;
+    const folder = join(this.office.home, 'teams', seat);
     mkdirSync(folder, { recursive: true });
     const t = TEMPLATES.orchestrator;
     const e = this.office.addOrchestrator({
@@ -666,6 +721,8 @@ export class Host {
       turnMinutes: Math.round(c.callTimeoutMs / 60_000), quietMinutes: Math.round(c.quietTimeoutMs / 60_000), vaultRoundDays: c.vaultRoundDays,
       vendors: VENDORS.map((v) => ({ vendor: v, models: [...new Set([c.defaultModels[v].model, ...MODELS[v]])], levels: LEVELS[v] })),
       efforts: EFFORTS, permissions: PERMISSIONS,
+      /** What each number may be, so the window can say it beside the field and not only after a mistake. */
+      ranges: RANGES,
       /** Ready-made jobs for the hire form. The two that run things are not hired this way. */
       templates: Object.entries(TEMPLATES).filter(([k]) => k !== 'orchestrator' && k !== 'manager')
         .map(([key, t]) => ({ key, title: t.title, job: t.description, model: t.model ?? null, permission: t.permission ?? null, vaultWrite: t.vaultWrite === true })),
@@ -704,11 +761,17 @@ export class Host {
       for (const k of VENDORS) if (m[k] !== undefined) out[k] = whole(m[k], what, min, max);
       return out;
     };
-    if (p.maxConcurrent !== undefined) next.maxConcurrent = perVendor(p.maxConcurrent, 'Working at once', 1, 8, c.maxConcurrent);
-    if (p.vendorDailyCalls !== undefined) next.vendorDailyCalls = perVendor(p.vendorDailyCalls, 'Turns a day', 0, 100_000, c.vendorDailyCalls);
-    if (p.turnMinutes !== undefined) next.callTimeoutMs = whole(p.turnMinutes, 'The longest a turn may run, in minutes,', 5, 1440) * 60_000;
-    if (p.quietMinutes !== undefined) next.quietTimeoutMs = whole(p.quietMinutes, 'Minutes of silence before a turn is cut', 0, 720) * 60_000;
-    if (p.vaultRoundDays !== undefined) next.vaultRoundDays = whole(p.vaultRoundDays, 'Days between vault rounds', 0, 365);
+    if (p.maxConcurrent !== undefined) next.maxConcurrent = perVendor(p.maxConcurrent, 'Working at once', ...RANGES.maxConcurrent, c.maxConcurrent);
+    if (p.vendorDailyCalls !== undefined) next.vendorDailyCalls = perVendor(p.vendorDailyCalls, 'Turns a day', ...RANGES.vendorDailyCalls, c.vendorDailyCalls);
+    if (p.turnMinutes !== undefined) next.callTimeoutMs = whole(p.turnMinutes, 'Longest turn, in minutes,', ...RANGES.turnMinutes) * 60_000;
+    if (p.quietMinutes !== undefined) next.quietTimeoutMs = whole(p.quietMinutes, 'Cut a silent turn after, in minutes,', ...RANGES.quietMinutes) * 60_000;
+    if (p.vaultRoundDays !== undefined) next.vaultRoundDays = whole(p.vaultRoundDays, 'Vault tidy-up, in days,', ...RANGES.vaultRoundDays);
+    // A turn is cut at its longest anyway, so a longer silence than that would never be reached.
+    const longest = next.callTimeoutMs ?? c.callTimeoutMs;
+    const silence = next.quietTimeoutMs ?? c.quietTimeoutMs;
+    if ((next.callTimeoutMs !== undefined || next.quietTimeoutMs !== undefined) && silence > longest) {
+      throw new Error(`A silent turn cannot be given longer (${Math.round(silence / 60_000)} minutes) than the longest a turn may run (${Math.round(longest / 60_000)} minutes).`);
+    }
     if (!Object.keys(next).length) throw new Error('Nothing to change.');
     this.office.setConfig(next);
     return this.settings();
@@ -809,7 +872,11 @@ export class Host {
       } catch { return []; }
     };
     const [connectors, plugins, codex] = await Promise.all([claudeConnectors(), claudePlugins(), codexConnectors()]);
-    return { claude: { connectors, plugins, skills: skills() }, codex: { connectors: codex } };
+    const [hasClaude, hasCodex] = await Promise.all([capture(PROGRAM.claude, ['--version']).then((v) => v.code === 0, () => false), capture(PROGRAM.codex, ['--version']).then((v) => v.code === 0, () => false)]);
+    /** Why a list is empty-handed: said beside it, so "could not be read" is never the whole story. */
+    const why = { claude: hasClaude ? 'The claude program did not answer when asked for this list.' : 'Claude is not installed on this Mac.',
+      codex: hasCodex ? 'The codex program did not answer when asked for this list.' : 'Codex is not installed on this Mac.' };
+    return { claude: { connectors, plugins, skills: skills() }, codex: { connectors: codex }, why };
   }
 }
 

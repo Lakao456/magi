@@ -27,8 +27,9 @@ export function settingsView() {
   };
   /** @param {number} value @param {(n: number) => any} patch @param {string} [title] */
   const num = (value, patch, title = '') => {
-    const i = h('input', { class: 'field num', inputMode: 'numeric', value: String(value), title, maxLength: 6 });
-    i.addEventListener('change', () => save(patch(Number(i.value.trim()))));
+    const i = h('input', { class: 'field num', inputMode: 'numeric', value: String(value), title, 'aria-label': title || null, maxLength: 6 });
+    // Only plain digits are a number here; anything else goes to the office as typed, and it says what is wrong with it.
+    i.addEventListener('change', () => { const v = i.value.trim(); save(patch(/** @type {any} */ (/^\d+$/.test(v) ? Number(v) : v))); });
     i.addEventListener('keydown', (/** @type {KeyboardEvent} */ e) => { if (e.key === 'Enter') i.blur(); });
     return i;
   };
@@ -100,13 +101,13 @@ export function settingsView() {
     const cc = caps.claude.connectors, cp = caps.claude.plugins, cs = caps.claude.skills ?? [], xc = caps.codex.connectors;
     const needs = (cc ?? []).filter((/** @type {any} */ c) => c.state === 'sign-in').length;
     return [
-      listed('Claude connectors', cc ? `${cc.length}${needs ? `, ${needs} ${needs === 1 ? 'needs' : 'need'} a sign-in` : ''}` : 'Could not be read.',
+      listed('Claude connectors', cc ? `${cc.length}${needs ? `, ${needs} ${needs === 1 ? 'needs' : 'need'} a sign-in` : ''}` : `Could not be read. ${caps.why?.claude ?? ''}`,
         cc?.length ? cc.flatMap((/** @type {any} */ c, /** @type {number} */ i) => [i > 0 && ', ', c.name,
           c.state === 'sign-in' ? h('span', { class: 'c-waiting' }, ' (needs a sign-in)') : c.state === 'off' ? ' (off)' : '']) : null),
       listed('Claude skills', `${cs.length} on this Mac`, cs.length ? cs.join(', ') : null),
-      listed('Claude plugins', cp ? `${cp.filter((/** @type {any} */ p) => p.on).length} on` : 'Could not be read.',
+      listed('Claude plugins', cp ? `${cp.filter((/** @type {any} */ p) => p.on).length} on` : `Could not be read. ${caps.why?.claude ?? ''}`,
         cp?.length ? cp.map((/** @type {any} */ p) => `${p.name}${p.on ? '' : ' (off)'}`).join(', ') : null),
-      listed('Codex connectors', xc ? `${xc.length}. Used when a Codex chat is opened in Terminal.` : 'Could not be read.',
+      listed('Codex connectors', xc ? `${xc.length}. Used when a Codex chat is opened in Terminal.` : `Could not be read. ${caps.why?.codex ?? ''}`,
         xc?.length ? xc.map((/** @type {any} */ c) => c.name).join(', ') : null),
       row('', 'Connectors are signed in to from the program itself, in Terminal.', btn('Read again', readCaps, 'quiet')),
     ];
@@ -116,8 +117,10 @@ export function settingsView() {
     if (!st) { fill(body, h('div', { class: 'empty' }, 'Opening…')); return; }
     const keep = el.scrollTop;
     const names = /** @type {string[]} */ (st.vendors.map((/** @type {any} */ v) => v.vendor));
-    const each = (/** @type {Record<string, number>} */ now, /** @type {string} */ key) => names.flatMap((v) => [
-      h('span', { class: 'who-for' }, vendorName(v)), num(now[v], (n) => ({ [key]: { [v]: n } }))]);
+    /** "1 to 8": what a number may be, said beside it. @param {string} key */
+    const range = (key) => { const r = st.ranges?.[key]; return r ? `${r[0]} to ${r[1].toLocaleString('en-GB')}` : ''; };
+    const each = (/** @type {Record<string, number>} */ now, /** @type {string} */ key, /** @type {string} */ what) => names.flatMap((v) => [
+      h('span', { class: 'who-for' }, vendorName(v)), num(now[v], (n) => ({ [key]: { [v]: n } }), `${what}, ${vendorName(v)}`)]);
     fill(body,
       group('Connections', btn(testing ? 'Testing…' : 'Test all', test, 'quiet small', { disabled: testing, title: 'One small real call to each program, to see that it answers. Each call uses a little of that plan.' }),
         btn(asking ? 'Checking…' : 'Check again', askPrograms, 'quiet small', { disabled: asking, title: 'Ask each program again whether it is installed and signed in. Uses nothing.' })),
@@ -150,11 +153,11 @@ export function settingsView() {
         h('div', null, 'Each employee can be changed afterwards, from the bottom of its chat.')),
 
       group('Limits'),
-      row('Working at once', null, each(st.maxConcurrent, 'maxConcurrent')),
-      row('Turns a day', '0 for no limit', each(st.vendorDailyCalls, 'vendorDailyCalls')),
-      row('Longest turn', 'minutes', num(st.turnMinutes, (n) => ({ turnMinutes: n }))),
-      row('Silence before a turn is cut', 'minutes, 0 for never', num(st.quietMinutes, (n) => ({ quietMinutes: n }))),
-      st.anyShared && row('Vault tidy-up', 'every so many days, 0 for never', num(st.vaultRoundDays, (n) => ({ vaultRoundDays: n }))),
+      row('Working at once', `How many employees of each program run a turn at the same time: ${range('maxConcurrent')}.`, each(st.maxConcurrent, 'maxConcurrent', 'Working at once')),
+      row('Turns a day', `For each program, all its employees together. 0 for no limit; at most ${range('vendorDailyCalls').split(' to ')[1] ?? ''}.`, each(st.vendorDailyCalls, 'vendorDailyCalls', 'Turns a day')),
+      row('Longest turn', `In minutes, ${range('turnMinutes')}.`, num(st.turnMinutes, (n) => ({ turnMinutes: n }), 'Longest turn, in minutes')),
+      row('Cut a silent turn after', `In minutes, 0 for never. Not longer than the longest turn.`, num(st.quietMinutes, (n) => ({ quietMinutes: n }), 'Cut a silent turn after, in minutes')),
+      st.anyShared && row('Vault tidy-up', `Every so many days, 0 for never; ${range('vaultRoundDays')}.`, num(st.vaultRoundDays, (n) => ({ vaultRoundDays: n }), 'Vault tidy-up, in days')),
 
       group('This Mac'),
       mac?.can ? row('Open when I log in', 'It waits in the menu bar.', (() => {
@@ -168,7 +171,8 @@ export function settingsView() {
       group('Chats'),
       (() => {
         const into = h('select', { class: 'pick', title: 'The project it joins' }, st.projects.map((/** @type {any} */ p) => h('option', { value: p.id }, p.name)));
-        return row('Packed chats', 'Move a chat to another Mac, or keep one aside.', st.projects.length > 0 && pickWrap(into),
+        return row('Packed chats', st.projects.length > 0 ? 'Move a chat to another Mac, or keep one aside. "Pack chat" in a chat’s header writes the file; here one is brought in.'
+          : 'Move a chat to another Mac, or keep one aside. A packed chat is brought into a project, so make a project first.', st.projects.length > 0 && pickWrap(into),
           st.projects.length > 0 && btn('Bring in…', () => attempt(async () => {
             const made = await desk('unpackChat', into.value);
             if (made) { act.refresh(); act.openChat(made.id); }
