@@ -654,7 +654,7 @@ export class Host {
     const names = (list: Array<{ name: string }>) => list.map((x) => x.name);
     const view = {
       category: plan.category.name, folder: plan.folder, was: plan.was, next: plan.next, projects: names(plan.projects), later: names(plan.later),
-      overlap: names(plan.overlap), seenBy: names(plan.seenBy), writers: names(plan.writers), free: names(plan.free),
+      overlap: names(plan.overlap), strips: names(plan.strips), writers: names(plan.writers), free: names(plan.free),
     };
     return { ...view, check: JSON.stringify(view) };
   }

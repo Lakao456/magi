@@ -410,8 +410,8 @@ const DESK = {
         + (plan.projects.length ? `Everyone in ${names(plan.projects)} will be able to read everything in this folder, from their next turn. So will anyone you hire or restore into them later, with the rights they have then.`
           : `No project in ${plan.category} reads a notes folder yet. Those you make there or move there will read this one.`)
         + (plan.was.length && plan.projects.length ? `\n\nIt takes the place of ${plan.was.join(', ')} for them.` : '')
-        + `\n\nNo project outside ${plan.category} is given this folder or told about it. That is not a lock: an employee with permissions bypassed can reach any folder on this Mac through a command.`
-        + (plan.seenBy.length ? `\n\nIt is not private as it stands: ${names(plan.seenBy)} ${plan.seenBy.length === 1 ? 'reads' : 'read'} a folder this one lies inside, and so ${plan.seenBy.length === 1 ? 'reads' : 'read'} it too.` : '')
+        + `\n\nNo project outside ${plan.category} is given this folder, a folder inside it or one that holds it, or told about it. That is not a lock: an employee with permissions bypassed can reach any folder on this Mac through a command.`
+        + (plan.strips.length ? `\n\n${names(plan.strips)} concluded outside ${plan.category} and shared a folder that overlaps this one. ${plan.strips.length === 1 ? 'It stops' : 'They stop'} sharing that folder: reopened, ${plan.strips.length === 1 ? 'it does' : 'they do'} not read these notes.` : '')
         + (plan.later.length ? `\n\n${names(plan.later)} concluded. Reopened, ${plan.later.length === 1 ? 'it reads' : 'they read'} neither the old folder nor this one until you share one again from a terminal.` : '')
         + (plan.overlap.length ? `\n\n${names(plan.overlap)} ${plan.overlap.length === 1 ? 'keeps its' : 'keep their'} own work in a folder that overlaps this one. Where the two overlap, only employees with the vault right will be able to change files with their file tools.` : '')
         + (plan.writers.length ? `\n\n${names(plan.writers)} may also change files there (the vault right).` : '')

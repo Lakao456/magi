@@ -257,11 +257,13 @@ confirmation boxes are in place; the window's own pages for categories are not b
   among themselves). What crosses from one kind of work to another goes through the orchestrator, or over a direct
   line you set.
 - **Notes of its own.** `office category vault <name> <folder>` gives a category its own notes folder. Its projects
-  read that folder in the office vault's place, and no project outside the category is given it: sharing it
-  elsewhere, or making it the office vault, is refused. Moving a project in or out swaps what it reads, and the
-  command (in the app: a box you confirm) says which folders. This is what employees are given and told, not a lock:
-  an employee on `bypass` can reach any folder on the Mac through a command. A folder that lies inside one that other
-  projects read is not private either, and the box names who can read it.
+  read that folder in the office vault's place, and no project outside the category is given it, a folder inside it
+  or one that holds it: not as the office vault, a shared folder, a project's own folder or an employee's working
+  folder. So the folder has to stand apart: one that lies inside the office vault, or that a project elsewhere
+  already works in or reads, is refused by name. Moving a project in or out swaps what it reads, and the command (in
+  the app: a box you confirm) says which folders; a project that works inside a category's notes stays in that
+  category. This is what employees are given and told, not a lock: an employee on `bypass` can reach any folder on
+  the Mac through a command.
 
 Removing a category (`office category remove <name>`) lets nobody go: its projects stay, in no category.
 

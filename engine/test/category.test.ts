@@ -159,7 +159,7 @@ test('a category\'s own notes folder is read in the office vault\'s place, by it
 
   // The question names who reads it, who writes, and changes nothing.
   const plan = b.office.categoryVaultPlan(life.id, third);
-  assert.deepEqual([plan.projects.map((p) => p.name), plan.was, plan.next, plan.writers.map((e) => e.name), plan.seenBy], [['Home'], [notes], [third], ['home-pm'], []]);
+  assert.deepEqual([plan.projects.map((p) => p.name), plan.was, plan.next, plan.writers.map((e) => e.name), plan.strips], [['Home'], [notes], [third], ['home-pm'], []]);
   assert.deepEqual(shared(b, 'Home'), [notes]);
   assert.deepEqual(b.office.setCategoryVault(life.id, third), { folder: third, projects: ['Home'] });
   assert.deepEqual([shared(b, 'Film'), shared(b, 'Home'), shared(b, 'Out'), shared(b, 'Test')], [[notes], [third], [], [notes]], 'nobody outside the category is given it, and a project that reads no vault still reads none');
@@ -218,26 +218,104 @@ test('a category\'s own notes folder is read in the office vault\'s place, by it
   done(b);
 });
 
-test('a notes folder that is not private, or that a Codex sandbox could not be kept out of, is said or refused', () => {
+test('a category\'s notes folder overlaps nothing a project outside it is given: no folder inside it, none around it', async () => {
   const b = bench();
   const chief = b.hire('chief', 'claude', null, { tier: 'orchestrator' });
-  const notes = spot('second-brain'), inner = join(notes, 'Personal');
-  mkdirSync(inner);
-  const life = b.office.addCategory({ name: 'Casper' });
-  const work = team(b, 'Film', 'film-pm', chief, null);
-  team(b, 'Home', 'home-pm', chief, life);
+  const root = spot('root'), notes = join(root, 'notes'), inner = join(notes, 'Personal');
+  const area = spot('area'), third = join(area, 'third'), deep = join(third, 'deep'), diary = join(third, 'diary');
+  for (const d of [inner, deep, diary]) mkdirSync(d, { recursive: true });
+  const [work, life, odd] = ['Melchior', 'Casper', 'Balthasar'].map((name) => b.office.addCategory({ name }));
+  const film = team(b, 'Film', 'film-pm', chief, work);
+  const home = team(b, 'Home', 'home-pm', chief, life);
   b.office.setVault(notes);
 
-  // A folder inside the vault everyone else reads is theirs to read as well: the question says who.
-  assert.deepEqual(b.office.categoryVaultPlan(life.id, inner).seenBy.map((p) => p.name).sort(), ['Film', 'Test']);
-
-  // Someone under Codex's sandbox whose own folder holds the notes could change them without the vault right.
-  const root = spot('work'), third = join(root, 'third');
-  mkdirSync(third);
-  b.office.addEmployee({ projectId: work.project.id, name: 'boxed', title: 'Builder', vendor: 'codex', managerId: work.pm.id, permission: 'edit', cwd: root });
+  // A folder inside the vault everyone reads, or around it, is not a folder of the category's own.
+  assert.throws(() => b.office.setCategoryVault(life.id, inner), /is inside the office vault/);
+  assert.throws(() => b.office.setCategoryVault(life.id, root), /holds the office vault/);
   b.office.setCategoryVault(life.id, third);
-  assert.throws(() => b.office.moveProject(work.project.id, life.id), /boxed works under Codex's sandbox in a folder that overlaps/);
-  assert.equal(project(b, 'Film').categoryId, null);
+  assert.throws(() => b.office.setCategoryVault(odd.id, deep), /is inside the notes folder of Casper\. A folder is one category's own/);
+
+  // The vault, a shared folder, a project's own folder and a working folder: none is part of those notes or holds them.
+  assert.throws(() => b.office.setVault(area), /holds the notes folder of the category Casper/);
+  assert.throws(() => b.office.setVault(deep), /is inside the notes folder of the category Casper/);
+  assert.throws(() => b.office.shareFolder(film.project.id, deep), /is inside the notes folder of the category Casper, which only its own projects read/);
+  assert.throws(() => b.office.shareFolder(film.project.id, area), /holds the notes folder of the category Casper/);
+  assert.throws(() => b.office.createProject({ name: 'Side', folder: spot('side'), extraFolders: [deep] }), /is inside the notes folder of the category Casper/);
+  assert.throws(() => b.office.createProject({ name: 'Side', folder: deep }), /is inside the notes folder of the category Casper/);
+  assert.throws(() => b.office.createProject({ name: 'Side', folder: area, categoryId: work.id }), /holds the notes folder of the category Casper/);
+  assert.equal(project(b, 'Side'), undefined, 'and nothing is made');
+  assert.throws(() => b.office.addEmployee({ projectId: film.project.id, name: 'lodger', title: 'Builder', vendor: 'claude', managerId: film.pm.id, cwd: deep }), /is inside the notes folder of the category Casper/);
+  assert.deepEqual([shared(b, 'Film'), shared(b, 'Test')], [[notes], [notes]]);
+
+  // Its own projects may work and read there: that is what the folder is for.
+  b.office.shareFolder(home.project.id, deep);
+  const kept = team(b, 'Diary', 'diary-pm', chief, life);
+  b.office.addEmployee({ projectId: kept.project.id, name: 'keeper', title: 'Writer', vendor: 'claude', managerId: kept.pm.id, cwd: diary });
+
+  // Leaving the category, a project takes no part of its notes along; one that works inside them stays.
+  const out = b.office.movePlan(home.project.id, null);
+  assert.deepEqual([out.gains, out.loses], [[notes], [third, deep]]);
+  b.office.moveProject(home.project.id, work.id);
+  assert.deepEqual(shared(b, 'Home'), [notes]);
+  assert.throws(() => b.office.moveProject(kept.project.id, null), /Diary keeps its work in a folder that overlaps .*the notes folder of Casper/);
+  assert.equal(project(b, 'Diary').categoryId, life.id);
+
+  // A folder that a project outside the category already works in or reads is refused, by name.
+  const lot = spot('lot'), shed = join(lot, 'shed'), yard = spot('yard');
+  mkdirSync(shed);
+  b.office.shareFolder(film.project.id, shed);
+  assert.throws(() => b.office.categoryVaultPlan(odd.id, lot), /Film reads a folder that overlaps .* and is not in Balthasar/);
+  assert.throws(() => b.office.categoryVaultPlan(odd.id, shed), /Film reads a folder that overlaps/);
+  assert.throws(() => b.office.categoryVaultPlan(odd.id, film.project.folder), /Film keeps its work in a folder that overlaps/);
+  const roamer = b.office.addEmployee({ projectId: film.project.id, name: 'roamer', title: 'Builder', vendor: 'claude', managerId: film.pm.id, cwd: yard });
+  assert.throws(() => b.office.categoryVaultPlan(odd.id, yard), /Film keeps its work in a folder that overlaps/);
+  b.office.archive(roamer.id);
+  assert.throws(() => b.office.categoryVaultPlan(odd.id, yard), /Film keeps its work in a folder that overlaps/, 'someone in the archive comes back to the folder they had');
+  assert.equal(b.office.categoryVaultPlan(work.id, lot).folder, lot, 'the category they are in may have it');
+
+  // A project that concluded outside the category stops sharing what overlaps the folder: reopened, it does not read those notes.
+  const old = team(b, 'Old', 'old-pm', chief, null);
+  const barn = spot('barn'), loft = join(barn, 'loft');
+  mkdirSync(loft);
+  b.office.shareFolder(old.project.id, barn);
+  b.office.concludeProject(old.project.id);
+  assert.throws(() => b.office.categoryVaultPlan(odd.id, old.project.folder), /Old \(concluded\) keeps its work in a folder that overlaps/);
+  assert.deepEqual(b.office.categoryVaultPlan(odd.id, loft).strips.map((p) => p.name), ['Old']);
+  assert.deepEqual(shared(b, 'Old'), [barn], 'asking changes nothing');
+  b.office.setCategoryVault(odd.id, loft);
+  assert.deepEqual(shared(b, 'Old'), []);
+  b.office.reopenProject(old.project.id);
+  assert.deepEqual(shared(b, 'Old'), []);
+
+  // Whatever the records say by the time a project comes back, or a turn starts, is checked again.
+  b.office.concludeProject(old.project.id);
+  b.office.store.update('projects', old.project.id, { extraFolders: [barn, notes] });
+  b.office.reopenProject(old.project.id);
+  assert.deepEqual(shared(b, 'Old'), [notes], 'a folder that holds another category\'s notes is left behind');
+  b.office.store.update('projects', film.project.id, { extraFolders: [notes, loft] });
+  b.plays['film-pm'] = () => ({ text: 'ok' });
+  b.office.send(film.pm.id, 'Go.');
+  await b.office.idle();
+  assert.equal(b.turns['film-pm'] ?? 0, 0, 'no turn starts with another category\'s notes in hand');
+  assert.match(b.office.store.employee(film.pm.id)!.statusNote ?? '', /is the notes folder of the category Balthasar, which only its own projects read/);
+  done(b);
+});
+
+test('a folder a Codex sandbox could not be kept out of is not handed over by a move, and the orchestrator sits in no category', () => {
+  const b = bench();
+  const chief = b.hire('chief', 'claude', null, { tier: 'orchestrator' });
+  const root = spot('root'), notes = join(root, 'notes'), third = spot('third');
+  mkdirSync(notes);
+  const life = b.office.addCategory({ name: 'Casper' });
+  const home = team(b, 'Home', 'home-pm', chief, life);
+  b.office.setCategoryVault(life.id, third);
+  b.office.setVault(notes);
+  assert.deepEqual(shared(b, 'Home'), [third]);
+
+  // Someone under Codex's sandbox whose own folder holds the vault could change it without the vault right.
+  b.office.addEmployee({ projectId: home.project.id, name: 'boxed', title: 'Builder', vendor: 'codex', managerId: home.pm.id, permission: 'edit', cwd: root });
+  assert.throws(() => b.office.moveProject(home.project.id, null), /boxed works under Codex's sandbox in a folder that overlaps/);
+  assert.equal(project(b, 'Home').categoryId, life.id);
 
   // And nobody seats the orchestrator in a project that is in a category.
   const late = bench();

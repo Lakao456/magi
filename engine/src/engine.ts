@@ -163,6 +163,12 @@ export function within(child: string, parent: string): boolean {
   }
 }
 
+/** Is one folder the other, inside it, or around it? */
+const overlaps = (a: string, b: string) => within(a, b) || within(b, a);
+/** How the first folder lies to the second, for a sentence: it is that folder, is inside it, or holds it. */
+const lies = (a: string, b: string) => (within(a, b) ? (within(b, a) ? 'is' : 'is inside') : 'holds');
+const listed = (names: string[]) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`);
+
 function pidAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch (err) { return (err as NodeJS.ErrnoException).code === 'EPERM'; }
 }
@@ -343,6 +349,8 @@ export class Engine extends EventEmitter {
         for (const d of project.extraFolders) this.checkFolder(still(d, 'A shared folder'), 'A shared folder');
       }
       if (e.cwd) this.checkFolder(still(e.cwd, `${e.name}'s working folder`), `${e.name}'s working folder`, e.officeCode);
+      // However the records came to say so: no turn starts with another category's own notes in hand.
+      if (project) for (const d of [project.folder, ...project.extraFolders, ...(e.cwd ? [e.cwd] : [])]) this.notAnothers(d, project.categoryId, project.name);
       return null;
     } catch (err) {
       return err instanceof Error ? err.message : String(err);
@@ -597,7 +605,7 @@ export class Engine extends EventEmitter {
     if (this.store.projects().some((x) => sameName(x.name, name))) throw new Error(`There is already a project called ${name}.`);
     const categoryId = p.categoryId ?? null;
     if (categoryId !== null && !this.store.category(categoryId)) throw new Error('No such category.');
-    for (const d of extraFolders) this.notAnothers(d, categoryId, name);
+    for (const d of [folder, ...extraFolders]) this.notAnothers(d, categoryId, name);
     const project: Project = {
       id: newId('prj'), name, folder, extraFolders, categoryId, brief: p.brief ?? '',
       dailyCallBudget: p.dailyCallBudget ?? 0, headcountCap: p.headcountCap ?? 0, status: 'active', concludedAt: null, createdAt: this.now(),
@@ -718,8 +726,9 @@ export class Engine extends EventEmitter {
       // Nowhere in the office's own folder: that is where the teams made in the window work, every one of them.
       if (within(real, this.home)) throw new Error(`The vault cannot be inside the office's data folder: ${real}`);
       if (was.length === 1 && was[0] === real) throw new Error(`${real} is the vault already.`);
-      const owned = this.store.categories().find((c) => c.vault === real);
-      if (owned) throw new Error(`${real} is the notes folder of the category ${owned.name}. Take it off the category first.`);
+      // The vault is read by projects outside every category: it is not a category's own notes, part of them, or a folder that holds them.
+      const owned = this.anothers(real, null);
+      if (owned) throw new Error(`${real} ${lies(real, owned.vault!)} the notes folder of the category ${owned.name}, which only its own projects read. Take it off the category first, or choose a folder apart from it.`);
     }
     const gone = was.filter((d) => d !== real);
     const reads = (p: Project) => p.extraFolders.some((d) => was.includes(d));
@@ -772,10 +781,24 @@ export class Engine extends EventEmitter {
   categories(): Category[] { return this.store.categories(); }
   private categoryOf(p: Project): Category | null { return p.categoryId ? this.store.category(p.categoryId) ?? null : null; }
 
-  /** A category's own notes are for its projects: the folder is not shared with a project that sits anywhere else. */
+  /** The category, other than the one given, whose own notes folder this folder is, lies inside or holds. */
+  private anothers(folder: string | null, categoryId: string | null): Category | undefined {
+    if (folder === null) return undefined;
+    return this.store.categories().find((c) => c.vault !== null && c.id !== categoryId && overlaps(folder, c.vault));
+  }
+
+  /**
+   * A category's own notes are for its projects. Nothing a project anywhere else is given, to work in or to read, is
+   * that folder, a folder inside it or one that holds it: the first two hand over some of the notes, the last all of them.
+   */
   private notAnothers(folder: string, categoryId: string | null, project: string) {
-    const owner = this.store.categories().find((c) => c.vault === folder && c.id !== categoryId);
-    if (owner) throw new Error(`${folder} is the notes folder of the category ${owner.name}, which only its own projects read. Put ${project} in ${owner.name}, or take the folder off the category.`);
+    const owner = this.anothers(folder, categoryId);
+    if (owner) throw new Error(`${folder} ${lies(folder, owner.vault!)} the notes folder of the category ${owner.name}, which only its own projects read. Put ${project} in ${owner.name}, or take the folder off the category.`);
+  }
+
+  /** Everyone a project has or had: those in the archive come back to the folder they worked in. */
+  private everHired(projectId: string): Employee[] {
+    return [...this.store.employees(projectId), ...this.store.archived().filter((e) => e.projectId === projectId)];
   }
 
   /** The vault of the whole office: what the orchestrator's own project shares. */
@@ -891,7 +914,16 @@ export class Engine extends EventEmitter {
     const from = this.categoryOf(project);
     if (to && this.store.employees(project.id).some((e) => e.tier === 'orchestrator')) throw new Error(`${project.name} is where the orchestrator sits; it stays above the categories.`);
     if (project.status === 'concluded') throw new Error(`${project.name} has concluded. Reopen it first.`);
-    const { gains, loses } = (from?.id ?? null) === (to?.id ?? null) ? { gains: [], loses: [] } : this.vaultSwap(project, from, to);
+    const same = (from?.id ?? null) === (to?.id ?? null);
+    const swap = same ? { gains: [], loses: [] } : this.vaultSwap(project, from, to);
+    const gains = swap.gains;
+    // Out of a category with notes of its own, a project takes no part of them along: it stops sharing whatever
+    // overlaps them, and one that works inside them (or around them) does not leave.
+    const old = !same && from?.vault ? from.vault : null;
+    if (old && (overlaps(project.folder, old) || this.everHired(project.id).some((e) => e.cwd !== null && overlaps(e.cwd, old)))) {
+      throw new Error(`${project.name} keeps its work in a folder that overlaps ${old}, the notes folder of ${from!.name}. It stays in ${from!.name} while those are its notes.`);
+    }
+    const loses = [...swap.loses, ...(old ? project.extraFolders.filter((d) => !swap.loses.includes(d) && overlaps(d, old)) : [])];
     for (const d of gains) this.fenceOrRefuse([project], d, 'move the project somewhere else');
     return { project, from, to, gains, loses, ...this.whoWrites(gains.length ? this.store.employees(project.id) : []) };
   }
@@ -955,9 +987,30 @@ export class Engine extends EventEmitter {
       if (within(real, this.home)) throw new Error(`The notes folder cannot be inside the office's data folder: ${real}`);
       if (category.vault === real) throw new Error(`${real} is the notes folder of ${category.name} already.`);
       if (office.includes(real)) throw new Error(`${real} is the office vault: ${category.name} reads it already, like every category with no notes folder of its own.`);
-      const other = this.store.categories().find((c) => c.id !== category.id && c.vault === real);
-      if (other) throw new Error(`${real} is the notes folder of ${other.name}. A folder is one category's own.`);
+      const shared = office.find((d) => overlaps(real!, d));
+      if (shared) throw new Error(`${real} ${lies(real, shared)} the office vault (${shared}), which projects outside ${category.name} read. A category's own notes live in a folder apart from it.`);
+      const other = this.anothers(real, category.id);
+      if (other) throw new Error(`${real} ${lies(real, other.vault!)} the notes folder of ${other.name}. A folder is one category's own.`);
     }
+    // Nothing a project outside the category works in or reads may be this folder, lie inside it or hold it. Where
+    // such a project is at work the owner sorts it out first; one that has concluded stops sharing the folder.
+    const target = real;
+    const outside = target === null ? [] : this.store.projects().filter((p) => p.categoryId !== category.id);
+    const touch = (dir: string | null) => dir !== null && target !== null && overlaps(dir, target);
+    const label = (list: Project[]) => listed(list.map((p) => (p.status === 'concluded' ? `${p.name} (concluded)` : p.name)));
+    const works = outside.filter((p) => touch(p.folder) || this.everHired(p.id).some((e) => touch(e.cwd)));
+    if (works.length) {
+      const one = works.length === 1;
+      throw new Error(`${label(works)} ${one ? 'keeps its' : 'keep their'} work in a folder that overlaps ${real}, and ${one ? 'is' : 'are'} not in ${category.name}. `
+        + `Choose a folder apart from ${one ? 'it' : 'them'}, or move ${one ? 'it' : 'them'} into ${category.name} first.`);
+    }
+    const reads = outside.filter((p) => p.status === 'active' && p.extraFolders.some(touch));
+    if (reads.length) {
+      const one = reads.length === 1;
+      throw new Error(`${label(reads)} ${one ? 'reads' : 'read'} a folder that overlaps ${real}, and ${one ? 'is' : 'are'} not in ${category.name}. `
+        + `Stop sharing it there, move ${one ? 'it' : 'them'} into ${category.name}, or choose another folder.`);
+    }
+    const strips = outside.filter((p) => p.status === 'concluded' && p.extraFolders.some(touch));
     const was = category.vault ? [category.vault] : office;
     const next = real ? [real] : office;
     const mine = this.store.projects().filter((p) => p.categoryId === category.id);
@@ -965,14 +1018,8 @@ export class Engine extends EventEmitter {
     const projects = mine.filter((p) => p.status === 'active' && (!was.length || was.some((d) => p.extraFolders.includes(d))));
     const later = mine.filter((p) => p.status === 'concluded' && was.some((d) => p.extraFolders.includes(d)));
     for (const d of next) this.fenceOrRefuse(projects, d, real ? 'choose another folder' : 'keep the notes folder');
-    const target = real;
-    const hits = (dir: string | null) => dir !== null && target !== null && (within(dir, target) || within(target, dir));
-    const overlap = projects.filter((p) => hits(p.folder) || this.store.employees(p.id).some((e) => hits(e.cwd)));
-    // Not private to the category if it lies inside a folder someone outside it reads: said, not refused.
-    const inside = (dir: string | null) => dir !== null && target !== null && within(target, dir);
-    const seenBy = this.store.projects().filter((p) => p.status === 'active' && p.categoryId !== category.id
-      && (inside(p.folder) || p.extraFolders.some(inside) || this.store.employees(p.id).some((e) => inside(e.cwd))));
-    return { category, folder: real, was, next, projects, later, overlap, seenBy, ...this.whoWrites(projects.flatMap((p) => this.store.employees(p.id))) };
+    const overlap = projects.filter((p) => touch(p.folder) || this.store.employees(p.id).some((e) => touch(e.cwd)));
+    return { category, folder: real, was, next, projects, later, overlap, strips, ...this.whoWrites(projects.flatMap((p) => this.store.employees(p.id))) };
   }
 
   /** Give a category its own notes folder, or take it away (null). Turns that are running keep what they started with. */
@@ -986,6 +1033,7 @@ export class Engine extends EventEmitter {
         this.tellReads(p, plan.next.filter((d) => !p.extraFolders.includes(d)), plan.was.filter((d) => p.extraFolders.includes(d) && !plan.next.includes(d)));
       }
       for (const p of plan.later) this.store.update('projects', p.id, { extraFolders: kept(p) });
+      for (const p of plan.strips) this.store.update('projects', p.id, { extraFolders: p.extraFolders.filter((d) => !overlaps(d, plan.folder!)) });
     });
     for (const p of plan.projects) this.emitEvent({ type: 'project', project: this.store.project(p.id) });
     this.emitEvent({ type: 'category', category: this.store.category(plan.category.id) });
@@ -1093,6 +1141,7 @@ export class Engine extends EventEmitter {
     for (const id of n.directLines ?? []) if (!this.store.employee(id)) throw new Error(`Direct line to an unknown employee: ${id}`);
     const cwd = n.cwd ? this.realFolder(n.cwd, 'The working folder') : null;
     if (cwd) this.checkFolder(cwd, 'The working folder', !!n.officeCode);
+    if (cwd) this.notAnothers(cwd, project.categoryId, project.name);
     const def = this.config.defaultModels[n.vendor];
     const permission = n.permission ?? this.config.defaultPermission;
     const vaultWrite = n.vaultWrite ?? tier !== 'worker';
@@ -1578,8 +1627,15 @@ export class Engine extends EventEmitter {
     if (project.status !== 'concluded') return project;
     const manager = this.store.archived().find((e) => e.projectId === project.id && e.tier === 'manager');
     if (manager) this.restore(manager.id);
-    else this.store.update('projects', project.id, { status: 'active', concludedAt: null });
+    else this.reopen(project);
     this.emitEvent({ type: 'project', project: this.store.project(project.id) });
+    return this.store.project(project.id)!;
+  }
+
+  /** Open again, and without any folder that is by now part of another category's own notes, or holds them. */
+  private reopen(project: Project): Project {
+    const extraFolders = project.extraFolders.filter((d) => !this.anothers(d, project.categoryId));
+    this.store.update('projects', project.id, { status: 'active', concludedAt: null, ...(extraFolders.length === project.extraFolders.length ? {} : { extraFolders }) });
     return this.store.project(project.id)!;
   }
 
@@ -1588,10 +1644,10 @@ export class Engine extends EventEmitter {
   private restoreNow(id: string): Employee {
     const e = this.need(this.store.employee(id), 'employee');
     if (e.status !== 'archived') return e;
-    const project = this.need(this.store.project(e.projectId), 'project');
+    let project = this.need(this.store.project(e.projectId), 'project');
     if (project.status === 'concluded') {
       if (e.tier !== 'manager') throw new Error(`${project.name} has concluded. Restore its manager first; that reopens the project.`);
-      this.store.update('projects', project.id, { status: 'active', concludedAt: null });
+      project = this.reopen(project);
     }
     const everyone = this.store.active();
     const taken = (name: string) => everyone.some((x) => x.name.toLowerCase() === name.toLowerCase() && (x.projectId === e.projectId || e.tier !== 'worker' || x.tier !== 'worker'));
